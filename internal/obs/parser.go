@@ -448,15 +448,25 @@ func appendExpandedSpawnEdges(cm *ConversationMetrics, recorded map[string]bool,
 	}
 }
 
+func isCompletedCheckpointStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "", "DONE", "CORTEX_STEP_STATUS_DONE":
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseTranscriptFile parses an Antigravity transcript.jsonl file into ConversationMetrics,
 // extracting per-turn token metrics, 3-part latency, context watermarks, compaction checkpoints,
 // and ground-truth invoke_subagent spawn edges.
 func ParseTranscriptFile(convID, transcriptPath, model, tier string) (ConversationMetrics, error) {
 	cm := ConversationMetrics{
-		ConversationID: convID,
-		TranscriptPath: transcriptPath,
-		Model:          model,
-		Tier:           tier,
+		ConversationID:        convID,
+		TranscriptPath:        transcriptPath,
+		Model:                 model,
+		Tier:                  tier,
+		LastCheckpointStepIdx: -1,
 	}
 	info, err := os.Stat(transcriptPath)
 	if err != nil {
@@ -478,6 +488,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 	lastPlannerHadTools := false
 	lastPlannerHadRunCmd := false
 	lastPlannerHadAskQuestion := false
+	plannerSinceCheckpoint := 0
 	var lastStepTime time.Time
 
 	finishTurn := func(endStepIdx int, endAt string) {
@@ -625,13 +636,15 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			}
 		}
 
-		if st.Type == "CHECKPOINT" {
+		if st.Type == "CHECKPOINT" && isCompletedCheckpointStatus(st.Status) {
 			curTurn.CompactionCount++
 			curTurn.CurrentContextTokens = 0
 			curTurn.CompactedPendingNextTurn = true
 			cm.CurrentContextTokens = 0
 			cm.CompactedPendingNextTurn = true
 			cm.PostCompactContextTokens = 0
+			cm.LastCheckpointStepIdx = i
+			plannerSinceCheckpoint = 0
 		}
 
 		if st.Type == "USER_INPUT" {
@@ -658,6 +671,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			}
 
 			curTurn.PlannerSteps++
+			plannerSinceCheckpoint++
 			// Estimate LLM generation time from previous step timestamp inside the turn
 			accumulateLLMLatency(&curTurn.LLMLatencyMs, stTime, lastStepTime)
 
@@ -843,6 +857,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 	}
 
 	cm.Turns = turns
+	cm.PlannerResponsesSinceCheckpoint = plannerSinceCheckpoint
 	cm.Self = RollupTurns(turns, stepCount)
 	cm.Tree = cm.Self
 	return cm, nil
@@ -855,12 +870,17 @@ type TurnSliceScanner struct {
 	idx                       int
 	lastStepTime              time.Time
 	lastPlannerHadAskQuestion bool
+	plannerSinceCheckpoint    int
+	lastCheckpointStepIdx     int
 	tm                        TurnMetrics
 }
 
 // NewTurnSliceScanner creates a single-pass TurnMetrics accumulator starting at stepStartIdx.
 func NewTurnSliceScanner(stepStartIdx int) *TurnSliceScanner {
-	return &TurnSliceScanner{stepStartIdx: stepStartIdx}
+	return &TurnSliceScanner{
+		stepStartIdx:          stepStartIdx,
+		lastCheckpointStepIdx: -1,
+	}
 }
 
 // ObserveLine feeds one JSONL line from transcript.jsonl into the accumulator.
@@ -879,12 +899,17 @@ func (s *TurnSliceScanner) ObserveStep(st transcript.RawStep) {
 	s.idx++
 
 	ctx := st.InputTokens + st.CacheReadTokens
-	if st.Type == "CHECKPOINT" {
+	if st.Type == "CHECKPOINT" && isCompletedCheckpointStatus(st.Status) {
 		s.tm.CurrentContextTokens = 0
 		s.tm.CompactedPendingNextTurn = true
-	} else if st.Type == "PLANNER_RESPONSE" && ctx > 0 {
-		s.tm.CurrentContextTokens = ctx
-		s.tm.CompactedPendingNextTurn = false
+		s.lastCheckpointStepIdx = curIdx
+		s.plannerSinceCheckpoint = 0
+	} else if st.Type == "PLANNER_RESPONSE" {
+		if ctx > 0 {
+			s.tm.CurrentContextTokens = ctx
+			s.tm.CompactedPendingNextTurn = false
+		}
+		s.plannerSinceCheckpoint++
 	}
 
 	if curIdx < s.stepStartIdx {
@@ -909,7 +934,7 @@ func (s *TurnSliceScanner) ObserveStep(st transcript.RawStep) {
 			s.tm.PeakContextTokens = ctx
 		}
 	}
-	if st.Type == "CHECKPOINT" {
+	if st.Type == "CHECKPOINT" && isCompletedCheckpointStatus(st.Status) {
 		s.tm.CompactionCount++
 	}
 	if st.Type == "PLANNER_RESPONSE" {
@@ -957,6 +982,36 @@ func ParseSingleTurnSlice(transcriptPath string, stepStartIdx int) TurnMetrics {
 		return true
 	})
 	return acc.Finish()
+}
+
+// TranscriptContextState captures a conversation's latest context window size and uncompacted planner activity.
+type TranscriptContextState struct {
+	CurrentContextTokens            int64
+	PlannerResponsesSinceCheckpoint int
+	LastCheckpointStepIdx           int
+	CompactionCount                 int
+}
+
+// InspectTranscriptContextFile streams transcriptPath once via TurnSliceScanner to extract
+// current prompt context tokens and uncompacted PLANNER_RESPONSE steps after the latest DONE CHECKPOINT.
+func InspectTranscriptContextFile(transcriptPath string) (TranscriptContextState, bool) {
+	if transcriptPath == "" {
+		return TranscriptContextState{LastCheckpointStepIdx: -1}, false
+	}
+	acc := NewTurnSliceScanner(0)
+	if err := transcript.ScanRawSteps(transcriptPath, 4*1024*1024, func(_ int, st transcript.RawStep) bool {
+		acc.ObserveStep(st)
+		return true
+	}); err != nil {
+		return TranscriptContextState{LastCheckpointStepIdx: -1}, false
+	}
+	tm := acc.Finish()
+	return TranscriptContextState{
+		CurrentContextTokens:            tm.CurrentContextTokens,
+		PlannerResponsesSinceCheckpoint: acc.plannerSinceCheckpoint,
+		LastCheckpointStepIdx:           acc.lastCheckpointStepIdx,
+		CompactionCount:                 tm.CompactionCount,
+	}, true
 }
 
 func normalizeRawStep(st *transcript.RawStep) {

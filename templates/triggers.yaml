@@ -18,6 +18,7 @@ schedules:
     tz_mode: active
     mode: front_desk_cron
     tier: routine
+    compact_before_run: true
     delivery: interrupt
     skill: morning-brief
   - id: sleep-consolidate
