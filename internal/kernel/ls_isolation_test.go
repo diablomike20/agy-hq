@@ -87,9 +87,6 @@ func TestSandboxedTempVaultIsolatesInheritedHostLSEnv(t *testing.T) {
 	if _, err := SpawnTask(vaultDir, "gatekeeper:demo", "inbox-triage", "[Auto] Demo", "Triage", "gemini-4-hydrogen-medium", false); err == nil {
 		t.Fatalf("expected SpawnTask to fail closed in isolated sandbox vault")
 	}
-	if _, err := SpawnSubagent(vaultDir, "00000000-0000-4000-8000-000000000001", "[standard] demo: Worker", "Do work", "gemini-4-hydrogen-medium", "", false); err == nil {
-		t.Fatalf("expected SpawnSubagent to fail closed in isolated sandbox vault")
-	}
 	if _, err := DeliverMessageToSession(vaultDir, "00000000-0000-4000-8000-000000000001", "Test", "Hello", false); err == nil {
 		t.Fatalf("expected DeliverMessageToSession to fail closed in isolated sandbox vault")
 	}

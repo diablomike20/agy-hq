@@ -200,7 +200,7 @@ func DefaultRules() []Rule {
 			Mode:        ModeAutoOnly,
 			Commands: []string{
 				`(?:\bhq\S*|\bcmd/hq/?)\s+workspace\s+(?:create|remove|own|prune)\b`,
-				`(?:\bhq\S*|\bcmd/hq/?)\s+(?:spawn|subagent)\b[^;&|\n]*?[\s"']-{1,}workspace(?:=|\s|$)`,
+				`(?:\bhq\S*|\bcmd/hq/?)\s+spawn\b[^;&|\n]*?[\s"']-{1,}workspace(?:=|\s|$)`,
 				`(?:\bhq\S*|\bcmd/hq/?)\s+archive\b`,
 				`\bexec\s+-a\s+\S+[^;&|\n]*\b(?:workspace\s+(?:create|remove|own|prune)|archive)\b`,
 			},

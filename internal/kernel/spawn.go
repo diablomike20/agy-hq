@@ -231,13 +231,13 @@ func spawnTaskViaLS(vaultDir, title, prompt, modelID, workDir, projectID string,
 	if fellBack && resolvedModelID != "" {
 		usedModel = resolvedModelID + " (fallback)"
 	}
-	reqBody := buildCascadeRequestBody(modelEnum, "", "", workDir, projectID)
+	reqBody := buildCascadeRequestBody(modelEnum, workDir, projectID)
 	cascadeID, err = startCascade(creds.BaseURL, creds.CSRFToken, reqBody)
 	if err != nil {
 		if isQuotaExhaustedError(err.Error()) && !strings.Contains(usedModel, "flash") && !strings.Contains(usedModel, "hydrogen") {
 			fallbackModel := resolveRoutineFallbackModel(vaultDir)
 			if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, fallbackModel); fbEnumErr == nil {
-				fbReqBody := buildCascadeRequestBody(fbEnum, "", "", workDir, projectID)
+				fbReqBody := buildCascadeRequestBody(fbEnum, workDir, projectID)
 				if fbCascadeID, fbErr := startCascade(creds.BaseURL, creds.CSRFToken, fbReqBody); fbErr == nil {
 					cascadeID = fbCascadeID
 					usedModel = fallbackModel + " (fallback)"
@@ -436,143 +436,5 @@ func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID strin
 		})
 		return true, nil
 	})
-	return output, nil
-}
-
-func recordFrontDeskSubagentQuota(vaultDir, slug, role, modelID, status, outcome string) {
-	_ = UpdateQuota(vaultDir, func(st *QuotaState) (bool, error) {
-		st.normalizeSpawnCounters()
-		st.InteractiveSpawnsToday++
-		st.SpawnsToday++
-		st.LastStatus = status
-		st.Events = append(st.Events, SpawnEvent{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Trigger:   "hq-subagent:" + slug,
-			Skill:     role,
-			Model:     modelID,
-			Outcome:   outcome,
-		})
-		return true, nil
-	})
-}
-
-// SpawnSubagent launches a nested child subagent conversation under parentConvID on any supported
-// Antigravity model (including cross-family models such as claude-opus-5-5-high or claude-sonnet-5-5-high)
-// via LanguageServerService/StartCascade (with parentConversationId, subagentDescriptor, and agentScriptItem)
-// followed by delivering the initial prompt from parentConvID.
-func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (string, error) {
-	if modelID == "" {
-		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, "", "", "")
-	} else if !strings.HasPrefix(strings.TrimSpace(modelID), "MODEL_") {
-		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, modelID, "", "")
-	}
-	parentConvID = strings.TrimSpace(parentConvID)
-	if parentConvID == "" {
-		parentConvID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
-	}
-	role = strings.TrimSpace(role)
-	if role == "" {
-		role = "[standard] general: Subagent Worker"
-	}
-
-	_ = len(force) // preserved for API compatibility; interactive subagents do not share daemon auto-spawn cap
-	isFrontDesk := IsFrontDeskConversation(vaultDir, parentConvID)
-
-	tier, scope, _, title, slug := ParseSubagentRole(role, modelID)
-
-	if dryRun {
-		output := fmt.Sprintf("[dry-run] hq subagent --parent=%s --model=%s --role=%q", parentConvID, modelID, role)
-		if isFrontDesk {
-			recordFrontDeskSubagentQuota(vaultDir, slug, role, modelID, fmt.Sprintf("SUBAGENT SPAWNED (%s [%s])", role, modelID), output)
-		}
-		return output, nil
-	}
-
-	creds, ok := discoverLSCredentials(vaultDir)
-	if !ok {
-		if isoReason := LSEnvIsolationReason(vaultDir); isoReason != "" {
-			return "", fmt.Errorf("SpawnSubagent: Language Server discovery isolated in sandboxed vault (%s); set HQ_ALLOW_LIVE_LS_DISCOVERY=1 to opt in", isoReason)
-		}
-		return "", fmt.Errorf("ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required to spawn a live subagent")
-	}
-
-	modelEnum, resolvedModelID, fellBack, err := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, modelID)
-	if err != nil {
-		return "", err
-	}
-	if fellBack && resolvedModelID != "" {
-		modelID = resolvedModelID + " (fallback)"
-	}
-
-	candProjID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_PROJECT_ID"))
-	if strings.TrimSpace(workspaceDir) != "" {
-		candProjID, _, _ = ResolveVerifiedWorkspaceProjectID(vaultDir, workspaceDir, candProjID)
-	}
-	reqBody := buildCascadeRequestBody(modelEnum, parentConvID, role, workspaceDir, candProjID)
-	cascadeID, err := startCascade(creds.BaseURL, creds.CSRFToken, reqBody)
-	if err != nil {
-		return "", err
-	}
-
-	fullPrompt := prompt
-	if parentConvID != "" && !strings.Contains(fullPrompt, parentConvID) {
-		fullPrompt = fmt.Sprintf("%s\n\nWhen you finish, send your final report back to parent conversation %s using the send_message tool (Recipient=%q).", prompt, parentConvID, parentConvID)
-	}
-
-	managedWt := ""
-	if IsManagedWorktreeDir(vaultDir, workspaceDir) {
-		managedWt = filepath.Clean(workspaceDir)
-	}
-	if isFrontDesk {
-		// Layer-1 subagent: Register in local/memory/tasks.json before sending the initial message so SessionStart sees it immediately.
-		_ = RegisterTask(vaultDir, ActiveTask{
-			TaskSlug:             slug,
-			Title:                title,
-			Kind:                 "subagent",
-			Scope:                scope,
-			Tier:                 tier,
-			Model:                modelID,
-			ParentConversationID: parentConvID,
-			WorktreeDir:          managedWt,
-			ConversationID:       cascadeID,
-			CreatedAt:            time.Now().Format(time.RFC3339),
-			LastUpdatedAt:        time.Now().Format(time.RFC3339),
-			LastSummary:          prompt,
-			Status:               "active",
-		})
-	} else {
-		// Nested descendant subagent: record in nested conversations so hooks ignore it for task tracking
-		_ = RecordNestedConversation(vaultDir, cascadeID, parentConvID)
-		if managedWt != "" {
-			_, _ = AttachWorktreeToTaskWithOptions(vaultDir, parentConvID, managedWt, "", AttachWorktreeOptions{ReactivateCompleted: false})
-		}
-	}
-
-	// Deliver initial prompt via SendUserCascadeMessage to kick off Turn 1 immediately
-	// (Note: agentapi send-message only queues an inbox message and will not wake a 0-step StartCascade trajectory).
-	sent := sendUserCascadeMessage(creds.BaseURL, creds.CSRFToken, cascadeID, fullPrompt, 10*time.Second) == nil
-	if !sent && parentConvID != "" {
-		msgCmd := exec.Command("agentapi", "send-message", "--title=Message from "+parentConvID, cascadeID, fullPrompt)
-		configureSpawnCommandWithTarget(msgCmd, vaultDir, "manual-spawn:subagent", workspaceDir, candProjID)
-		_ = msgCmd.Run()
-	}
-	if step1Err := checkCascadeStep1Error(creds.BaseURL, creds.CSRFToken, cascadeID); step1Err != nil {
-		if isFrontDesk {
-			_ = CancelTasks(vaultDir, []string{cascadeID}, step1Err.Error())
-		}
-		_ = EnqueueSidebarSync(vaultDir, SidebarSyncQueueItem{
-			ConversationID:  cascadeID,
-			TaskSlug:        slug,
-			DesiredArchived: true,
-			NextRetryAt:     time.Now().Add(3 * time.Second).UTC().Format(time.RFC3339),
-			LastError:       "subagent_step1_error",
-		}, time.Now())
-		return "", step1Err
-	}
-
-	output := fmt.Sprintf("Spawned subagent %s (parent=%s, model=%s, role=%q)", cascadeID, parentConvID, modelID, role)
-	if isFrontDesk {
-		recordFrontDeskSubagentQuota(vaultDir, slug, role, modelID, fmt.Sprintf("SUBAGENT SPAWNED (%s [%s] -> %s)", role, modelID, cascadeID), output)
-	}
 	return output, nil
 }

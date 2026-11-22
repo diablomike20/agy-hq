@@ -112,37 +112,9 @@ func TestWorkspaceSpawnLinksTaskBeforeFirstPrompt(t *testing.T) {
 	}
 }
 
-// TestWorkspaceSubagentSpawnUsesResolvedParent keeps the workspace owner and the spawned subagent's parent in
-// agreement when the parent comes from the tool metadata rather than ANTIGRAVITY_CONVERSATION_ID.
-func TestWorkspaceSubagentSpawnUsesResolvedParent(t *testing.T) {
-	env := newCLIWorkspaceEnv(t)
-	env.task("parent-task", "task")
-	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"conv-parent-task"}}`)
-	prev := spawnSubagentFn
-	t.Cleanup(func() { spawnSubagentFn = prev })
-	var gotParent string
-	spawnSubagentFn = func(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (string, error) {
-		gotParent = parentConvID
-		return "Spawned subagent 123e4567-e89b-42d3-a456-426614174013", nil
-	}
-	var out, errOut bytes.Buffer
-	req := workspaceSubagentRequest{CmdLabel: "hq subagent", Spec: cliFakeProviderID, Role: "[standard] ops: Worker", TaskName: "meta-ws", Prompt: "Do it", Model: "m", WorkDir: env.rootDir}
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, req, &out, &errOut); code != 0 {
-		t.Fatalf("subagent spawn: %s", errOut.String())
-	}
-	if gotParent != "conv-parent-task" {
-		t.Fatalf("SpawnSubagent must receive the parent the owner was derived from, got %q", gotParent)
-	}
-	if e, ok := workspace.GetEntry(env.vaultDir, cliKey("meta-ws")); !ok || e.WriterTask != "parent-task" || !e.LeaseEnforced {
-		t.Fatalf("expected parent-task to hold the lease: %+v ok=%v", e, ok)
-	}
-}
-
-// TestWorkspaceSubagentLeaseInForceBeforeFirstPrompt runs the real kernel.SpawnSubagent against a Language Server
-// double and checks, when the child's first prompt is delivered, that its first write already passes W1: the lease
-// was recorded before the spawn and the Layer-1 subagent task was registered with its conversation ID before the
-// prompt.
-func TestWorkspaceSubagentLeaseInForceBeforeFirstPrompt(t *testing.T) {
+// TestWorkspaceSpawnBGLeaseInForceBeforeFirstPrompt runs `hq spawn --bg --workspace` against a Language Server
+// double and checks that at prompt delivery time the child's first write passes W1 and the OneShot fields are persisted.
+func TestWorkspaceSpawnBGLeaseInForceBeforeFirstPrompt(t *testing.T) {
 	env := newCLIWorkspaceEnv(t)
 	const deskConv = "123e4567-e89b-42d3-a456-426614174020"
 	const childConv = "123e4567-e89b-42d3-a456-426614174021"
@@ -172,6 +144,8 @@ func TestWorkspaceSubagentLeaseInForceBeforeFirstPrompt(t *testing.T) {
 			atDelivery = append(atDelivery, d+": "+reason)
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/UpdateConversationAnnotations"):
+			_, _ = w.Write([]byte(`{}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -179,24 +153,39 @@ func TestWorkspaceSubagentLeaseInForceBeforeFirstPrompt(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("HQ_ALLOW_LIVE_LS_DISCOVERY", "1")
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", srv.URL)
-	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-subagent-lease")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-bg-lease")
 	t.Setenv("ANTIGRAVITY_PROJECT_ID", "")
 	t.Setenv("ANTIGRAVITY_SIDECAR_WEB_PORT", "")
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", t.TempDir())
 	t.Setenv("HQ_CONFIG_DIR", t.TempDir())
 
 	var out, errOut bytes.Buffer
-	req := workspaceSubagentRequest{CmdLabel: "hq subagent", Spec: cliFakeProviderID, ParentConv: deskConv, Role: "[standard] ops: Helper", TaskName: "helper-ws", Prompt: "Do it", Model: "gemini-4-hydrogen-high", WorkDir: env.rootDir}
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, req, &out, &errOut); code != 0 {
-		t.Fatalf("subagent spawn: code=%d err=%s", code, errOut.String())
+	req := workspaceSpawnRequest{
+		Spec:                 cliFakeProviderID,
+		TaskSlug:             "helper-ws",
+		Title:                "[Task:ops] helper-ws",
+		Scope:                "ops",
+		Tier:                 "standard",
+		Model:                "gemini-4-hydrogen-high",
+		Prompt:               "Do it",
+		Ephemeral:            true,
+		OneShot:              true,
+		NotifyConversationID: deskConv,
+	}
+	if code := runWorkspaceSpawn(env.vaultDir, req, &out, &errOut); code != 0 {
+		t.Fatalf("spawn --bg --workspace: code=%d err=%s", code, errOut.String())
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(atDelivery) != 1 || !strings.HasPrefix(atDelivery[0], "allow") {
-		t.Fatalf("the subagent's first write must pass W1 at prompt delivery, got %v", atDelivery)
+		t.Fatalf("the --bg task's first write must pass W1 at prompt delivery, got %v", atDelivery)
 	}
-	if e, ok := workspace.GetEntry(env.vaultDir, cliKey("helper-ws")); !ok || e.WriterTask != "subagent-ops-helper" || !e.LeaseEnforced {
-		t.Fatalf("expected the Layer-1 subagent task to hold the lease: %+v ok=%v", e, ok)
+	if e, ok := workspace.GetEntry(env.vaultDir, cliKey("helper-ws")); !ok || e.WriterTask != "helper-ws" || !e.LeaseEnforced {
+		t.Fatalf("expected helper-ws to hold the lease: %+v ok=%v", e, ok)
+	}
+	task, ok := kernel.FindTaskByConversationID(env.vaultDir, childConv)
+	if !ok || task.TaskSlug != "helper-ws" || !task.OneShot || !task.Ephemeral || task.NotifyConversationID != deskConv || task.ConversationID != childConv {
+		t.Fatalf("expected OneShot task persisted with conversation ID %s, got ok=%v %+v", childConv, ok, task)
 	}
 }
 

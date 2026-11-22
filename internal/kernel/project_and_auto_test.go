@@ -469,7 +469,7 @@ func TestProjectRegistryFastPathAndCacheInvalidation(t *testing.T) {
 	}
 }
 
-func TestSpawnSubagentWorkspaceProjectVerificationAndConcurrentTaskLocking(t *testing.T) {
+func TestSpawnTaskWorkspaceProjectVerificationAndConcurrentTaskLocking(t *testing.T) {
 	wsParent := t.TempDir()
 	wsUnregistered := t.TempDir()
 	wsRegistered := t.TempDir()
@@ -513,9 +513,10 @@ func TestSpawnSubagentWorkspaceProjectVerificationAndConcurrentTaskLocking(t *te
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "00000000-0000-0000-0000-000000000001")
 	_ = SetFrontDesk(vaultDir, "00000000-0000-0000-0000-000000000001", "")
 
-	// 1a. Subagent into unregistered external workspace must NOT inherit parent proj-parent-1; must pass workspaceUris.
-	if _, err := SpawnSubagent(vaultDir, "", "[standard] ext: External Fix", "fix external", "flash", wsUnregistered, false); err != nil {
-		t.Fatalf("SpawnSubagent unregistered workspace: %v", err)
+	// 1a. Unregistered external workspace must NOT inherit parent proj-parent-1; must pass workspaceUris.
+	unregProjID, _, _ := ResolveVerifiedWorkspaceProjectID(vaultDir, wsUnregistered, "proj-parent-1")
+	if _, _, _, _, err := spawnTaskViaLS(vaultDir, "[Task:ext] External Fix", "fix external", "gemini-4-hydrogen-medium", wsUnregistered, unregProjID, nil); err != nil {
+		t.Fatalf("spawnTaskViaLS unregistered workspace: %v", err)
 	}
 	if _, hasProj := capturedStartBodies[0]["projectEnvConfig"]; hasProj {
 		t.Fatalf("expected unregistered target workspace to omit poisoned parent projectEnvConfig, got %+v", capturedStartBodies[0])
@@ -524,9 +525,10 @@ func TestSpawnSubagentWorkspaceProjectVerificationAndConcurrentTaskLocking(t *te
 		t.Fatalf("expected workspaceUris on unregistered target workspace, got %+v", capturedStartBodies[0]["workspaceUris"])
 	}
 
-	// 1b. Subagent into registered secondary workspace must repair proj-parent-1 -> proj-child-repo-2.
-	if _, err := SpawnSubagent(vaultDir, "", "[standard] ext2: Registered Fix", "fix reg", "flash", wsRegistered, false); err != nil {
-		t.Fatalf("SpawnSubagent registered workspace: %v", err)
+	// 1b. Registered secondary workspace must repair proj-parent-1 -> proj-child-repo-2.
+	regProjID, _, _ := ResolveVerifiedWorkspaceProjectID(vaultDir, wsRegistered, "proj-parent-1")
+	if _, _, _, _, err := spawnTaskViaLS(vaultDir, "[Task:ext2] Registered Fix", "fix reg", "gemini-4-hydrogen-medium", wsRegistered, regProjID, nil); err != nil {
+		t.Fatalf("spawnTaskViaLS registered workspace: %v", err)
 	}
 	projCfg, _ := capturedStartBodies[1]["projectEnvConfig"].(map[string]interface{})
 	if gotID, _ := projCfg["projectId"].(string); gotID != "proj-child-repo-2" {
@@ -563,13 +565,12 @@ func TestSpawnSubagentWorkspaceProjectVerificationAndConcurrentTaskLocking(t *te
 	if err != nil {
 		t.Fatalf("ListTasks: %v", err)
 	}
-	// 2 subagents from 1a/1b + 12 concurrent tasks = 14
-	if len(allTasks) != workers+2 {
-		t.Fatalf("expected %d tasks without lost concurrent updates, got %d", workers+2, len(allTasks))
+	if len(allTasks) != workers {
+		t.Fatalf("expected %d tasks without lost concurrent updates, got %d", workers, len(allTasks))
 	}
 	q := LoadQuota(vaultDir)
-	if q.SpawnsToday != workers+2 {
-		t.Fatalf("expected SpawnsToday=%d without lost concurrent updates, got %d", workers+2, q.SpawnsToday)
+	if q.SpawnsToday != workers {
+		t.Fatalf("expected SpawnsToday=%d without lost concurrent updates, got %d", workers, q.SpawnsToday)
 	}
 }
 

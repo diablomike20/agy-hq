@@ -112,6 +112,9 @@ type ActiveTask struct {
 	TurnCount                 int      `json:"turnCount,omitempty"`
 	Pinned                    bool     `json:"pinned,omitempty"`
 	Ephemeral                 bool     `json:"ephemeral,omitempty"`
+	OneShot                   bool     `json:"oneShot,omitempty"`              // RFC-0028: single-round fire-and-forget `hq spawn --bg`
+	NotifyConversationID      string   `json:"notifyConversationId,omitempty"` // RFC-0028: conversation notified on one-shot completion
+	NotifiedAt                string   `json:"notifiedAt,omitempty"`           // RFC-0028: RFC3339 guard ensuring at-most-once completion delivery
 	CreatedAt                 string   `json:"createdAt"`
 	LastUpdatedAt             string   `json:"lastUpdatedAt"`
 	CompletedAt               string   `json:"completedAt,omitempty"`
@@ -733,6 +736,15 @@ func RegisterTask(vaultDir string, task ActiveTask) error {
 				if !inTask.Pinned && tasks[i].Pinned {
 					inTask.Pinned = tasks[i].Pinned
 				}
+				if !inTask.Ephemeral && tasks[i].Ephemeral {
+					inTask.Ephemeral = tasks[i].Ephemeral
+				}
+				if !inTask.OneShot && tasks[i].OneShot {
+					inTask.OneShot = tasks[i].OneShot
+				}
+				if inTask.NotifyConversationID == "" {
+					inTask.NotifyConversationID = tasks[i].NotifyConversationID
+				}
 				if inTask.CreatedAt == "" {
 					inTask.CreatedAt = tasks[i].CreatedAt
 				}
@@ -740,6 +752,11 @@ func RegisterTask(vaultDir string, task ActiveTask) error {
 					inTask.ArchivedAt = ""
 					inTask.CompletedAt = ""
 					inTask.SidebarArchived = false
+					if tasks[i].Status != "active" {
+						inTask.NotifiedAt = ""
+					} else if inTask.NotifiedAt == "" {
+						inTask.NotifiedAt = tasks[i].NotifiedAt
+					}
 				} else {
 					if inTask.CompletedAt == "" {
 						inTask.CompletedAt = tasks[i].CompletedAt
@@ -752,6 +769,9 @@ func RegisterTask(vaultDir string, task ActiveTask) error {
 					}
 					if inTask.SidebarSyncedAt == "" {
 						inTask.SidebarSyncedAt = tasks[i].SidebarSyncedAt
+					}
+					if inTask.NotifiedAt == "" {
+						inTask.NotifiedAt = tasks[i].NotifiedAt
 					}
 				}
 				if inTask.Status == "" {
@@ -880,6 +900,9 @@ func CompleteTask(vaultDir, slugOrConvID, summary string) error {
 	}
 	if completedTask.EffectiveKind() == "task" && !IsNestedSubagentConversation(vaultDir, completedTask.ConversationID) {
 		_ = channels.EnqueueTaskDone(vaultDir, completedTask.TaskSlug, completedTask.Title, completedTask.LastSummary, completedTask.CompletedAt, time.Now())
+	}
+	if completedTask.OneShot && strings.TrimSpace(completedTask.NotifyConversationID) != "" {
+		_, _ = NotifyOneShotTaskCompletion(vaultDir, slugOrConvID, completedTask.LastSummary, "", false, time.Now())
 	}
 	return nil
 }

@@ -388,47 +388,36 @@ func TestWorkspaceSpawnPreRegistersBindingAndRollsBack(t *testing.T) {
 	}
 }
 
-func TestWorkspaceSubagentSpawnBindsOwningTask(t *testing.T) {
+func TestWorkspaceSpawnBGPreservesOneShotFields(t *testing.T) {
 	env := newCLIWorkspaceEnv(t)
-	env.task("parent-task", "task")
-	prev := spawnSubagentFn
-	t.Cleanup(func() { spawnSubagentFn = prev })
-	var gotWorkDir, gotPrompt string
-	spawnSubagentFn = func(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (string, error) {
-		gotWorkDir, gotPrompt = workspaceDir, prompt
-		return "Spawned subagent 123e4567-e89b-12d3-a456-426614174001", nil
+	prev := spawnTaskFn
+	t.Cleanup(func() { spawnTaskFn = prev })
+	spawnTaskFn = func(string, string, string, string, string, string, bool, ...bool) (string, error) {
+		return "Spawned conversation 123e4567-e89b-12d3-a456-426614174001", nil
 	}
 	var out, errOut bytes.Buffer
-	req := workspaceSubagentRequest{CmdLabel: "hq subagent", Spec: cliFakeProviderID, ParentConv: "conv-parent-task", Role: "[standard] ops: Worker", TaskName: "sub-ws", Prompt: "Do it", Model: "m", WorkDir: env.rootDir}
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, req, &out, &errOut); code != 0 {
-		t.Fatalf("subagent spawn: %s", errOut.String())
+	req := workspaceSpawnRequest{
+		Spec:                 cliFakeProviderID,
+		TaskSlug:             "bg-ws-task",
+		Title:                "[Task:ops] bg-ws-task",
+		Scope:                "ops",
+		Tier:                 "standard",
+		Model:                "m",
+		Prompt:               "Do it",
+		Ephemeral:            true,
+		OneShot:              true,
+		NotifyConversationID: "conv-front-desk",
 	}
-	if gotWorkDir != env.rootDir || !strings.HasPrefix(gotPrompt, "[hq-workspace provider=") {
-		t.Fatalf("Home placement must keep the default work dir and prefix the preamble: dir=%s prompt=%s", gotWorkDir, gotPrompt)
-	}
-	e, ok := workspace.GetEntry(env.vaultDir, cliKey("sub-ws"))
-	if !ok || e.WriterTask != "parent-task" || !e.LeaseEnforced {
-		t.Fatalf("nested subagent workspaces belong to the owning task: %+v", e)
+	if code := runWorkspaceSpawn(env.vaultDir, req, &out, &errOut); code != 0 {
+		t.Fatalf("spawn --bg --workspace: %s", errOut.String())
 	}
 	tasks, _ := kernel.ListTasks(env.vaultDir)
-	if len(tasks) != 1 || len(tasks[0].Workspaces) != 1 || tasks[0].Workspaces[0].Role != workspace.RoleSecondary {
-		t.Fatalf("expected a secondary binding on the owning task: %+v", tasks)
-	}
-
-	// Failure rolls back the workspace it created.
-	spawnSubagentFn = func(string, string, string, string, string, string, bool, ...bool) (string, error) {
-		return "", errors.New("no live session")
-	}
-	req.TaskName = "sub-fail"
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, req, &out, &errOut); code != 1 {
-		t.Fatal("expected failure")
-	}
-	if _, ok := workspace.GetEntry(env.vaultDir, cliKey("sub-fail")); ok || len(env.fake.callsWith("remove:sub-fail")) != 1 {
-		t.Fatal("failed subagent spawn must remove the workspace it created")
+	if len(tasks) != 1 || !tasks[0].OneShot || !tasks[0].Ephemeral || tasks[0].NotifyConversationID != "conv-front-desk" {
+		t.Fatalf("expected OneShot/Ephemeral/NotifyConversationID preserved on workspace --bg task: %+v", tasks)
 	}
 }
 
-func TestWorkspaceShareFromCreateSpawnAndSubagent(t *testing.T) {
+func TestWorkspaceShareFromCreateAndSpawn(t *testing.T) {
 	env := newCLIWorkspaceEnv(t)
 	env.task("main-line", "task")
 	if code, _, errOut := env.run("create", cliFakeProviderID, "main-line", "--task=main-line"); code != 0 {
@@ -476,23 +465,6 @@ func TestWorkspaceShareFromCreateSpawnAndSubagent(t *testing.T) {
 	serr.Reset()
 	if code := runWorkspaceSpawn(env.vaultDir, workspaceSpawnRequest{Spec: cliFakeProviderID + ":main-line", ShareFrom: "main-line", TaskSlug: "bad", Prompt: "p"}, &sout, &serr); code != 1 || !strings.Contains(serr.String(), "--share-from") {
 		t.Fatalf("--share-from with an attach id must be refused: %s", serr.String())
-	}
-
-	// hq subagent --workspace=<fqid> --share-from=<key>.
-	prevSub := spawnSubagentFn
-	t.Cleanup(func() { spawnSubagentFn = prevSub })
-	spawnSubagentFn = func(string, string, string, string, string, string, bool, ...bool) (string, error) {
-		return "Spawned subagent 123e4567-e89b-12d3-a456-426614174003", nil
-	}
-	req := workspaceSubagentRequest{CmdLabel: "hq subagent", Spec: cliFakeProviderID, ShareFrom: cliKey("main-line"), ParentConv: "conv-main-line", Role: "[standard] ops: Helper", TaskName: "helper-ws", Prompt: "p", Model: "m", WorkDir: env.rootDir}
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, req, &sout, &serr); code != 0 {
-		t.Fatalf("subagent --share-from: %s", serr.String())
-	}
-	if e, ok := workspace.GetEntry(env.vaultDir, cliKey("helper-ws")); !ok || e.Ownership != workspace.OwnershipOwned || e.WriterTask != "main-line" {
-		t.Fatalf("expected an owned sibling written by the owning task: %+v ok=%v", e, ok)
-	}
-	if got := env.fake.callsWith("share:helper-ws"); len(got) != 1 {
-		t.Fatalf("expected the subagent spawn to forward share_from: %v", got)
 	}
 }
 
@@ -610,28 +582,20 @@ func TestP0ForceOwnObfuscationAndBinaryCapEnforcement(t *testing.T) {
 	}
 }
 
-func TestP1AutoWorkerDeniedOnSpawnSubagentAndPrune(t *testing.T) {
+func TestP1AutoWorkerDeniedOnSpawnAndPrune(t *testing.T) {
 	env := newCLIWorkspaceEnv(t)
 	env.task("auto-sweeper", "auto")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-auto-sweeper")
 
 	prevSpawn := spawnTaskFn
-	prevSub := spawnSubagentFn
-	t.Cleanup(func() { spawnTaskFn = prevSpawn; spawnSubagentFn = prevSub })
+	t.Cleanup(func() { spawnTaskFn = prevSpawn })
 	spawnTaskFn = func(string, string, string, string, string, string, bool, ...bool) (string, error) {
 		return "Spawned 123e4567-e89b-12d3-a456-426614174009", nil
-	}
-	spawnSubagentFn = func(string, string, string, string, string, string, bool, ...bool) (string, error) {
-		return "Spawned 123e4567-e89b-12d3-a456-42661417400a", nil
 	}
 
 	var out, errOut bytes.Buffer
 	if code := runWorkspaceSpawn(env.vaultDir, workspaceSpawnRequest{Spec: cliFakeProviderID, TaskSlug: "auto-ws", Title: "t", Prompt: "p"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "[Auto]") {
 		t.Fatalf("P1-5: [Auto] spawn --workspace must be denied: code=%d err=%s", code, errOut.String())
-	}
-	errOut.Reset()
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, workspaceSubagentRequest{CmdLabel: "hq subagent", Spec: cliFakeProviderID, ParentConv: "conv-auto-sweeper", Role: "[quick] ops: helper", TaskName: "auto-sub", Prompt: "p", Model: "m", WorkDir: env.rootDir}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "[Auto]") {
-		t.Fatalf("P1-5: [Auto] subagent --workspace must be denied: code=%d err=%s", code, errOut.String())
 	}
 	if code, _, pErr := env.run("prune"); code != 1 || !strings.Contains(pErr, "[Auto]") {
 		t.Fatalf("P1-5: [Auto] workspace prune must be denied: code=%d err=%s", code, pErr)
@@ -644,27 +608,20 @@ func TestP1AutoWorkerDeniedOnSpawnSubagentAndPrune(t *testing.T) {
 func TestP2SpawnWorkspaceDryRunHasNoSideEffects(t *testing.T) {
 	env := newCLIWorkspaceEnv(t)
 	prevSpawn := spawnTaskFn
-	prevSub := spawnSubagentFn
-	t.Cleanup(func() { spawnTaskFn = prevSpawn; spawnSubagentFn = prevSub })
+	t.Cleanup(func() { spawnTaskFn = prevSpawn })
 	spawnTaskFn = func(_ string, _ string, _ string, _ string, _ string, _ string, dryRun bool, _ ...bool) (string, error) {
 		if !dryRun {
 			t.Fatal("expected dryRun=true")
 		}
 		return "[DRY-RUN] spawn", nil
 	}
-	spawnSubagentFn = func(_ string, _ string, _ string, _ string, _ string, _ string, dryRun bool, _ ...bool) (string, error) {
-		if !dryRun {
-			t.Fatal("expected dryRun=true")
-		}
-		return "[DRY-RUN] subagent", nil
-	}
 	var out, errOut bytes.Buffer
 	if code := runWorkspaceSpawn(env.vaultDir, workspaceSpawnRequest{Spec: cliFakeProviderID, TaskSlug: "dry-ws", Title: "t", Prompt: "p", DryRun: true}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "[DRY-RUN]") {
 		t.Fatalf("P2-12: spawn --workspace --dry-run failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 	out.Reset()
-	if code := runWorkspaceSubagentSpawn(env.vaultDir, workspaceSubagentRequest{CmdLabel: "hq subagent", Spec: cliFakeProviderID, Role: "[quick] ops: dry", TaskName: "dry-sub", Prompt: "p", Model: "m", WorkDir: env.rootDir, DryRun: true}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "[DRY-RUN]") {
-		t.Fatalf("P2-12: subagent --workspace --dry-run failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	if code := runWorkspaceSpawn(env.vaultDir, workspaceSpawnRequest{Spec: cliFakeProviderID, TaskSlug: "dry-bg", Title: "t", Prompt: "p", OneShot: true, Ephemeral: true, DryRun: true}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "[DRY-RUN]") {
+		t.Fatalf("P2-12: spawn --bg --workspace --dry-run failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 	if len(env.fake.callsWith("create:")) != 0 {
 		t.Fatalf("P2-12: dry-run must not call provider create: %v", env.fake.callsWith("create:"))

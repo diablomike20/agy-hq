@@ -24,7 +24,6 @@ var (
 	// spawnTaskWithOptionsFn is the production spawn: runWorkspaceSpawn links the pre-registered task to the new
 	// conversation from OnCascadeCreated, before the conversation receives its first prompt.
 	spawnTaskWithOptionsFn        = kernel.SpawnTaskWithOptions
-	spawnSubagentFn               = kernel.SpawnSubagent
 	syncConsoleFn                 = webui.SyncMarkdownConsole
 	verifyWorkspaceExecApprovalFn = approvals.VerifyAndConsumeWorkspaceExecApproval
 )
@@ -644,21 +643,23 @@ func runWorkspacePrune(vaultDir string, args []string, stdout, stderr io.Writer)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// hq spawn --workspace / hq subagent --workspace (Home placement)
+// hq spawn --workspace (Home placement)
 
 // workspaceSpawnRequest carries the already-resolved `hq spawn` inputs for a provider workspace spawn.
 type workspaceSpawnRequest struct {
-	Spec      string
-	ShareFrom string // create a shared-history sibling of this ledgered workspace (key or id)
-	TaskSlug  string
-	Title     string
-	Scope     string
-	Tier      string
-	Model     string
-	Prompt    string
-	Ephemeral bool
-	DryRun    bool
-	Force     bool
+	Spec                 string
+	ShareFrom            string // create a shared-history sibling of this ledgered workspace (key or id)
+	TaskSlug             string
+	Title                string
+	Scope                string
+	Tier                 string
+	Model                string
+	Prompt               string
+	Ephemeral            bool
+	OneShot              bool
+	NotifyConversationID string
+	DryRun               bool
+	Force                bool
 }
 
 func workspaceSpawnPrompt(acq kernel.WorkspaceAcquireResult, prompt string) string {
@@ -751,34 +752,38 @@ func runWorkspaceSpawn(vaultDir string, req workspaceSpawnRequest, stdout, stder
 	createdAt := time.Now().Format(time.RFC3339)
 	// Pre-register before SpawnTask so child SessionStart/Stop hooks can link immediately without race conditions.
 	_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
-		TaskSlug:      slug,
-		Title:         req.Title,
-		Kind:          "task",
-		Scope:         req.Scope,
-		Tier:          req.Tier,
-		Model:         req.Model,
-		CreatedAt:     createdAt,
-		LastUpdatedAt: createdAt,
-		LastSummary:   req.Prompt,
-		Status:        "active",
-		Ephemeral:     req.Ephemeral,
-		Workspaces:    bindings,
+		TaskSlug:             slug,
+		Title:                req.Title,
+		Kind:                 "task",
+		Scope:                req.Scope,
+		Tier:                 req.Tier,
+		Model:                req.Model,
+		CreatedAt:            createdAt,
+		LastUpdatedAt:        createdAt,
+		LastSummary:          req.Prompt,
+		Status:               "active",
+		Ephemeral:            req.Ephemeral,
+		OneShot:              req.OneShot,
+		NotifyConversationID: req.NotifyConversationID,
+		Workspaces:           bindings,
 	})
 	linkConversation := func(convID string) {
 		_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
-			TaskSlug:       slug,
-			Title:          req.Title,
-			Kind:           "task",
-			Scope:          req.Scope,
-			Tier:           req.Tier,
-			Model:          req.Model,
-			ConversationID: convID,
-			CreatedAt:      createdAt,
-			LastUpdatedAt:  time.Now().Format(time.RFC3339),
-			LastSummary:    req.Prompt,
-			Status:         "active",
-			Ephemeral:      req.Ephemeral,
-			Workspaces:     bindings,
+			TaskSlug:             slug,
+			Title:                req.Title,
+			Kind:                 "task",
+			Scope:                req.Scope,
+			Tier:                 req.Tier,
+			Model:                req.Model,
+			ConversationID:       convID,
+			CreatedAt:            createdAt,
+			LastUpdatedAt:        time.Now().Format(time.RFC3339),
+			LastSummary:          req.Prompt,
+			Status:               "active",
+			Ephemeral:            req.Ephemeral,
+			OneShot:              req.OneShot,
+			NotifyConversationID: req.NotifyConversationID,
+			Workspaces:           bindings,
 		})
 	}
 	trigger := "manual-spawn:" + slug
@@ -802,125 +807,6 @@ func runWorkspaceSpawn(vaultDir string, req workspaceSpawnRequest, stdout, stder
 	}
 	if spawnedID := kernel.ExtractUUID(out); spawnedID != "" {
 		linkConversation(spawnedID)
-	}
-	_ = syncConsoleFn(vaultDir)
-	fmt.Fprintln(stdout, out)
-	return 0
-}
-
-// workspaceSubagentRequest carries the resolved `hq subagent --workspace` / `hq spawn --subagent --workspace` inputs.
-type workspaceSubagentRequest struct {
-	CmdLabel   string
-	Spec       string
-	ShareFrom  string // create a shared-history sibling of this ledgered workspace (key or id)
-	ParentConv string
-	Role       string // already defaulted subagent role
-	TaskName   string
-	Prompt     string
-	Model      string
-	WorkDir    string
-	DryRun     bool
-	Force      bool
-}
-
-// runWorkspaceSubagentSpawn creates or attaches the workspace for a subagent (Home placement: the subagent still
-// runs in the default workspace project). A Front Desk parent makes the new Layer-1 subagent task the writer and
-// primary binder; a task parent makes its owning Layer-1 task the writer with a secondary binding. Bindings are
-// recorded after SpawnSubagent registers the task; a failed spawn rolls the workspace back.
-//
-// The W1 lease is already in force when the child receives its first prompt: AcquireWorkspace records writer_task
-// and lease_enforced before the spawn, and SpawnSubagent registers the Layer-1 subagent task with its conversation
-// ID (Front Desk parent) or records the nested parent edge (task parent) before it sends the prompt, so the child's
-// first write resolves to the writer task. The parent passed to SpawnSubagent is the one the owner was derived from.
-func runWorkspaceSubagentSpawn(vaultDir string, req workspaceSubagentRequest, stdout, stderr io.Writer) int {
-	if workspaceCallerBlockedByTaint(vaultDir, "subagent", stderr) || workspaceCallerBlockedAsAuto(vaultDir, "subagent --workspace", stderr) {
-		return 1
-	}
-	fqid, id, err := kernel.ParseWorkspaceSpec(req.Spec)
-	if err != nil {
-		fmt.Fprintf(stderr, "%s workspace error: %v\n", req.CmdLabel, err)
-		return 1
-	}
-	if strings.TrimSpace(req.ShareFrom) != "" && id != "" {
-		fmt.Fprintf(stderr, "%s workspace error: --share-from creates a new sibling workspace and cannot be combined with --workspace=<provider>:<id>\n", req.CmdLabel)
-		return 1
-	}
-	parent := strings.TrimSpace(req.ParentConv)
-	if parent == "" {
-		parent = vault.ResolveConversationID()
-	}
-	_, _, _, _, derivedSlug := kernel.ParseSubagentRole(req.Role, req.Model)
-	ownerSlug, role := "", workspace.RolePrimary
-	if kernel.IsFrontDeskConversation(vaultDir, parent) {
-		ownerSlug = derivedSlug
-	} else if t, ok := kernel.ResolveOwningTask(vaultDir, parent); ok && !strings.EqualFold(strings.TrimSpace(t.Status), "archived") {
-		// Nested subagents work for their owning Layer-1 task, which keeps its own primary workspace.
-		ownerSlug, role = t.TaskSlug, workspace.RoleSecondary
-	}
-	name := strings.TrimSpace(req.TaskName)
-	if name == "" {
-		name = derivedSlug
-	}
-	if id == "" {
-		if err := workspace.ValidateCreateName(name); err != nil {
-			fmt.Fprintf(stderr, "%s workspace error: %v (pass --task=<slug> to name the workspace)\n", req.CmdLabel, err)
-			return 1
-		}
-	}
-	if req.DryRun {
-		p, rErr := workspace.Resolve(vaultDir, fqid)
-		if rErr != nil {
-			fmt.Fprintf(stderr, "%s workspace error: %v\n", req.CmdLabel, rErr)
-			return 1
-		}
-		if id == "" && !p.Capabilities().Create {
-			fmt.Fprintf(stderr, "%s workspace error: %s does not support create\n", req.CmdLabel, fqid)
-			return 1
-		}
-		if strings.TrimSpace(req.ShareFrom) != "" && !p.Capabilities().SharedHistory {
-			fmt.Fprintf(stderr, "%s workspace error: %s does not support shared-history siblings\n", req.CmdLabel, fqid)
-			return 1
-		}
-		previewID := id
-		if previewID == "" {
-			previewID = name
-		}
-		fullPrompt := kernel.WorkspacePromptPreamble(fqid, previewID, workspace.RolePrimary, "<dry-run:"+fqid+":"+previewID+">", kernel.WorkspaceProviderSkill(p)) + "\n\nTask: " + req.Prompt
-		out, sErr := spawnSubagentFn(vaultDir, parent, req.Role, fullPrompt, req.Model, req.WorkDir, true, req.Force)
-		if sErr != nil {
-			fmt.Fprintf(stderr, "%s error: %v\n", req.CmdLabel, sErr)
-			return 1
-		}
-		fmt.Fprintln(stdout, out)
-		return 0
-	}
-	acq, err := kernel.AcquireWorkspace(vaultDir, kernel.WorkspaceAcquireOptions{
-		Provider:      fqid,
-		WorkspaceID:   id,
-		Name:          name,
-		ShareFrom:     req.ShareFrom,
-		TaskSlug:      ownerSlug,
-		Role:          role,
-		LeaseEnforced: ownerSlug != "",
-		Now:           time.Now(),
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "%s workspace error: %v\n", req.CmdLabel, err)
-		return 1
-	}
-	promptRole := workspace.RolePrimary
-	fullPrompt := kernel.WorkspacePromptPreamble(acq.Entry.Provider, acq.Entry.WorkspaceID, promptRole, acq.Entry.WorkDir, acq.Skill) + "\n\nTask: " + req.Prompt
-	out, err := spawnSubagentFn(vaultDir, parent, req.Role, fullPrompt, req.Model, req.WorkDir, req.DryRun, req.Force)
-	if err != nil {
-		if rbErr := kernel.RollbackAcquiredWorkspace(vaultDir, acq, ownerSlug); rbErr != nil {
-			fmt.Fprintf(stderr, "warning: workspace rollback incomplete: %v\n", rbErr)
-		}
-		_ = syncConsoleFn(vaultDir)
-		fmt.Fprintf(stderr, "%s error: %v\n", req.CmdLabel, err)
-		return 1
-	}
-	if ownerSlug != "" && acq.Binding.Key != "" {
-		_ = kernel.AddTaskWorkspaceBinding(vaultDir, ownerSlug, acq.Binding)
 	}
 	_ = syncConsoleFn(vaultDir)
 	fmt.Fprintln(stdout, out)

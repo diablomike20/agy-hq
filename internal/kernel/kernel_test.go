@@ -223,7 +223,7 @@ func TestSubagentRoleParsingAndLifecycle(t *testing.T) {
 	}
 }
 
-func TestResolveModelEnumAndSpawnSubagent(t *testing.T) {
+func TestResolveModelEnumAndSpawnTaskViaLS(t *testing.T) {
 	// 1. Static fallback resolution
 	enumVal, err := ResolveModelEnum("", "", "claude-opus-5-5-high")
 	if err != nil || enumVal != "MODEL_PLACEHOLDER_M402" {
@@ -271,6 +271,8 @@ func TestResolveModelEnumAndSpawnSubagent(t *testing.T) {
 		case "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage":
 			_ = json.NewDecoder(r.Body).Decode(&gotSendReq)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{})
+		case "/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{})
 		default:
 			http.NotFound(w, r)
 		}
@@ -282,39 +284,27 @@ func TestResolveModelEnumAndSpawnSubagent(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", lsAddr)
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "test-csrf")
 	t.Setenv("ANTIGRAVITY_PROJECT_ID", "proj-test-123")
+	t.Setenv("HQ_CONFIG_DIR", t.TempDir())
 
 	vaultDir := t.TempDir()
-	parentID := "00000000-0000-0000-0000-000000000001"
-	_ = SetFrontDesk(vaultDir, parentID, "")
-	role := "[deep] rfc-0005: Opus 5.5 Reviewer"
-	out, err := SpawnSubagent(vaultDir, parentID, role, "Review RFC-0005", "claude-opus-5-5-high", "", false)
+	out, err := SpawnTask(vaultDir, "manual-spawn:rfc-0005", "swe-pulse", "[Task:rfc-0005] Opus 5.5 Reviewer", "Review RFC-0005", "claude-opus-5-5-high", false)
 	if err != nil {
-		t.Fatalf("SpawnSubagent failed: %v", err)
+		t.Fatalf("SpawnTask failed: %v", err)
 	}
 	if !strings.Contains(out, "11111111-2222-3333-4444-555555555555") {
-		t.Fatalf("unexpected SpawnSubagent output: %s", out)
-	}
-	if gotStartReq["parentConversationId"] != parentID {
-		t.Fatalf("expected parentConversationId=%s, got %v", parentID, gotStartReq["parentConversationId"])
+		t.Fatalf("unexpected SpawnTask output: %s", out)
 	}
 	if gotStartReq["requestedModel"] != "MODEL_PLACEHOLDER_M402" {
 		t.Fatalf("expected requestedModel=MODEL_PLACEHOLDER_M402, got %v", gotStartReq["requestedModel"])
 	}
-	subDesc, _ := gotStartReq["subagentDescriptor"].(map[string]interface{})
-	if subDesc["typeName"] != "self" || subDesc["role"] != role {
-		t.Fatalf("unexpected subagentDescriptor: %+v", subDesc)
+	if _, hasParent := gotStartReq["parentConversationId"]; hasParent {
+		t.Fatalf("expected top-level StartCascade without parentConversationId, got %+v", gotStartReq)
 	}
-	scriptItem, _ := gotStartReq["agentScriptItem"].(map[string]interface{})
-	if scriptItem["name"] != "self" {
-		t.Fatalf("unexpected agentScriptItem: %+v", scriptItem)
+	if _, hasSub := gotStartReq["subagentDescriptor"]; hasSub {
+		t.Fatalf("expected top-level StartCascade without subagentDescriptor, got %+v", gotStartReq)
 	}
 	if gotSendReq["cascadeId"] != "11111111-2222-3333-4444-555555555555" {
-		t.Fatalf("expected fallback SendUserCascadeMessage for cascadeId, got %+v", gotSendReq)
-	}
-
-	tasks, err := ListTasks(vaultDir)
-	if err != nil || len(tasks) != 1 || tasks[0].ConversationID != "11111111-2222-3333-4444-555555555555" {
-		t.Fatalf("expected subagent registered in tasks.json, got %+v (%v)", tasks, err)
+		t.Fatalf("expected SendUserCascadeMessage for cascadeId, got %+v", gotSendReq)
 	}
 }
 
@@ -742,7 +732,7 @@ func TestBuildCascadeRequestBodyMutualExclusion(t *testing.T) {
 	expectedURI := "file://" + filepath.ToSlash(wsDir)
 
 	// 1. Both projectID and workspaceDir set -> projectEnvConfig only, no workspaceUris.
-	reqProj := buildCascadeRequestBody("MODEL_X", "", "", wsDir, "proj-123")
+	reqProj := buildCascadeRequestBody("MODEL_X", wsDir, "proj-123")
 	if _, hasProj := reqProj["projectEnvConfig"]; !hasProj {
 		t.Fatalf("expected projectEnvConfig when projectID is set")
 	}
@@ -751,7 +741,7 @@ func TestBuildCascadeRequestBodyMutualExclusion(t *testing.T) {
 	}
 
 	// 2. Empty/whitespace projectID and workspaceDir set -> workspaceUris only, no projectEnvConfig.
-	reqWS := buildCascadeRequestBody("MODEL_X", "parent-1", "[standard] scope: Role", wsDir, "   ")
+	reqWS := buildCascadeRequestBody("MODEL_X", wsDir, "   ")
 	if _, hasProj := reqWS["projectEnvConfig"]; hasProj {
 		t.Fatalf("expected projectEnvConfig to be omitted when projectID is empty, got %+v", reqWS["projectEnvConfig"])
 	}
@@ -759,12 +749,12 @@ func TestBuildCascadeRequestBodyMutualExclusion(t *testing.T) {
 	if len(uris) != 1 || uris[0] != expectedURI {
 		t.Fatalf("expected workspaceUris=[%q], got %+v", expectedURI, reqWS["workspaceUris"])
 	}
-	if reqWS["parentConversationId"] != "parent-1" {
-		t.Fatalf("expected parentConversationId=parent-1, got %v", reqWS["parentConversationId"])
+	if _, hasParent := reqWS["parentConversationId"]; hasParent {
+		t.Fatalf("expected no parentConversationId in buildCascadeRequestBody, got %v", reqWS["parentConversationId"])
 	}
 
 	// 3. Both empty -> neither field is set.
-	reqEmpty := buildCascadeRequestBody("MODEL_X", "", "", "", "")
+	reqEmpty := buildCascadeRequestBody("MODEL_X", "", "")
 	if _, hasProj := reqEmpty["projectEnvConfig"]; hasProj {
 		t.Fatalf("expected no projectEnvConfig when both are empty")
 	}
@@ -1059,8 +1049,8 @@ func TestVaultQuotaConfigMaxDailySpawnsAndInteractiveExemption(t *testing.T) {
 	if err := RecordSubagentSpawn(vaultDir, "[quick] repo: Lookup Helper", "flash_lite", "Check version"); err != nil {
 		t.Fatalf("RecordSubagentSpawn: %v", err)
 	}
-	if _, err := SpawnSubagent(vaultDir, fdConv, "[standard] repo: Unit Test Runner", "Run tests", "flash", vaultDir, true); err != nil {
-		t.Fatalf("SpawnSubagent dryRun: %v", err)
+	if _, err := SpawnTask(vaultDir, "manual-spawn:unit-tests", "swe-pulse", "[Task:repo] Unit Test Runner", "Run tests", "gemini-4-neon-medium", true); err != nil {
+		t.Fatalf("manual SpawnTask dryRun: %v", err)
 	}
 	if _, err := SpawnTask(vaultDir, "manual-spawn:design-rfc", "swe-pulse", "[Task:core] Design RFC", "Draft RFC", "gemini-4-carbon-high", true); err != nil {
 		t.Fatalf("manual SpawnTask dryRun: %v", err)
@@ -1088,13 +1078,14 @@ func TestVaultQuotaConfigMaxDailySpawnsAndInteractiveExemption(t *testing.T) {
 		t.Fatalf("expected CircuitOpen=true with Auto=2, Interactive=3, Total=5; got %+v", qTripped)
 	}
 
-	// 3. Even while automated CircuitOpen is tripped, interactive manual-spawn and Front Desk hq subagent STILL work!
+	// 3. Even while automated CircuitOpen is tripped, interactive manual-spawn and Front Desk subagent recording STILL work!
 	if _, err := SpawnTask(vaultDir, "manual-spawn:hotfix", "swe-pulse", "[Task:core] Hotfix", "Fix bug", "gemini-4-hydrogen-high", true); err != nil {
 		t.Fatalf("expected manual-spawn to succeed even when background CircuitOpen is true, got: %v", err)
 	}
-	if _, err := SpawnSubagent(vaultDir, fdConv, "[quick] core: Verifier", "Verify fix", "flash_lite", vaultDir, true); err != nil {
-		t.Fatalf("expected Front Desk SpawnSubagent to succeed even when background CircuitOpen is true, got: %v", err)
+	if err := RecordSubagentSpawn(vaultDir, "[quick] core: Verifier", "flash_lite", "Verify fix"); err != nil {
+		t.Fatalf("expected RecordSubagentSpawn to succeed even when background CircuitOpen is true, got: %v", err)
 	}
+	_ = fdConv
 
 	// 4. Raising max_daily_spawns via SetVaultMaxDailySpawns updates config.yaml in-place AND auto-clears CircuitOpen!
 	qRaised, err := SetVaultMaxDailySpawns(vaultDir, 25)

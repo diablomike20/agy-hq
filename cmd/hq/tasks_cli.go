@@ -379,16 +379,14 @@ func runArchiveCLI(vaultDir string, args []string) {
 
 }
 
-func runSpawnCLI(rootDir, vaultDir string, args []string) {
+func runSpawnCLI(vaultDir string, args []string) {
 	denyIfCallerTainted(vaultDir, "spawn")
 	fs := flag.NewFlagSet("spawn", flag.ExitOnError)
 	repoSpec := fs.String("repo", "", "Optional repo path or GitHub slug to create an isolated worktree for")
 	workspaceSpec := fs.String("workspace", "", "Optional workspace provider FQID, optionally :<existing-workspace-id>, to create or attach an isolated provider workspace (mutually exclusive with --repo)")
 	shareFrom := fs.String("share-from", "", "With --workspace=<provider-fqid>: create a shared-history sibling of this ledgered workspace (ledger key or workspace id)")
 	taskName := fs.String("task", "", "Short task slug for worktree and conversation title")
-	role := fs.String("role", "", "Optional subagent role when --subagent is set")
-	parentConv := fs.String("parent", "", "Optional parent conversation ID when --subagent is set (defaults to ANTIGRAVITY_CONVERSATION_ID)")
-	asSubagent := fs.Bool("subagent", false, "Launch as a nested child subagent under the parent conversation instead of a top-level sidebar thread")
+	bg := fs.Bool("bg", false, "Run as a single-round fire-and-forget background task; auto-notifies caller and archives from sidebar on completion")
 	prompt := fs.String("prompt", "", "Task instructions for the new conversation")
 	model := fs.String("model", "", "Optional model override (neon, hydrogen, flash, carbon, sonnet, opus, or full model ID)")
 	depth := fs.String("depth", "", "Optional thinking depth override (low, medium, high, xhigh)")
@@ -400,8 +398,8 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 	ignoreBudget := fs.Bool("ignore-budget", false, "Alias for --force to bypass daily token budget circuit breaker")
 	dryRun := fs.Bool("dry-run", false, "Simulate agentapi spawn")
 	_ = fs.Parse(args)
-	if *prompt == "" || (*taskName == "" && *role == "") {
-		fmt.Fprintln(os.Stderr, "usage: hq spawn --task=<slug> [--subagent] [--parent=<conv-id>] [--role=\"...\"] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--tier=quick|routine|standard|heavy|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--force] [--ignore-budget] --prompt=\"...\"")
+	if *prompt == "" || *taskName == "" {
+		fmt.Fprintln(os.Stderr, "usage: hq spawn [--bg] --task=<slug> [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--tier=quick|routine|standard|heavy|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--force] [--ignore-budget] --prompt=\"...\"")
 		os.Exit(1)
 	}
 	if strings.TrimSpace(*workspaceSpec) != "" && strings.TrimSpace(*repoSpec) != "" {
@@ -413,29 +411,38 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		os.Exit(1)
 	}
 	isForced := *force || *ignoreBudget
+	isOneShot := *bg
+	isEphemeral := *ephemeral || *bg
+	notifyConv := ""
+	if isOneShot {
+		notifyConv = strings.TrimSpace(vault.ResolveConversationID())
+		if notifyConv == "" {
+			if fd, ok := kernel.GetFrontDesk(vaultDir); ok {
+				notifyConv = strings.TrimSpace(fd.ConversationID)
+			}
+		}
+	}
 	resolvedModel, resolvedTier, _ := kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, *tier)
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
-	if *asSubagent {
-		runSubagentSpawnCLI(rootDir, vaultDir, "hq spawn --subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)
-		return
-	}
 	if strings.TrimSpace(*workspaceSpec) != "" {
 		wsTitle := fmt.Sprintf("[Task:%s] %s (%s/%s)", scope, *taskName, resolvedTier, resolvedModel)
 		if *titleOverride != "" {
 			wsTitle = *titleOverride
 		}
 		if code := runWorkspaceSpawn(vaultDir, workspaceSpawnRequest{
-			Spec:      *workspaceSpec,
-			ShareFrom: *shareFrom,
-			TaskSlug:  *taskName,
-			Title:     wsTitle,
-			Scope:     scope,
-			Tier:      resolvedTier,
-			Model:     resolvedModel,
-			Prompt:    *prompt,
-			Ephemeral: *ephemeral,
-			DryRun:    *dryRun,
-			Force:     isForced,
+			Spec:                 *workspaceSpec,
+			ShareFrom:            *shareFrom,
+			TaskSlug:             *taskName,
+			Title:                wsTitle,
+			Scope:                scope,
+			Tier:                 resolvedTier,
+			Model:                resolvedModel,
+			Prompt:               *prompt,
+			Ephemeral:            isEphemeral,
+			OneShot:              isOneShot,
+			NotifyConversationID: notifyConv,
+			DryRun:               *dryRun,
+			Force:                isForced,
 		}, os.Stdout, os.Stderr); code != 0 {
 			os.Exit(code)
 		}
@@ -451,12 +458,8 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		for _, p := range prevWTs {
 			prevSet[filepath.Clean(p)] = true
 		}
-		wtTask := *taskName
-		if wtTask == "" {
-			_, _, _, _, wtTask = kernel.ParseSubagentRole(*role, resolvedModel)
-		}
 		var err error
-		wtDir, err = worktree.Add(vaultDir, *repoSpec, wtTask, "")
+		wtDir, err = worktree.Add(vaultDir, *repoSpec, *taskName, "")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq spawn worktree error: %v\n", err)
 			os.Exit(1)
@@ -476,21 +479,46 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 	createdAt := time.Now().Format(time.RFC3339)
 	// Pre-register before SpawnTask so child SessionStart/Stop hooks can link immediately without race conditions.
 	_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
-		TaskSlug:      *taskName,
-		Title:         title,
-		Kind:          "task",
-		Scope:         scope,
-		Tier:          resolvedTier,
-		Model:         resolvedModel,
-		WorktreeDir:   wtDir,
-		RepoRoot:      repoRootPath,
-		CreatedAt:     createdAt,
-		LastUpdatedAt: createdAt,
-		LastSummary:   *prompt,
-		Status:        "active",
-		Ephemeral:     *ephemeral,
+		TaskSlug:             *taskName,
+		Title:                title,
+		Kind:                 "task",
+		Scope:                scope,
+		Tier:                 resolvedTier,
+		Model:                resolvedModel,
+		WorktreeDir:          wtDir,
+		RepoRoot:             repoRootPath,
+		CreatedAt:            createdAt,
+		LastUpdatedAt:        createdAt,
+		LastSummary:          *prompt,
+		Status:               "active",
+		Ephemeral:            isEphemeral,
+		OneShot:              isOneShot,
+		NotifyConversationID: notifyConv,
 	})
-	out, err := kernel.SpawnTask(vaultDir, "manual-spawn:"+*taskName, "swe-pulse", title, fullPrompt, resolvedModel, *dryRun, isForced)
+	linkTask := func(convID string) {
+		_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
+			TaskSlug:             *taskName,
+			Title:                title,
+			Kind:                 "task",
+			Scope:                scope,
+			Tier:                 resolvedTier,
+			Model:                resolvedModel,
+			WorktreeDir:          wtDir,
+			RepoRoot:             repoRootPath,
+			ConversationID:       convID,
+			CreatedAt:            createdAt,
+			LastUpdatedAt:        time.Now().Format(time.RFC3339),
+			LastSummary:          *prompt,
+			Status:               "active",
+			Ephemeral:            isEphemeral,
+			OneShot:              isOneShot,
+			NotifyConversationID: notifyConv,
+		})
+	}
+	out, err := kernel.SpawnTaskWithOptions(vaultDir, "manual-spawn:"+*taskName, "swe-pulse", title, fullPrompt, resolvedModel, *dryRun, kernel.SpawnTaskOptions{
+		Force:            isForced,
+		OnCascadeCreated: linkTask,
+	})
 	if err != nil {
 		kernel.RemoveUnboundTaskBySlug(vaultDir, *taskName)
 		if wtDir != "" && !wtExistedBefore {
@@ -501,53 +529,10 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		os.Exit(1)
 	}
 	if spawnedID := kernel.ExtractUUID(out); spawnedID != "" {
-		_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
-			TaskSlug:       *taskName,
-			Title:          title,
-			Kind:           "task",
-			Scope:          scope,
-			Tier:           resolvedTier,
-			Model:          resolvedModel,
-			WorktreeDir:    wtDir,
-			RepoRoot:       repoRootPath,
-			ConversationID: spawnedID,
-			CreatedAt:      createdAt,
-			LastUpdatedAt:  time.Now().Format(time.RFC3339),
-			LastSummary:    *prompt,
-			Status:         "active",
-		})
+		linkTask(spawnedID)
 	}
 	_ = webui.SyncMarkdownConsole(vaultDir)
 	fmt.Println(out)
-
-}
-
-func runSubagentCLI(rootDir, vaultDir string, args []string) {
-	denyIfCallerTainted(vaultDir, "subagent")
-	fs := flag.NewFlagSet("subagent", flag.ExitOnError)
-	role := fs.String("role", "", "Subagent role title, e.g. \"[deep] rfc-0005: Opus 5.5 Reviewer\"")
-	parentConv := fs.String("parent", "", "Parent conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
-	repoSpec := fs.String("repo", "", "Optional repo path or GitHub slug to create an isolated worktree for")
-	workspaceSpec := fs.String("workspace", "", "Optional workspace provider FQID, optionally :<existing-workspace-id>, to create or attach an isolated provider workspace (mutually exclusive with --repo)")
-	shareFrom := fs.String("share-from", "", "With --workspace=<provider-fqid>: create a shared-history sibling of this ledgered workspace (ledger key or workspace id)")
-	taskName := fs.String("task", "", "Optional worktree task slug")
-	scopeOverride := fs.String("scope", "", "Optional custom task scope")
-	prompt := fs.String("prompt", "", "Task instructions for the nested subagent")
-	model := fs.String("model", "", "Optional model override (neon, hydrogen, flash, carbon, sonnet, opus, or full model ID)")
-	depth := fs.String("depth", "", "Optional thinking depth override (low, medium, high, xhigh)")
-	tier := fs.String("tier", "", "Optional complexity tier override (quick, routine, standard, heavy, deep-medium, deep)")
-	force := fs.Bool("force", false, "Force spawn even if quota circuit breaker is open")
-	ignoreBudget := fs.Bool("ignore-budget", false, "Alias for --force to bypass daily token budget circuit breaker")
-	dryRun := fs.Bool("dry-run", false, "Simulate subagent spawn")
-	_ = fs.Parse(args)
-	if *prompt == "" || (*role == "" && *taskName == "") {
-		fmt.Fprintln(os.Stderr, "usage: hq subagent --role=\"[<tier>] <scope>: <role>\" [--tier=quick|routine|standard|heavy|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--parent=<conv-id>] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--task=<slug>] [--force] [--ignore-budget] --prompt=\"...\"")
-		os.Exit(1)
-	}
-	isForced := *force || *ignoreBudget
-	resolvedModel, resolvedTier, _ := kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, *tier)
-	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
-	runSubagentSpawnCLI(rootDir, vaultDir, "hq subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)
 
 }
 
@@ -839,61 +824,6 @@ func printTaskBoardLine(t kernel.ActiveTask, now time.Time) {
 	if summary != "" {
 		fmt.Printf("                Summary: %s\n", summary)
 	}
-}
-
-func runSubagentSpawnCLI(rootDir, vaultDir, cmdLabel, parentConv, role, scope, repoSpec, workspaceSpec, shareFrom, taskName, prompt, resolvedModel, resolvedTier string, dryRun, isForced bool) {
-	subRole := role
-	if subRole == "" {
-		subRole = fmt.Sprintf("[%s] %s: %s", resolvedTier, scope, taskName)
-	}
-	if strings.TrimSpace(shareFrom) != "" && strings.TrimSpace(workspaceSpec) == "" {
-		fmt.Fprintf(os.Stderr, "%s: --share-from requires --workspace=<provider-fqid>\n", cmdLabel)
-		os.Exit(1)
-	}
-	if strings.TrimSpace(workspaceSpec) != "" {
-		if strings.TrimSpace(repoSpec) != "" {
-			fmt.Fprintf(os.Stderr, "%s: --workspace and --repo are mutually exclusive (--repo is the git worktree path)\n", cmdLabel)
-			os.Exit(1)
-		}
-		if code := runWorkspaceSubagentSpawn(vaultDir, workspaceSubagentRequest{
-			CmdLabel:   cmdLabel,
-			Spec:       workspaceSpec,
-			ShareFrom:  shareFrom,
-			ParentConv: parentConv,
-			Role:       subRole,
-			TaskName:   taskName,
-			Prompt:     prompt,
-			Model:      resolvedModel,
-			WorkDir:    resolveDefaultWorkDir(rootDir),
-			DryRun:     dryRun,
-			Force:      isForced,
-		}, os.Stdout, os.Stderr); code != 0 {
-			os.Exit(code)
-		}
-		return
-	}
-	fullPrompt := prompt
-	workDir := resolveDefaultWorkDir(rootDir)
-	if repoSpec != "" {
-		wtSlug := taskName
-		if wtSlug == "" {
-			_, _, _, _, wtSlug = kernel.ParseSubagentRole(subRole, resolvedModel)
-		}
-		wtDir, err := worktree.Add(vaultDir, repoSpec, wtSlug, "")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s worktree error: %v\n", cmdLabel, err)
-			os.Exit(1)
-		}
-		workDir = wtDir
-		fullPrompt = fmt.Sprintf("Work inside the isolated git worktree at %s.\n\nTask: %s", wtDir, prompt)
-	}
-	out, err := kernel.SpawnSubagent(vaultDir, parentConv, subRole, fullPrompt, resolvedModel, workDir, dryRun, isForced)
-	_ = webui.SyncMarkdownConsole(vaultDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s error: %v\n", cmdLabel, err)
-		os.Exit(1)
-	}
-	fmt.Println(out)
 }
 
 func runReopenTaskCLI(vaultDir string, args []string) {

@@ -426,10 +426,7 @@ func main() {
 		}
 
 	case "spawn":
-		runSpawnCLI(rootDir, vaultDir, os.Args[2:])
-
-	case "subagent":
-		runSubagentCLI(rootDir, vaultDir, os.Args[2:])
+		runSpawnCLI(vaultDir, os.Args[2:])
 
 	case "gchat":
 		runGChatCLI(rootDir, vaultDir, os.Args[2:])
@@ -566,8 +563,7 @@ Commands:
   worktree <add|list|attach|remove|prune>  Manage isolated git worktrees & prune merged orphans in <vault>/worktrees/
   workspace <providers|list|create|adopt|status|handoff|unbind|remove|own|prune>  Manage pluggable provider workspaces (RFC-0025)
   gchat <init|spaces|search|read|draft|triage> Layer 1 Google Chat primitives & sidecar precheck
-  spawn --task=<slug> --prompt="..."  Spawn a dedicated Task Conversation in an isolated worktree
-  subagent --role="..." --model=...   Spawn a nested child subagent under the current conversation
+  spawn [--bg] --task=<slug> --prompt="..."  Spawn a Task Conversation (or --bg single-round async task) in an isolated worktree/workspace
   complete <task-slug-or-conv-id>     Mark an active task as completed
   archive <task-slug-or-conv-id>      Archive a completed task conversation
   reopen <task-slug-or-conv-id>       Reopen an archived task conversation (recalls from cold archive if needed)

@@ -1248,14 +1248,27 @@ func TestCUJ11_SubagentLifecycleAndTaskboardTracking(t *testing.T) {
 		}
 	}
 
-	// Also verify hq subagent dry-run:
-	// Calling hq subagent with non-front-desk parent must NOT increment quota
-	if _, err := env.run("", "subagent", "--role=\"[standard] test: Worker\"", "--model=flash", "--parent="+subConv, "--prompt=\"Nested CLI worker\"", "--dry-run"); err != nil {
-		t.Fatalf("hq subagent dry-run: %v", err)
+	// Also verify hq spawn --bg dry-run registers OneShot/Ephemeral/NotifyConversationID cleanly
+	// and does not trip automated spawn budgets (RFC-0028):
+	if _, err := env.run("", "spawn", "--bg", "--task=bg-dry-check", "--model=flash", "--prompt=One-shot async check", "--dry-run"); err != nil {
+		t.Fatalf("hq spawn --bg dry-run: %v", err)
 	}
-	qAfterCLI := kernel.LoadQuota(env.vaultDir)
-	if qAfterCLI.SpawnsToday != 2 {
-		t.Fatalf("expected SpawnsToday to remain 2 after nested hq subagent, got %d", qAfterCLI.SpawnsToday)
+	allBGTasks, _ := kernel.ListTasks(env.vaultDir)
+	var bgTask kernel.ActiveTask
+	foundBG := false
+	for _, tItem := range allBGTasks {
+		if tItem.TaskSlug == "bg-dry-check" {
+			bgTask = tItem
+			foundBG = true
+			break
+		}
+	}
+	if !foundBG || !bgTask.OneShot || !bgTask.Ephemeral || bgTask.NotifyConversationID != deskConv {
+		t.Fatalf("expected --bg task registered with OneShot=true, Ephemeral=true, NotifyConversationID=%s; got found=%v %+v", deskConv, foundBG, bgTask)
+	}
+	// Removed legacy `hq subagent` verb must exit non-zero cleanly:
+	if _, err := env.run("", "subagent", "--role=[standard] test: Worker", "--prompt=legacy", "--dry-run"); err == nil {
+		t.Fatalf("expected removed `hq subagent` CLI command to fail")
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/events"
 	"github.com/zjshen14/agy-hq/internal/outbox"
 	"github.com/zjshen14/agy-hq/internal/routing"
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/watcher"
 )
 
@@ -58,6 +59,95 @@ func DeliverMessageToSession(vaultDir, sessionID, title, text string, dryRun boo
 		outStr = fmt.Sprintf("delivered via agentapi (%s)", sessionID)
 	}
 	return outStr, nil
+}
+
+// DeliverOneShotMessageFn is the injectable delivery function used by NotifyOneShotTaskCompletion (tests may override).
+var DeliverOneShotMessageFn = DeliverMessageToSession
+
+// ClaimOneShotTaskNotification atomically marks a OneShot (`hq spawn --bg`) task's NotifiedAt
+// timestamp under the tasks.json store lock so completion notifications are delivered at most once.
+func ClaimOneShotTaskNotification(vaultDir, slugOrConvID, nowISO string) (ActiveTask, bool) {
+	slugOrConvID = strings.TrimSpace(slugOrConvID)
+	if slugOrConvID == "" {
+		return ActiveTask{}, false
+	}
+	if strings.TrimSpace(nowISO) == "" {
+		nowISO = time.Now().Format(time.RFC3339)
+	}
+	var claimed ActiveTask
+	ok := false
+	_ = UpdateTasks(vaultDir, func(tasks []ActiveTask) ([]ActiveTask, bool, error) {
+		for i := range tasks {
+			if tasks[i].TaskSlug == slugOrConvID || tasks[i].ConversationID == slugOrConvID {
+				if !tasks[i].OneShot || strings.TrimSpace(tasks[i].NotifyConversationID) == "" || strings.TrimSpace(tasks[i].NotifiedAt) != "" {
+					return tasks, false, nil
+				}
+				tasks[i].NotifiedAt = nowISO
+				claimed = tasks[i]
+				ok = true
+				return tasks, true, nil
+			}
+		}
+		return tasks, false, nil
+	})
+	return claimed, ok
+}
+
+// FormatOneShotCompletionMessage formats the concise completion takeaway delivered to Front Desk
+// when an `hq spawn --bg` (OneShot) task finishes cleanly, errors, or runs tainted.
+func FormatOneShotCompletionMessage(task ActiveTask, summary, errText string, tainted bool) (title, body string) {
+	slug := strings.TrimSpace(task.TaskSlug)
+	if slug == "" {
+		slug = strings.TrimSpace(task.ConversationID)
+	}
+	convRef := ""
+	if cid := strings.TrimSpace(task.ConversationID); cid != "" {
+		convRef = fmt.Sprintf(" ([View Thread](conversation://%s))", cid)
+	}
+	if tainted {
+		return fmt.Sprintf("[HQ] Background Task %s Completed", slug),
+			fmt.Sprintf("🛡️ Background task `%s` completed (tainted session — inspect thread directly)%s", slug, convRef)
+	}
+	errTrim := strings.TrimSpace(errText)
+	sumTrim := strings.TrimSpace(summary)
+	if sumTrim == "" {
+		sumTrim = strings.TrimSpace(task.LastSummary)
+	}
+	if errTrim != "" {
+		msg := fmt.Sprintf("⚠️ Background task `%s` stopped with an error%s\n\nError: %s", slug, convRef, store.TruncateRunes(errTrim, 400))
+		if sumTrim != "" {
+			msg += "\n\n" + store.TruncateRunes(sumTrim, 800)
+		}
+		return fmt.Sprintf("[HQ] Background Task %s Error", slug), msg
+	}
+	if sumTrim == "" {
+		sumTrim = "Task completed."
+	}
+	return fmt.Sprintf("[HQ] Background Task %s Completed", slug),
+		fmt.Sprintf("✅ Background task `%s` completed%s\n\n%s", slug, convRef, store.TruncateRunes(sumTrim, 1200))
+}
+
+// NotifyOneShotTaskCompletion atomically claims the NotifiedAt guard for a OneShot (`hq spawn --bg`) task
+// and delivers its completion takeaway to NotifyConversationID at most once.
+func NotifyOneShotTaskCompletion(vaultDir, slugOrConvID, summary, errText string, tainted bool, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	claimed, ok := ClaimOneShotTaskNotification(vaultDir, slugOrConvID, now.UTC().Format(time.RFC3339))
+	if !ok {
+		return false, nil
+	}
+	targetConv := strings.TrimSpace(claimed.NotifyConversationID)
+	if targetConv == "" || strings.EqualFold(targetConv, strings.TrimSpace(claimed.ConversationID)) {
+		return false, nil
+	}
+	title, body := FormatOneShotCompletionMessage(claimed, summary, errText, tainted)
+	deliver := DeliverOneShotMessageFn
+	if deliver == nil {
+		deliver = DeliverMessageToSession
+	}
+	_, err := deliver(vaultDir, targetConv, title, body, false)
+	return true, err
 }
 
 // RemoveUnboundTaskBySlug removes any pre-registered active task matching slug that has not bound a ConversationID yet.

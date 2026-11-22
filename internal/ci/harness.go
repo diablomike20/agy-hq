@@ -303,7 +303,7 @@ var (
 		"worktree": true, "workspace": true, "heartbeat": true,
 		"claim-desk": true, "release-desk": true, "adopt": true,
 		"complete": true, "archive": true, "reopen": true,
-		"spawn": true, "subagent": true,
+		"spawn": true,
 		"gmail": true, "gchat": true,
 		"daemon": true, "webui": true, "memory": true,
 		"tasks": true, "outbox": true, "ideas": true, "goals": true,

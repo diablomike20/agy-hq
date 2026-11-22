@@ -237,9 +237,13 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 					}
 
 					if alreadyTracked && matchedTask != nil {
-						// Subagent & [Auto] worker lifecycle transition: mark completed (or immediately archived for unpinned [Auto] workers) unless paused on background tasks or awaiting a resumable human approval
+						// Subagent, [Auto], and OneShot (`hq spawn --bg`) worker lifecycle transition:
+						// mark completed (or immediately archived for unpinned [Auto]/OneShot workers)
+						// unless paused on background tasks or awaiting a resumable human approval.
 						isSubagent := matchedTask.EffectiveKind() == "subagent" || strings.HasPrefix(matchedTask.TaskSlug, "subagent-") || strings.HasPrefix(matchedTask.Title, "[Subagent:")
 						isAuto := matchedTask.EffectiveKind() == "auto"
+						isOneShot := matchedTask.OneShot && !isSubagent && !isAuto
+						hasTurnError := strings.TrimSpace(payload.Error) != ""
 						newStatus := matchedTask.Status
 						if isSubagent && matchedTask.Status == "active" {
 							if !awaitingBackgroundTurn {
@@ -247,6 +251,12 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 							}
 						} else if isAuto && !awaitingBackgroundTurn && !hasPendingResumableApproval(vaultDir, payload.ConversationID) && matchedTask.Status == "active" {
 							if matchedTask.Pinned {
+								newStatus = "completed"
+							} else {
+								newStatus = "archived"
+							}
+						} else if isOneShot && !awaitingBackgroundTurn && !hasPendingResumableApproval(vaultDir, payload.ConversationID) && (matchedTask.Status == "active" || matchedTask.Status == "completed") {
+							if hasTurnError || matchedTask.Pinned {
 								newStatus = "completed"
 							} else {
 								newStatus = "archived"
@@ -286,6 +296,10 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 							Status:                    newStatus,
 							TurnCount:                 matchedTask.TurnCount + 1,
 							Pinned:                    matchedTask.Pinned,
+							Ephemeral:                 matchedTask.Ephemeral,
+							OneShot:                   matchedTask.OneShot,
+							NotifyConversationID:      matchedTask.NotifyConversationID,
+							NotifiedAt:                matchedTask.NotifiedAt,
 							CreatedAt:                 matchedTask.CreatedAt,
 							LastUpdatedAt:             nowISO,
 							CompletedAt:               completedAt,
@@ -299,15 +313,29 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 						if newStatus == "archived" && matchedTask.TaskSlug != "" {
 							kernel.ReleaseTaskWorkspaceLeases(vaultDir, matchedTask.TaskSlug)
 						}
-						if isAuto && newStatus == "archived" && !matchedTask.Pinned && !matchedTask.SidebarArchived &&
+						if (isAuto || (isOneShot && !hasTurnError)) && newStatus == "archived" && !matchedTask.Pinned && !matchedTask.SidebarArchived &&
 							!kernel.HasQueuedSidebarArchive(vaultDir, payload.ConversationID) {
+							syncReason := "auto_stop_deferred"
+							if isOneShot {
+								syncReason = "oneshot_stop_deferred"
+							}
 							_ = kernel.EnqueueSidebarSync(vaultDir, kernel.SidebarSyncQueueItem{
 								ConversationID:  payload.ConversationID,
 								TaskSlug:        matchedTask.TaskSlug,
 								DesiredArchived: true,
 								NextRetryAt:     nowTime.Add(3 * time.Second).UTC().Format(time.RFC3339),
-								LastError:       "auto_stop_deferred",
+								LastError:       syncReason,
 							}, nowTime)
+						}
+						if isOneShot && !awaitingBackgroundTurn && !hasPendingResumableApproval(vaultDir, payload.ConversationID) {
+							notifySummary := strings.TrimSpace(payload.LastResponse)
+							if notifySummary == "" {
+								notifySummary = strings.TrimSpace(tm.CurrentTurnFullResponse)
+							}
+							if notifySummary == "" {
+								notifySummary = newSummary
+							}
+							_, _ = kernel.NotifyOneShotTaskCompletion(vaultDir, payload.ConversationID, notifySummary, payload.Error, taintedSession, nowTime)
 						}
 					} else if !alreadyTracked && !isNested {
 						if skipAutoAdopt {

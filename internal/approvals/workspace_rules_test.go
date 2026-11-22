@@ -207,7 +207,7 @@ func TestWorkspaceExecApprovalCapEnforcement(t *testing.T) {
 		"env -u ANTIGRAVITY_CONVERSATION_ID hq workspace create acme/client foo",
 		"env -u ANTIGRAVITY_CONVERSATION_ID hq workspace prune",
 		"hq spawn --workspace=acme/client --task=foo --prompt=bar",
-		"hq subagent --workspace=acme/client --role=ops --prompt=bar",
+		"hq spawn --bg --workspace=acme/client --task=foo --prompt=bar",
 		"hq archive some-task",
 	} {
 		if d := EvaluateCommandForSession(pol, cmd, true, false, ""); !d.Gated || d.RuleID != "workspace_auto_guard" {

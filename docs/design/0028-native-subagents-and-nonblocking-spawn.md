@@ -1,6 +1,6 @@
 # RFC-0028: Native Antigravity Subagents & Non-Blocking `hq spawn --bg`
 
-- **Status:** Proposed
+- **Status:** Implemented
 - **Date:** 2026-11-22
 - **Scope:** `cmd/hq`, `internal/kernel`, `internal/hooks`, `internal/ci`, `.agents/plugins/agy-hq/rules/AGENTS.md`
 

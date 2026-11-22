@@ -550,7 +550,7 @@ func discoverLSCredentials(vaultDir string) (lsCredentials, bool) {
 	return lsCredentials{}, false
 }
 
-func buildCascadeRequestBody(modelEnum, parentConvID, role, workspaceDir, projectID string) map[string]interface{} {
+func buildCascadeRequestBody(modelEnum, workspaceDir, projectID string) map[string]interface{} {
 	reqBody := map[string]interface{}{
 		"baseTrajectoryIdentifier": map[string]interface{}{
 			"lastActiveDoc": true,
@@ -571,16 +571,6 @@ func buildCascadeRequestBody(modelEnum, parentConvID, role, workspaceDir, projec
 				},
 			},
 		},
-	}
-	if parentConvID != "" {
-		reqBody["parentConversationId"] = parentConvID
-		reqBody["subagentDescriptor"] = map[string]interface{}{
-			"typeName": "self",
-			"role":     role,
-		}
-		reqBody["agentScriptItem"] = map[string]interface{}{
-			"name": "self",
-		}
 	}
 	projectID = strings.TrimSpace(projectID)
 	workspaceDir = strings.TrimSpace(workspaceDir)

@@ -215,7 +215,7 @@ func HandleSessionStart(r io.Reader, w io.Writer, vaultDir string) error {
 				"## 🎯 Active Role: [HQ] Front Desk Coordinator (NON-BLOCKING)\n"+
 					"- You are the single Front Desk intake coordinator (`%s`) · Active Vault: `%s`.\n"+
 					"- **Hard Mechanical Limit:** You have at most **3 inline lookup tool calls** per turn, and direct code/worktree edits or test runs are mechanically blocked by PreToolUse hooks on this thread.\n"+
-					"- For ANY bug investigation, root-cause analysis, or code change, **delegate immediately on Turn 1** via `invoke_subagent` (working in `<vault>/worktrees/<repo>-<task>/`) or `hq spawn` so the user can keep chatting without waiting.\n"+
+					"- For ANY bug investigation, root-cause analysis, or code change, **delegate immediately on Turn 1** via `hq spawn --bg` (single-round background task that keeps your chat input non-blocking and delivers the takeaway when done) or `hq spawn` (multi-turn sidebar thread) so the user can keep chatting without waiting. Reserve native `invoke_subagent` on Front Desk for specialized built-ins (`browser`, `image-generator`).\n"+
 					"- **Sidebar Pin Recommendation:** %s",
 				payload.ConversationID,
 				vaultDir,
