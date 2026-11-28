@@ -503,7 +503,7 @@ func TestSidebarArchiveSevenSafetyGates(t *testing.T) {
 }
 
 func TestSidebarOfflineQueueSupersessionHeartbeatAndTerminalPruning(t *testing.T) {
-	now := time.Date(2026, 11, 14, 16, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
 	mockLS := newMockLSServer(t, "offline-csrf")
 	vaultDir := t.TempDir()
 
