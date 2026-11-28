@@ -44,6 +44,8 @@ description: >-
    - Backfill verified household autofill details (phone, home address, legal names, travel KTN/loyalty IDs, emergency contacts — never passwords/SSNs/cards) into `hq memory profile set --section=<self|addresses|household|travel|emergency> --key=<k> --value="<v>"` without duplicating messaging handles/Chat spaces from `entities/`.
 4. **Keep `local/MEMORY.md` Strictly to `## Active Priorities` ($\le 40$ lines & $\le 2,200$ bytes):**
    - Remove completed tasks, deleted worktrees, and redundant fact/topic duplicates from `local/MEMORY.md`.
+5. **Auto-Sync Confirmed Travel Timezones (RFC-0031):**
+   - When verified conversation history or trip notes confirm an active or upcoming trip/on-site in another timezone (backed by concrete flights, hotels, or confirmed dates — never casual mentions of other cities), upsert the linked Goal (`hq goals add --slug=<trip> --window-start=<start> --window-end=<end> --tz=<IANA> --blocks-availability [--space=<slug>]`) so watchers, briefs, and quiet hours shift to local time automatically.
 
 ### Stage 4: Verified RSI v2 (`hq rsi`), Lifecycle Compaction & Vault Commit
 1. **Run the Impact-Weighted, Held-Out RSI v2 Pipeline (RFC-0029 — Never Unilaterally Edit `SKILL.md`, Overlay Rules, or Kernel Code):**
