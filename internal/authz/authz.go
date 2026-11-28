@@ -172,15 +172,16 @@ var (
 	}
 
 	forbiddenDelegateVerbPrefixes = map[string]bool{
-		"status": true,
-		"watch":  true,
-		"gmail":  true,
-		"gchat":  true,
-		"memory": true,
-		"offer":  true,
-		"timers": true,
-		"goals":  true,
-		"brief":  true,
+		"status":  true,
+		"watch":   true,
+		"monitor": true,
+		"gmail":   true,
+		"gchat":   true,
+		"memory":  true,
+		"offer":   true,
+		"timers":  true,
+		"goals":   true,
+		"brief":   true,
 	}
 )
 

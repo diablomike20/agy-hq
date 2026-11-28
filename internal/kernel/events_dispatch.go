@@ -535,7 +535,7 @@ func DispatchOutboxToFrontDesk(vaultDir string, now time.Time, dryRun bool) (int
 	if len(delivered) > 0 {
 		_ = channels.EnqueueOutboxInterrupts(vaultDir, fd.ConversationID, delivered, now)
 	}
-	if outbox.InQuietHours(outbox.LoadAttentionConfig(vaultDir), now) {
+	if outbox.InQuietHoursForVault(vaultDir, outbox.LoadAttentionConfig(vaultDir), now) {
 		_ = channels.EnqueuePendingInterruptsForQuietExemptBridges(vaultDir, fd.ConversationID, now)
 	}
 	_, _ = channels.SyncAndFlush(context.Background(), vaultDir, now, dryRun)

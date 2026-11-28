@@ -57,47 +57,54 @@ type CoalescedBullet struct {
 // OutboxItem represents a proactive insight, rollup item, or actionable idea persisted
 // in local/memory/outbox/items.jsonl.
 type OutboxItem struct {
-	ID                     string            `json:"id"`
-	CreatedAt              string            `json:"createdAt"`
-	SourceSkill            string            `json:"sourceSkill"`
-	SourceConvID           string            `json:"sourceConvId,omitempty"`
-	Scope                  string            `json:"scope,omitempty"`
-	Tier                   string            `json:"tier"` // interrupt | brief_rollup | ideas_feed | silent_ledger
-	Title                  string            `json:"title"`
-	Summary                string            `json:"summary"`
-	IncidentKey            string            `json:"incidentKey,omitempty"`
-	EntityKey              string            `json:"entityKey,omitempty"`
-	State                  string            `json:"state,omitempty"`
-	AvailableForDispatchAt string            `json:"availableForDispatchAt,omitempty"`
-	CorrelatedFromID       string            `json:"correlatedFromId,omitempty"`
-	CorrelatedCount        int               `json:"correlatedCount,omitempty"`
-	CoalescedItems         []CoalescedBullet `json:"coalescedItems,omitempty"`
-	Decisions              []DecisionOption  `json:"decisions,omitempty"`
-	ProposalIDs            []string          `json:"proposalIds,omitempty"`
-	SuggestedSlug          string            `json:"suggestedSlug,omitempty"`
-	Critical               bool              `json:"critical,omitempty"`
-	Force                  bool              `json:"force,omitempty"`
-	Tainted                bool              `json:"tainted,omitempty"`
-	Connector              string            `json:"connector,omitempty"`
-	Account                string            `json:"account,omitempty"`
-	ThreadKey              string            `json:"threadKey,omitempty"`
-	BriefLeaseID           string            `json:"briefLeaseId,omitempty"`
-	BriefLeaseExpiresAt    string            `json:"briefLeaseExpiresAt,omitempty"`
-	BriefLeaseConvID       string            `json:"briefLeaseConvId,omitempty"`
-	DispatchClaimUntil     string            `json:"dispatchClaimUntil,omitempty"`
-	Status                 string            `json:"status"` // pending | dispatching | delivered | promoted | snoozed | dismissed | acted_handled
-	DismissReason          string            `json:"dismissReason,omitempty"`
-	ActionResult           string            `json:"actionResult,omitempty"`
-	ActedAt                string            `json:"actedAt,omitempty"`
-	SnoozeUntil            string            `json:"snoozeUntil,omitempty"`
-	ParkHorizon            string            `json:"parkHorizon,omitempty"`
-	DowngradedBy           string            `json:"downgradedBy,omitempty"`
-	CoalescedCount         int               `json:"coalescedCount,omitempty"`
-	DeliveryAttempts       int               `json:"deliveryAttempts,omitempty"`
-	NextAttemptAt          string            `json:"nextAttemptAt,omitempty"`
-	LastDeliveryError      string            `json:"lastDeliveryError,omitempty"`
-	UpdatedAt              string            `json:"updatedAt"`
+	ID                     string             `json:"id"`
+	CreatedAt              string             `json:"createdAt"`
+	SourceSkill            string             `json:"sourceSkill"`
+	SourceConvID           string             `json:"sourceConvId,omitempty"`
+	Scope                  string             `json:"scope,omitempty"`
+	Tier                   string             `json:"tier"` // interrupt | brief_rollup | ideas_feed | silent_ledger
+	Title                  string             `json:"title"`
+	Summary                string             `json:"summary"`
+	IncidentKey            string             `json:"incidentKey,omitempty"`
+	EntityKey              string             `json:"entityKey,omitempty"`
+	State                  string             `json:"state,omitempty"`
+	AvailableForDispatchAt string             `json:"availableForDispatchAt,omitempty"`
+	CorrelatedFromID       string             `json:"correlatedFromId,omitempty"`
+	CorrelatedCount        int                `json:"correlatedCount,omitempty"`
+	CoalescedItems         []CoalescedBullet  `json:"coalescedItems,omitempty"`
+	Decisions              []DecisionOption   `json:"decisions,omitempty"`
+	ProposalIDs            []string           `json:"proposalIds,omitempty"`
+	SuggestedSlug          string             `json:"suggestedSlug,omitempty"`
+	Critical               bool               `json:"critical,omitempty"`
+	Force                  bool               `json:"force,omitempty"`
+	Tainted                bool               `json:"tainted,omitempty"`
+	Connector              string             `json:"connector,omitempty"`
+	Account                string             `json:"account,omitempty"`
+	ThreadKey              string             `json:"threadKey,omitempty"`
+	BriefLeaseID           string             `json:"briefLeaseId,omitempty"`
+	BriefLeaseExpiresAt    string             `json:"briefLeaseExpiresAt,omitempty"`
+	BriefLeaseConvID       string             `json:"briefLeaseConvId,omitempty"`
+	DispatchClaimUntil     string             `json:"dispatchClaimUntil,omitempty"`
+	Status                 string             `json:"status"` // pending | dispatching | delivered | promoted | snoozed | dismissed | acted_handled
+	DismissReason          string             `json:"dismissReason,omitempty"`
+	ActionResult           string             `json:"actionResult,omitempty"`
+	ActedAt                string             `json:"actedAt,omitempty"`
+	SnoozeUntil            string             `json:"snoozeUntil,omitempty"`
+	ParkHorizon            string             `json:"parkHorizon,omitempty"`
+	DowngradedBy           string             `json:"downgradedBy,omitempty"`
+	Corroboration          *CorroborationSpec `json:"corroboration,omitempty"`
+	ProvenanceNote         string             `json:"provenanceNote,omitempty"`
+	ReconciledByID         string             `json:"reconciledById,omitempty"`
+	CoalescedCount         int                `json:"coalescedCount,omitempty"`
+	DeliveryAttempts       int                `json:"deliveryAttempts,omitempty"`
+	NextAttemptAt          string             `json:"nextAttemptAt,omitempty"`
+	LastDeliveryError      string             `json:"lastDeliveryError,omitempty"`
+	UpdatedAt              string             `json:"updatedAt"`
 }
+
+// RegisteredActiveTimezoneResolver resolves a Vault's active travel/goal IANA timezone (RFC-0031 §3.2)
+// without introducing an import cycle from internal/outbox to internal/kernel.
+var RegisteredActiveTimezoneResolver func(vaultDir, homeTZ string, now time.Time) *time.Location
 
 // QuietHoursConfig configures DND quiet hours for proactive interrupts.
 type QuietHoursConfig struct {
@@ -105,7 +112,16 @@ type QuietHoursConfig struct {
 	Start               string `json:"start"`    // HH:MM (24-hour)
 	End                 string `json:"end"`      // HH:MM (24-hour)
 	Timezone            string `json:"timezone"` // IANA timezone, e.g. America/Los_Angeles
+	FollowActiveTZ      *bool  `json:"followActiveTz,omitempty"`
 	AllowCriticalBreach bool   `json:"allowCriticalBreach"`
+}
+
+// EffectiveFollowActiveTZ reports whether quiet hours should shift to the Vault's Active Timezone (default true).
+func (q QuietHoursConfig) EffectiveFollowActiveTZ() bool {
+	if q.FollowActiveTZ != nil {
+		return *q.FollowActiveTZ
+	}
+	return true
 }
 
 // ScopeAttentionRule downgrades non-critical interrupts for matching scopes during a schedule window.
@@ -125,6 +141,7 @@ type AttentionConfig struct {
 	CooldownRaw               string               `json:"cooldownRaw,omitempty"`
 	CoalesceWindowRaw         string               `json:"coalesceWindowRaw,omitempty"`
 	CorrelationWindowRaw      string               `json:"correlationWindowRaw,omitempty"`
+	CorroborationResolvedTier string               `json:"corroborationResolvedTier,omitempty"`
 	ScopeRules                []ScopeAttentionRule `json:"scopeRules,omitempty"`
 }
 
@@ -228,6 +245,10 @@ func ParseAttentionConfig(content string) AttentionConfig {
 					cfg.IncidentCorrelationWindow = d
 					cfg.CorrelationWindowRaw = val
 				}
+			case "corroboration_resolved_tier":
+				if val != "" {
+					cfg.CorroborationResolvedTier = normalizeTier(val)
+				}
 			}
 			continue
 		}
@@ -252,6 +273,9 @@ func ParseAttentionConfig(content string) AttentionConfig {
 				if val != "" {
 					cfg.QuietHours.Timezone = val
 				}
+			case "follow_active_tz":
+				b := strings.EqualFold(val, "true") || val == "1" || strings.EqualFold(val, "yes")
+				cfg.QuietHours.FollowActiveTZ = &b
 			case "allow_critical_breach":
 				cfg.QuietHours.AllowCriticalBreach = strings.EqualFold(val, "true") || val == "1" || strings.EqualFold(val, "yes")
 			}
@@ -331,6 +355,11 @@ func ParseHHMMMinutes(s string) (int, bool) {
 
 // InQuietHours returns true if reference time now falls within the configured DND quiet window.
 func InQuietHours(cfg AttentionConfig, now time.Time) bool {
+	return InQuietHoursAt(cfg, nil, now)
+}
+
+// InQuietHoursAt evaluates quiet hours using overrideLoc when non-nil, else cfg.QuietHours.Timezone.
+func InQuietHoursAt(cfg AttentionConfig, overrideLoc *time.Location, now time.Time) bool {
 	if !cfg.QuietHours.Enabled {
 		return false
 	}
@@ -339,10 +368,13 @@ func InQuietHours(cfg AttentionConfig, now time.Time) bool {
 	if !ok1 || !ok2 {
 		return false
 	}
-	loc := now.Location()
-	if tz := strings.TrimSpace(cfg.QuietHours.Timezone); tz != "" {
-		if l, err := time.LoadLocation(tz); err == nil {
-			loc = l
+	loc := overrideLoc
+	if loc == nil {
+		loc = now.Location()
+		if tz := strings.TrimSpace(cfg.QuietHours.Timezone); tz != "" {
+			if l, err := time.LoadLocation(tz); err == nil {
+				loc = l
+			}
 		}
 	}
 	localNow := now.In(loc)
@@ -355,6 +387,19 @@ func InQuietHours(cfg AttentionConfig, now time.Time) bool {
 	}
 	// Overnight window (e.g. 22:00 -> 07:30)
 	return curMin >= startMin || curMin < endMin
+}
+
+// InQuietHoursForVault resolves the Vault's Active Timezone (when follow_active_tz is true)
+// before checking DND quiet hours (RFC-0031 §3.2).
+func InQuietHoursForVault(vaultDir string, cfg AttentionConfig, now time.Time) bool {
+	if !cfg.QuietHours.Enabled {
+		return false
+	}
+	var overrideLoc *time.Location
+	if strings.TrimSpace(vaultDir) != "" && cfg.QuietHours.EffectiveFollowActiveTZ() && RegisteredActiveTimezoneResolver != nil {
+		overrideLoc = RegisteredActiveTimezoneResolver(vaultDir, cfg.QuietHours.Timezone, now)
+	}
+	return InQuietHoursAt(cfg, overrideLoc, now)
 }
 
 func itemsFilePath(vaultDir string) string {
@@ -849,6 +894,15 @@ func EvaluateDelivery(existing []OutboxItem, cfg AttentionConfig, now time.Time,
 		if cfg.CoalesceWindow > 0 && !item.Critical && !item.Force && strings.TrimSpace(item.AvailableForDispatchAt) == "" {
 			item.AvailableForDispatchAt = now.Add(cfg.CoalesceWindow).UTC().Format(time.RFC3339)
 		}
+		// 5d. RFC-0031 Mode B auto-inferred CorroborationSpec & independent smart HoldWindow.
+		if spec := InferCorroborationSpec(item, now); spec != nil {
+			item.Corroboration = spec
+			if !item.Critical && !item.Force && strings.TrimSpace(item.AvailableForDispatchAt) == "" {
+				if holdUntil := ComputeCorroborationHoldUntil(spec, now); holdUntil != "" {
+					item.AvailableForDispatchAt = holdUntil
+				}
+			}
+		}
 	}
 
 	return item, false
@@ -876,6 +930,11 @@ func Add(vaultDir string, item OutboxItem, now time.Time) (OutboxItem, bool, err
 	}
 
 	cfg := LoadAttentionConfig(vaultDir)
+	if cfg.QuietHours.Enabled && cfg.QuietHours.EffectiveFollowActiveTZ() && RegisteredActiveTimezoneResolver != nil {
+		if loc := RegisteredActiveTimezoneResolver(vaultDir, cfg.QuietHours.Timezone, now); loc != nil && loc.String() != "" {
+			cfg.QuietHours.Timezone = loc.String()
+		}
+	}
 	nowStr := now.UTC().Format(time.RFC3339)
 	if strings.TrimSpace(item.ID) == "" {
 		item.ID = generateID(now)
@@ -918,6 +977,8 @@ func Add(vaultDir string, item OutboxItem, now time.Time) (OutboxItem, bool, err
 				}
 			}
 		}
+		// RFC-0031 §5.4: Auto-reconcile any prior open/delivered failure interrupt matched by a late-arriving receipt/resolution.
+		_ = ReconcileLateArrivalUnlocked(existing, evaluated, now)
 		existing = append(existing, evaluated)
 		return SaveCanonicalUnlocked(vaultDir, existing)
 	})

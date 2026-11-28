@@ -508,6 +508,10 @@ func main() {
 
 	case "pulse", "space", "cancel", "approvals":
 		runProactiveV3CLI(vaultDir, os.Args[1], os.Args[2:])
+	case "tz":
+		runTimezoneCLI(vaultDir, os.Args[2:])
+	case "monitor":
+		runMonitorCLI(vaultDir, os.Args[2:])
 
 	default:
 		printUsage()

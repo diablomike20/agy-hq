@@ -51,6 +51,7 @@ type AddGoalOptions struct {
 	WindowStartAt       string
 	WindowEndAt         string
 	Timezone            string
+	FollowTimezone      *bool
 	BlocksAvailability  bool
 	RequiredCoverageTag string
 	ParkedUntil         string
@@ -244,6 +245,10 @@ func AddGoalWithOptions(vaultDir string, opts AddGoalOptions, now time.Time) (Go
 				if s := strings.TrimSpace(opts.Timezone); s != "" {
 					goals[i].Timezone = s
 				}
+				if opts.FollowTimezone != nil {
+					ft := *opts.FollowTimezone
+					goals[i].FollowTimezone = &ft
+				}
 				if opts.BlocksAvailability {
 					goals[i].BlocksAvailability = true
 				}
@@ -273,6 +278,7 @@ func AddGoalWithOptions(vaultDir string, opts AddGoalOptions, now time.Time) (Go
 			WindowStartAt:       strings.TrimSpace(opts.WindowStartAt),
 			WindowEndAt:         strings.TrimSpace(opts.WindowEndAt),
 			Timezone:            strings.TrimSpace(opts.Timezone),
+			FollowTimezone:      opts.FollowTimezone,
 			BlocksAvailability:  opts.BlocksAvailability,
 			RequiredCoverageTag: strings.TrimSpace(opts.RequiredCoverageTag),
 			ParkedUntil:         strings.TrimSpace(opts.ParkedUntil),
@@ -498,4 +504,72 @@ func UnparkGoal(vaultDir, goalSlug string, now time.Time) (Goal, error) {
 		return fmt.Errorf("goal %q not found", goalSlug)
 	})
 	return out, err
+}
+
+// ShouldFollowTimezone reports whether this Goal's Timezone should shift the Vault's Active Timezone
+// while `now` falls within [WindowStartAt, WindowEndAt] (RFC-0031 §3.1).
+func (g Goal) ShouldFollowTimezone() bool {
+	if strings.TrimSpace(g.Timezone) == "" {
+		return false
+	}
+	if g.FollowTimezone != nil {
+		return *g.FollowTimezone
+	}
+	return g.BlocksAvailability
+}
+
+// UpdateGoalChecklistLeg updates a specific leg/checklist item's status, time window, externalRef, or status note
+// in one deterministic command (RFC-0031 §6.2 `hq goals update-leg`).
+func UpdateGoalChecklistLeg(vaultDir, goalSlug, itemID, status, windowStart, windowEnd, externalRef, note string, now time.Time) (Goal, ChecklistItem, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	goalSlug = strings.TrimSpace(goalSlug)
+	target := strings.TrimSpace(itemID)
+	if goalSlug == "" || target == "" {
+		return Goal{}, ChecklistItem{}, fmt.Errorf("both goal slug and checklist item ID are required")
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	var outG Goal
+	var outC ChecklistItem
+	err := withGoalsLock(vaultDir, func() error {
+		goals, lErr := loadGoalsUnlocked(vaultDir)
+		if lErr != nil {
+			return lErr
+		}
+		for i := range goals {
+			if goals[i].Slug != goalSlug {
+				continue
+			}
+			for j := range goals[i].Checklist {
+				c := &goals[i].Checklist[j]
+				if c.ID != target && !strings.EqualFold(c.Title, target) {
+					continue
+				}
+				if strings.TrimSpace(status) != "" {
+					c.Status = normalizeChecklistStatus(status)
+				}
+				if strings.TrimSpace(windowStart) != "" {
+					c.WindowStartAt = strings.TrimSpace(windowStart)
+				}
+				if strings.TrimSpace(windowEnd) != "" {
+					c.WindowEndAt = strings.TrimSpace(windowEnd)
+				}
+				if strings.TrimSpace(externalRef) != "" {
+					c.ExternalRef = strings.TrimSpace(externalRef)
+				}
+				if strings.TrimSpace(note) != "" {
+					c.StatusNote = strings.TrimSpace(note)
+				}
+				c.UpdatedAt = nowStr
+				goals[i].UpdatedAt = nowStr
+				outG = goals[i]
+				outC = *c
+				return saveGoalsUnlocked(vaultDir, goals)
+			}
+			return fmt.Errorf("checklist item %q not found in goal %q", target, goalSlug)
+		}
+		return fmt.Errorf("goal %q not found", goalSlug)
+	})
+	return outG, outC, err
 }

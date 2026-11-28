@@ -79,6 +79,10 @@ const (
 	MaxDelegateTransportTimeoutMs   = 30000
 	MinDelegateTransportPollSeconds = 15
 	MaxDelegateTransportBodyRunes   = 32768
+
+	// MonitorProviderProtocolV1 is the frozen JSON-over-stdio protocol for pack live monitor providers (RFC-0031 §4.3).
+	MonitorProviderProtocolV1   = "hq-monitor-provider/v1"
+	MaxMonitorProviderTimeoutMs = 15000
 )
 
 var (
@@ -268,6 +272,17 @@ type DelegateTransportSpec struct {
 	Capabilities        DelegateTransportCapabilitiesSpec `json:"capabilities,omitempty"`
 }
 
+// MonitorProviderSpec declares a pack-extensible live monitor provider in hq-extension.json (RFC-0031 §4.3).
+// Its runtime FQID is "<pack>/<id>"; command[0] is SHA-256 pinned in private/trust.json.
+type MonitorProviderSpec struct {
+	ID          string   `json:"id"`
+	Protocol    string   `json:"protocol"`
+	Description string   `json:"description,omitempty"`
+	Command     []string `json:"command"`
+	EnvAllow    []string `json:"env_allow,omitempty"`
+	TimeoutMs   int      `json:"timeout_ms,omitempty"`
+}
+
 // PackComponents indexes all hq-mediated surfaces inside a companion extension plugin.
 type PackComponents struct {
 	Connectors         []string                     `json:"connectors,omitempty"`
@@ -283,6 +298,7 @@ type PackComponents struct {
 	ChannelBridges     []ChannelBridgeSpec          `json:"channel_bridges,omitempty"`
 	WorkspaceProviders []WorkspaceProviderSpec      `json:"workspace_providers,omitempty"`
 	DelegateTransports []DelegateTransportSpec      `json:"delegate_transports,omitempty"`
+	MonitorProviders   []MonitorProviderSpec        `json:"monitor_providers,omitempty"`
 }
 
 // PackManifest represents <plugin>/hq-extension.json.
@@ -537,6 +553,16 @@ func LintPack(packDir string) ([]string, error) {
 		}
 		seenDelegateTransportIDs[dt.ID] = true
 	}
+	seenMonitorProviderIDs := make(map[string]bool)
+	for _, mp := range m.Components.MonitorProviders {
+		if err := ValidateMonitorProviderSpec(m.ID, mp); err != nil {
+			return nil, err
+		}
+		if seenMonitorProviderIDs[mp.ID] {
+			return nil, fmt.Errorf("duplicate monitor_providers id %q in hq-extension.json", mp.ID)
+		}
+		seenMonitorProviderIDs[mp.ID] = true
+	}
 
 	return warnings, nil
 }
@@ -659,6 +685,44 @@ func ListActiveDelegateTransports(vaultDir string) []ActiveDelegateTransport {
 				FQID:     dp.ID + "/" + dt.ID,
 				PackPath: dp.Path,
 				Spec:     dt,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FQID < out[j].FQID })
+	return out
+}
+
+// ValidateMonitorProviderSpec validates a single monitor_providers entry (RFC-0031 §4.3).
+func ValidateMonitorProviderSpec(_ string, mp MonitorProviderSpec) error {
+	return validateComponentCommandAndEnv(
+		"monitor_provider", mp.ID, mp.Protocol, MonitorProviderProtocolV1,
+		mp.Command, mp.EnvAllow, mp.TimeoutMs, MaxMonitorProviderTimeoutMs,
+		"a shell, generic interpreter, or hq itself",
+	)
+}
+
+// ActiveMonitorProvider pairs a validated monitor provider spec with its owning trusted pack.
+type ActiveMonitorProvider struct {
+	PackID   string
+	FQID     string
+	PackPath string
+	Spec     MonitorProviderSpec
+}
+
+// ListActiveMonitorProviders returns all enabled, trusted, and re-validated monitor providers.
+func ListActiveMonitorProviders(vaultDir string) []ActiveMonitorProvider {
+	packs := LoadActiveTrustedPacks(vaultDir)
+	var out []ActiveMonitorProvider
+	for _, dp := range packs {
+		for _, mp := range dp.Manifest.Components.MonitorProviders {
+			if ValidateMonitorProviderSpec(dp.ID, mp) != nil {
+				continue
+			}
+			out = append(out, ActiveMonitorProvider{
+				PackID:   dp.ID,
+				FQID:     dp.ID + "/" + mp.ID,
+				PackPath: dp.Path,
+				Spec:     mp,
 			})
 		}
 	}

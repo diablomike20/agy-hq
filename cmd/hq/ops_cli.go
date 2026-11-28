@@ -22,6 +22,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/githooks"
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/monitors"
 	"github.com/zjshen14/agy-hq/internal/obs"
 	"github.com/zjshen14/agy-hq/internal/plugin"
 	"github.com/zjshen14/agy-hq/internal/pulse"
@@ -146,10 +147,12 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 			_, _, lastFDSize, lastFDMod := obs.FrontDeskTranscriptStamp(vaultDir)
 			fastTicker := time.NewTicker(15 * time.Second)
 			cronTicker := time.NewTicker(30 * time.Second)
+			monitorTicker := time.NewTicker(60 * time.Second)
 			pulseTicker := time.NewTicker(15 * time.Minute)
 			hbTicker := time.NewTicker(30 * time.Minute)
 			defer fastTicker.Stop()
 			defer cronTicker.Stop()
+			defer monitorTicker.Stop()
 			defer pulseTicker.Stop()
 			defer hbTicker.Stop()
 			for {
@@ -198,6 +201,13 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 					// RFC-0025: non-blocking single-flight probe drain + cadence-gated status refresh (no-op without a ledger).
 					triggerWorkspaceMaintenance(now)
 					if len(gkActs) > 0 || snapsPublished > 0 || kernel.HasMaterialDispatchActions(acts) {
+						_ = webui.SyncMarkdownConsole(vaultDir)
+					}
+				case <-monitorTicker.C:
+					now := time.Now()
+					if mRep, mErr := monitors.RunDue(context.Background(), vaultDir, monitors.RunOptions{Now: now, DryRun: *dryRun}); mErr == nil && (mRep.Alerted > 0 || mRep.Completed > 0 || mRep.Expired > 0) {
+						_, _ = kernel.DispatchOutboxToFrontDesk(vaultDir, now, *dryRun)
+						_, _ = channels.SyncAndFlush(context.Background(), vaultDir, now, *dryRun)
 						_ = webui.SyncMarkdownConsole(vaultDir)
 					}
 				case <-pulseTicker.C:

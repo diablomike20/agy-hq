@@ -25,8 +25,9 @@ import (
 type ScheduleTrigger struct {
 	ID                string   `json:"id"`
 	Cron              string   `json:"cron"`
-	Mode              string   `json:"mode,omitempty"` // front_desk_cron | isolated_worker | daemon_gatekeeper
-	Tier              string   `json:"tier,omitempty"` // quick | routine | standard | heavy | deep_routine | deep
+	TZMode            string   `json:"tzMode,omitempty"` // fixed (default) | active (RFC-0031)
+	Mode              string   `json:"mode,omitempty"`   // front_desk_cron | isolated_worker | daemon_gatekeeper
+	Tier              string   `json:"tier,omitempty"`   // quick | routine | standard | heavy | deep_routine | deep
 	Model             string   `json:"model"`
 	Skill             string   `json:"skill"`
 	Prompt            string   `json:"prompt,omitempty"`
@@ -203,6 +204,8 @@ func parseScheduleField(s *ScheduleTrigger, line string) {
 		s.PrecheckCmd = parseTriggersStringList(rawVal)
 	case "dedup_mode":
 		s.DedupMode = val
+	case "tz_mode":
+		s.TZMode = strings.ToLower(strings.TrimSpace(val))
 	case "delivery":
 		s.Delivery = val
 	case "catch_up":

@@ -59,6 +59,10 @@
 | **CUJ-47** | Composable Living Spaces, Locale-Neutral vs. Vault i18n, 0-Token `dataSources` & CSP Sandbox | `hq space create|refresh|sync-goal|export-artifact`, `:4242/living-spaces/<slug>` | `TestCUJ47_ComposableLivingSpacesI18nDataSourcesAndCSPSandbox` |
 | **CUJ-48** | 4-Tab Console UX, Per-Turn Multi-Model Token Calibration, Disjoint Tree Attribution, `512k` Ceiling & Dual-Artifact Front Desk Lifecycle | `hq obs tokens|top|anomalies`, `hq console`, `hq hook session-start|pre-tool`, `hq claim-desk`, `:4242/` | `TestCUJ48_ConsoleUXTokenCalibrationAndDualArtifactSync` |
 | **CUJ-49** | RSI v2 Impact-Weighted Trace Eval, Risk-Tiered Behavioral Probes, Shared Memory/RSI Spine & Safe Nightly Staging | `hq rsi record-correction|context|hypothesize --from-json|probes|record-probe|stage-nightly|eval|compact`, `hq memory dream-plan`, `hq reject`, `hq doctor` | `TestCUJ49_RSIV2ImpactWeightedEvalAndSafeGating` |
+| **CUJ-50** | Active Timezone Resolution, Travel-Aware Watchers/Quiet Hours & Living Space Goal Linkage | `hq tz status|set|clear`, `hq space create --window-start/--window-end/--tz`, `kernel.ResolveActiveTimezone`, `outbox.InQuietHoursForVault` | `TestCUJ50_ActiveTimezoneResolutionAndQuietHours` |
+| **CUJ-51** | Ephemeral Goal-Bound Live Monitors, Multi-Source Freshness, SSRF/Taint Guards & Baseline-After-Delivery | `hq monitor add|list|check|pause|resume|remove`, `hq goals watch`, `internal/monitors`, `hq_builtin: monitors` | `TestCUJ51_EphemeralGoalBoundLiveMonitors` |
+| **CUJ-52** | Mode B Verify-Before-Interrupt Connector Corroboration & Late-Arrival Auto-Reconciliation | `hq outbox add`, `outbox.DispatchPendingInterrupts`, `outbox.ReconcileLateArrivalUnlocked` | `TestCUJ52_VerifyBeforeInterruptCorroborationAndLateReconcile` |
+| **CUJ-53** | Zero-Infra Family Intake (`hq goals update-leg`, `hq space note`), ICS Monitor & RSI v2 Synergy | `hq goals update-leg`, `hq space note`, `monitors.FetchICSFeed`, `rsi.ListAdvisories` | `TestCUJ53_ZeroInfraFamilyIntakeICSAndRSISynergy` |
 
 ---
 
@@ -409,3 +413,26 @@
 ## CUJ-49: RSI v2 Impact-Weighted Trace Eval, Risk-Tiered Behavioral Probes, Shared Memory/RSI Spine & Safe Nightly Staging ([RFC-0029](../design/0029-rsi-v2-trace-eval-and-heldout-ratchet.md))
 1. **Shared Memory/RSI Spine & Semantic Synthesis (`hq rsi record-correction`, `hq memory dream-plan`, `hq rsi context`, `hq rsi hypothesize --from-json`):** Records immediate user workflow corrections (`pendingRsiCount >= 1` waking `dream-plan`), flags Ring-3 `Playbook-Owner: skill:<slug>` collisions with installed skills (`skill_playbook_collision`), returns bounded PII-scrubbed evidence packets via `hq rsi context`, and synthesizes rationale-bearing Ring-2 rules strictly targeting named skills (retiring `general.md`).
 2. **Risk-Tiered Safety Gates, 1-Tap Morning Brief Staging, Tombstones & Held-Out Eval (`hq rsi verify|probes|record-probe|stage-nightly|eval|compact`, `hq reject`, `hq doctor`):** Rejects Critic-1 drawbacks and Critic-2 *Evolve-IPI* / security-downgrade rules, holds high-risk external-facing skills until a diff-SHA-bound 6-case behavioral probe passes while staging low-risk rules into 1-tap `RFC-0027` Morning Brief cards (`<= 2/night`), records negative-memory tombstones on `hq reject`, computes deterministic 50/50 Selection vs. Held-Out telemetry via `hq rsi eval`, and cleans up retired `general.md` and stale drafts via `hq rsi compact`.
+
+---
+
+## CUJ-50: Active Timezone Resolution, Travel-Aware Watchers/Quiet Hours & Living Space Goal Linkage ([RFC-0031](../design/0031-live-monitors-and-verify-before-interrupt.md))
+1. **Automatic Active Timezone Shifting (`hq tz status|set|clear`, `hq space create --window-start/--window-end/--tz`):** Auto-scaffolds a linked timezone-bearing `blocksAvailability` Goal from a Living Space, resolves Active TZ in deterministic priority (`override` → active `Goal.Timezone` → home TZ), shifts `tz_mode: active` schedules (`gmail-inbox-watch`, `morning-brief`, `sleep-consolidate`) and `quiet_hours` to local travel time while keeping `tz_mode: fixed` clocks pinned, and blocks double daily fires across eastward TZ shifts.
+
+---
+
+## CUJ-51: Ephemeral Goal-Bound Live Monitors, Multi-Source Freshness, SSRF/Taint Guards & Baseline-After-Delivery ([RFC-0031](../design/0031-live-monitors-and-verify-before-interrupt.md))
+1. **0-Token Live Pollers & Ring-0 Safety (`hq monitor add|list|check|pause|resume|remove`, `hq goals watch`):** Enforces post-DNS SSRF IP firewalling (`http://`, loopback, RFC1918, metadata blocked), asymmetric `monitors.allowed_hosts` (owner-interactive public HTTPS allowed, `unattended_auto` fail-closed), and tainted-session denial (`Invariant M1`).
+2. **Freshness Conflict Resolution, Commit-Baseline-After-Delivery & Living Space Binding (`internal/monitors/`, `hq_builtin: "monitors"`):** Supports `http_json`, `http_text`, `ics_feed`, and SHA-256-pinned `hq-monitor-provider/v1` packs, prefers strictly fresher `source_updated_at` snapshots across conflicting boards with transparent provenance, suppresses transient self-cleared blips on Phase B live re-verify, advances `Monitor.Baseline` strictly after delivery succeeds (100% silent on sub-threshold/unchanged ticks), and refreshes Living Space tables in `0` LLM tokens.
+
+---
+
+## CUJ-52: Mode B Verify-Before-Interrupt Connector Corroboration & Late-Arrival Auto-Reconciliation ([RFC-0031](../design/0031-live-monitors-and-verify-before-interrupt.md))
+1. **Pre-Dispatch Failure Corroboration (`hq outbox add`, `DispatchPendingInterrupts` Phase B):** Auto-infers `CorroborationSpec` in Go for payment/billing/CI failure interrupts with a `3m` smart hold independent of legacy `coalesce_window: "0s"`, queries the originating connector at `0` LLM tokens before waking the user, downgrades confirmed resolved failures (e.g. settled receipt / passing retry) to `silent_ledger`, and fails open with a provenance caveat when offline.
+2. **Late-Arrival Auto-Reconciliation (`ReconcileLateArrivalUnlocked`):** Automatically marks prior open/delivered negative-polarity interrupts `acted_handled` (`auto_resolved_by_followup`) when a matching settled receipt or passing build arrives within `2h`.
+
+---
+
+## CUJ-53: Zero-Infra Family Intake (`hq goals update-leg`, `hq space note`), ICS Monitor & RSI v2 Synergy ([RFC-0031](../design/0031-live-monitors-and-verify-before-interrupt.md))
+1. **1-Step Owner-Forward Updates & Shared Calendar Monitoring (`hq goals update-leg`, `hq space note`, `ics_feed`):** Updates Goal legs and appends timestamped notes into linked Living Spaces in one deterministic command while monitoring read-only `.ics` feeds under strict Ring-0 channel boundaries.
+2. **RSI v2 Proactive Synergy (`rsi.ListAdvisories`):** Emits `proactive_tuning` advisories for noisy `monitor` / Ring-0 `inbox-triage` dismissals and suggests compiling recurring manual status checks into `0`-token `hq monitor` pollers.

@@ -5,6 +5,7 @@
 schedules:
   - id: gmail-inbox-watch
     cron: "CRON_TZ=America/Los_Angeles */15 7-22 * * *"
+    tz_mode: active
     mode: daemon_gatekeeper
     tier: quick
     precheck_cmd: ["hq", "watch", "precheck", "--connector=gmail", "--json"]
@@ -14,12 +15,14 @@ schedules:
     skill: inbox-triage
   - id: morning-brief
     cron: "CRON_TZ=America/Los_Angeles 30 7 * * *"
+    tz_mode: active
     mode: front_desk_cron
     tier: routine
     delivery: interrupt
     skill: morning-brief
   - id: sleep-consolidate
     cron: "CRON_TZ=America/Los_Angeles 30 23 * * *"
+    tz_mode: active
     mode: daemon_gatekeeper
     tier: deep-medium
     precheck_cmd: ["hq", "memory", "dream-plan", "--precheck"]

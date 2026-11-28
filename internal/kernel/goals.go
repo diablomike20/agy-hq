@@ -67,6 +67,7 @@ type Goal struct {
 	WindowStartAt       string          `json:"windowStartAt,omitempty"`       // RFC3339 or YYYY-MM-DD
 	WindowEndAt         string          `json:"windowEndAt,omitempty"`         // RFC3339 or YYYY-MM-DD
 	Timezone            string          `json:"timezone,omitempty"`            // IANA timezone
+	FollowTimezone      *bool           `json:"followTimezone,omitempty"`      // RFC-0031: override active TZ during window (defaults true when BlocksAvailability)
 	BlocksAvailability  bool            `json:"blocksAvailability,omitempty"`  // unavailable/freeze window
 	RequiredCoverageTag string          `json:"requiredCoverageTag,omitempty"` // daily coverage tag invariant
 	ParkedUntil         string          `json:"parkedUntil,omitempty"`         // YYYY-MM-DD, RFC3339, or "after:<goal-slug>"

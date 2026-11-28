@@ -1,6 +1,7 @@
 package outbox
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
@@ -99,6 +100,9 @@ func FormatInterruptCard(it OutboxItem) string {
 	if summary != "" {
 		sb.WriteString("\n\n" + summary)
 	}
+	if prov := SanitizeAntiCue(it.ProvenanceNote, 240); prov != "" {
+		sb.WriteString("\n\n> *" + prov + "*")
+	}
 	if len(it.CoalescedItems) > 0 {
 		sb.WriteString(fmt.Sprintf("\n\n**Grouped Updates (+%d within burst window):**", len(it.CoalescedItems)))
 		for _, ci := range it.CoalescedItems {
@@ -137,7 +141,7 @@ func DispatchPendingInterrupts(vaultDir string, now time.Time, deliverFn Interru
 		now = time.Now()
 	}
 	cfg := LoadAttentionConfig(vaultDir)
-	inQuiet := InQuietHours(cfg, now)
+	inQuiet := InQuietHoursForVault(vaultDir, cfg, now)
 	nowStr := now.UTC().Format(time.RFC3339)
 	claimUntilStr := now.Add(DispatchingClaimTTL).UTC().Format(time.RFC3339)
 
@@ -196,20 +200,41 @@ func DispatchPendingInterrupts(vaultDir string, now time.Time, deliverFn Interru
 		return nil, err
 	}
 
-	// Phase B: Deliver outside the lock so slow LS/HTTP calls never block producers.
+	// Phase B: Verify & deliver outside the lock so slow HTTP/connector/LS calls never block producers.
 	type deliveryOutcome struct {
-		id  string
-		err error
+		id   string
+		err  error
+		ver  VerificationResult
+		item OutboxItem
 	}
 	outcomes := make(map[string]deliveryOutcome, len(claimed))
 	for _, it := range claimed {
+		ver := VerifyPendingInterrupt(context.Background(), vaultDir, cfg, it, now)
+		if ver.Verdict == VerifyDowngrade {
+			outcomes[it.ID] = deliveryOutcome{id: it.ID, ver: ver, item: it}
+			continue
+		}
+		if strings.TrimSpace(ver.UpdatedTitle) != "" {
+			it.Title = ver.UpdatedTitle
+		}
+		if strings.TrimSpace(ver.UpdatedSummary) != "" {
+			it.Summary = ver.UpdatedSummary
+		}
+		if strings.TrimSpace(ver.ProvenanceNote) != "" {
+			it.ProvenanceNote = ver.ProvenanceNote
+		}
 		card := FormatInterruptCard(it)
 		dErr := deliverFn(it, card)
-		outcomes[it.ID] = deliveryOutcome{id: it.ID, err: dErr}
+		outcomes[it.ID] = deliveryOutcome{id: it.ID, err: dErr, ver: ver, item: it}
 	}
 
 	// Phase C: Re-acquire RankOutbox, reload items.jsonl, and commit outcomes.
 	var delivered []OutboxItem
+	type baselineCommit struct {
+		monitorID string
+		snapshot  []byte
+	}
+	var baselineCommits []baselineCommit
 	err = WithOutboxLock(vaultDir, func() error {
 		items, lErr := LoadAllUnlocked(vaultDir)
 		if lErr != nil {
@@ -224,6 +249,30 @@ func DispatchPendingInterrupts(vaultDir string, now time.Time, deliverFn Interru
 			}
 			it.DispatchClaimUntil = ""
 			it.UpdatedAt = nowStr
+			if out.ver.Verdict == VerifyDowngrade {
+				downTier := normalizeTier(out.ver.DowngradeTier)
+				if downTier == TierInterrupt {
+					downTier = TierSilentLedger
+				}
+				it.Tier = downTier
+				it.DowngradedBy = out.ver.DowngradedBy
+				if it.DowngradedBy == "" {
+					it.DowngradedBy = "corroborated_resolved"
+				}
+				if out.ver.ProvenanceNote != "" {
+					it.ProvenanceNote = out.ver.ProvenanceNote
+				}
+				if out.ver.ResolutionRef != "" {
+					it.ActionResult = out.ver.ResolutionRef
+				}
+				if downTier == TierSilentLedger {
+					it.Status = StatusDelivered
+				} else {
+					it.Status = StatusPending
+				}
+				dirty = true
+				continue
+			}
 			if out.err != nil {
 				it.Status = StatusPending
 				it.DeliveryAttempts++
@@ -238,11 +287,20 @@ func DispatchPendingInterrupts(vaultDir string, now time.Time, deliverFn Interru
 				dirty = true
 				continue
 			}
+			it.Title = out.item.Title
+			it.Summary = out.item.Summary
+			it.ProvenanceNote = out.item.ProvenanceNote
 			it.Status = StatusDelivered
 			it.DeliveryAttempts++
 			it.NextAttemptAt = ""
 			it.LastDeliveryError = ""
 			delivered = append(delivered, *it)
+			if it.Corroboration != nil && it.Corroboration.Mode == VerifyModeMonitorRefetch && strings.TrimSpace(it.Corroboration.MonitorID) != "" {
+				baselineCommits = append(baselineCommits, baselineCommit{
+					monitorID: strings.TrimSpace(it.Corroboration.MonitorID),
+					snapshot:  out.ver.DeliveredSnapshot,
+				})
+			}
 			dirty = true
 		}
 		if !dirty {
@@ -252,6 +310,11 @@ func DispatchPendingInterrupts(vaultDir string, now time.Time, deliverFn Interru
 	})
 	for _, it := range delivered {
 		_ = RecordReportedFromItem(vaultDir, it, now)
+	}
+	if RegisteredMonitorBaselineCommitter != nil {
+		for _, bc := range baselineCommits {
+			_ = RegisteredMonitorBaselineCommitter(vaultDir, bc.monitorID, bc.snapshot, now)
+		}
 	}
 	return delivered, err
 }

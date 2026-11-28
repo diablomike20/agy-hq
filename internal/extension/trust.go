@@ -738,6 +738,11 @@ func BuildTrustBundle(vaultDir, targetSpec, explicitPath string) (TrustBundle, e
 			return TrustBundle{}, err
 		}
 	}
+	for _, mp := range manifest.Components.MonitorProviders {
+		if err := pinExecComponent("monitor_provider", mp.ID, mp.Command); err != nil {
+			return TrustBundle{}, err
+		}
+	}
 	// RFC-0026 D3: SHA-256-pin all pack-declared skills/<name>/SKILL.md files so
 	// tainted sessions may read only verified skill instructions from trusted packs.
 	if skillEntries, sErr := os.ReadDir(filepath.Join(canonPack, "skills")); sErr == nil {

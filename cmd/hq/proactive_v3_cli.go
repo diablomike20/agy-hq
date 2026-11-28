@@ -122,6 +122,8 @@ func runLivingSpaceCLI(vaultDir string, args []string) {
 		theme := fs.String("theme", "", "Optional visual theme (modern|editorial|heritage|ocean|forest)")
 		goalSlug := fs.String("goal", "", "Optional linked Goal slug")
 		tz := fs.String("tz", "", "Optional IANA timezone")
+		winStart := fs.String("window-start", "", "Optional trip/project windowStartAt (auto-creates/links a timezone Goal when --tz is set)")
+		winEnd := fs.String("window-end", "", "Optional trip/project windowEndAt (auto-creates/links a timezone Goal when --tz is set)")
 		localesRaw := fs.String("locales", "", "Optional comma-separated locales (defaults to living_spaces.default_locales)")
 		fromJSON := fs.String("from-json", "", "Optional path to canonical space.json payload")
 		asJSON := fs.Bool("json", false, "Output JSON")
@@ -159,6 +161,21 @@ func runLivingSpaceCLI(vaultDir string, args []string) {
 		}
 		if strings.TrimSpace(*localesRaw) != "" {
 			doc.Locales = splitCSV(*localesRaw)
+		}
+		// RFC-0031 §3.2: Auto-scaffold a linked timezone-bearing Goal when --window-start/--window-end/--tz are supplied.
+		if doc.GoalSlug == "" && strings.TrimSpace(doc.Timezone) != "" && strings.TrimSpace(*winStart) != "" && strings.TrimSpace(*winEnd) != "" && strings.TrimSpace(doc.Slug) != "" {
+			if g, gErr := kernel.AddGoalWithOptions(vaultDir, kernel.AddGoalOptions{
+				Slug:               doc.Slug,
+				Title:              doc.Title.Resolve("en", doc.Slug),
+				Scope:              "personal",
+				WindowStartAt:      strings.TrimSpace(*winStart),
+				WindowEndAt:        strings.TrimSpace(*winEnd),
+				Timezone:           doc.Timezone,
+				BlocksAvailability: true,
+				SpaceSlug:          doc.Slug,
+			}, now); gErr == nil {
+				doc.GoalSlug = g.Slug
+			}
 		}
 		saved, err := living.Save(vaultDir, doc, now)
 		dieIfErr("hq space create failed", err)
@@ -261,6 +278,25 @@ func runLivingSpaceCLI(vaultDir string, args []string) {
 			return
 		}
 		fmt.Printf("Synced goal %q -> Living Space %q (%d bytes)\n", doc.GoalSlug, doc.Slug, size)
+
+	case "note":
+		slug, flagArgs := splitFirstPositionalAndFlags(rest)
+		fs := flag.NewFlagSet("space note", flag.ExitOnError)
+		titleFlag := fs.String("title", "", "Optional note title")
+		textFlag := fs.String("text", "", "Note text to append into the Living Space")
+		toneFlag := fs.String("tone", "info", "Note tone (info|warn|ok)")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		_ = fs.Parse(flagArgs)
+		doc, err := living.AppendNote(vaultDir, slug, *titleFlag, *textFlag, *toneFlag, now)
+		dieIfErr("hq space note failed", err)
+		htmlPath, size, bErr := living.Build(vaultDir, doc.Slug)
+		dieIfErr("hq space build failed", bErr)
+		_ = webui.SyncMarkdownConsole(vaultDir)
+		if *asJSON {
+			printJSON(map[string]interface{}{"space": doc, "htmlPath": htmlPath, "bytes": size})
+			return
+		}
+		fmt.Printf("Appended note to Living Space %q -> %s (%d bytes)\n", doc.Slug, htmlPath, size)
 
 	case "export-artifact":
 		slug, flagArgs := splitFirstPositionalAndFlags(rest)

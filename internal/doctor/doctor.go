@@ -21,7 +21,9 @@ import (
 	"github.com/zjshen14/agy-hq/internal/githooks"
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/monitors"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/outbox"
 	"github.com/zjshen14/agy-hq/internal/plugin"
 	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/rsi"
@@ -653,6 +655,40 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 			Status: "PASS",
 			Detail: fmt.Sprintf("rules=%d/%d · canaries=%d · promoted=%d · tombstones=%d · advisories=%d",
 				rsiSt.ActiveSkillRules, rsi.MaxGlobalActiveRules, rsiSt.ActiveCanaries, rsiSt.PromotedPatches, rsiSt.RejectedTombstone, rsiSt.AdvisoryCount),
+		})
+	}
+
+	// 21. Check Active Timezone, Live Monitors & Corroboration Health (RFC-0031)
+	now := time.Now()
+	activeTZ := kernel.ResolveActiveTimezone(vaultDir, "", now)
+	monList, _ := monitors.List(vaultDir, false)
+	attCfg := outbox.LoadAttentionConfig(vaultDir)
+	var p4Advisories []string
+	if attCfg.CoalesceWindow == 0 && attCfg.CoalesceWindowRaw == "0s" {
+		p4Advisories = append(p4Advisories, "attention.coalesce_window is 0s (recommend \"3m\" in config.yaml for burst grouping)")
+	}
+	if trigCfg, tErr := kernel.LoadEffectiveTriggers(vaultDir); tErr == nil && trigCfg != nil {
+		for _, s := range trigCfg.Schedules {
+			if (s.ID == "gmail-inbox-watch" || s.ID == "morning-brief") && !kernel.ScheduleUsesActiveTZ(s) {
+				p4Advisories = append(p4Advisories, fmt.Sprintf("schedule %q uses fixed TZ (set tz_mode: active for travel-aware polling)", s.ID))
+			}
+		}
+	}
+	tzSummary := fmt.Sprintf("Active TZ: %s (%s)", activeTZ.Timezone, activeTZ.Source)
+	if activeTZ.Shifted {
+		tzSummary = fmt.Sprintf("Active TZ: %s (%s, home=%s)", activeTZ.Timezone, activeTZ.Source, activeTZ.HomeTimezone)
+	}
+	if len(p4Advisories) > 0 {
+		results = append(results, CheckResult{
+			Name:   "Active TZ, Live Monitors & Corroboration",
+			Status: "WARN",
+			Detail: fmt.Sprintf("%s · active monitors=%d · %s", tzSummary, len(monList), strings.Join(p4Advisories, "; ")),
+		})
+	} else {
+		results = append(results, CheckResult{
+			Name:   "Active TZ, Live Monitors & Corroboration",
+			Status: "PASS",
+			Detail: fmt.Sprintf("%s · active monitors=%d · verify-before-interrupt ready", tzSummary, len(monList)),
 		})
 	}
 

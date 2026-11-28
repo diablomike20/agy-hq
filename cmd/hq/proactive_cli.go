@@ -46,6 +46,10 @@ func runOutboxCLI(vaultDir string, args []string) {
 		stateFlag := fs.String("state", "", "Optional entity state (e.g. failing, passing) for transition-safe dedupe")
 		decisionsJSON := fs.String("decisions-json", "", "Optional JSON array of DecisionOption buttons (max 4)")
 		proposalIDsRaw := fs.String("proposal-ids", "", "Optional comma-separated proposal IDs linked to this outbox item")
+		corrDomain := fs.String("corroborate-domain", "", "Optional sender/merchant domain for Mode B pre-interrupt corroboration")
+		corrTokensRaw := fs.String("corroborate-tokens", "", "Optional comma-separated entity/amount tokens for Mode B corroboration")
+		corrAfter := fs.String("after", "", "Optional RFC3339 original alert timestamp for Mode B corroboration")
+		noCorroborate := fs.Bool("no-corroborate", false, "Opt out of automatic Mode B failure corroboration")
 		critical := fs.Bool("critical", false, "Critical breach override (bypasses quiet-hours hold)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		_ = fs.Parse(rest)
@@ -95,6 +99,19 @@ func runOutboxCLI(vaultDir string, args []string) {
 			}
 			if obItem.ThreadKey == "" && len(taintRec.ItemKeys) > 0 {
 				obItem.ThreadKey = taintRec.ItemKeys[0]
+			}
+		}
+		if *noCorroborate {
+			obItem.Corroboration = &outbox.CorroborationSpec{Disabled: true}
+		} else if strings.TrimSpace(*corrDomain) != "" || strings.TrimSpace(*corrTokensRaw) != "" || strings.TrimSpace(*corrAfter) != "" {
+			obItem.Corroboration = &outbox.CorroborationSpec{
+				Mode:           outbox.VerifyModeConnectorCorroborate,
+				Connector:      obItem.Connector,
+				Account:        obItem.Account,
+				SenderDomain:   strings.TrimSpace(*corrDomain),
+				EntityTokens:   splitCSV(*corrTokensRaw),
+				AfterTimestamp: strings.TrimSpace(*corrAfter),
+				HoldWindow:     outbox.DefaultCorroborationHoldWindow.String(),
 			}
 		}
 		item, cooledDown, err := outbox.Add(vaultDir, obItem, now)
@@ -731,8 +748,14 @@ func runGoalsCLI(vaultDir string, args []string) {
 		}
 		fmt.Printf("Unparked goal %s\n", g.Slug)
 
+	case "watch":
+		runGoalsWatchCLI(vaultDir, rest)
+
+	case "update-leg":
+		runGoalsUpdateLegCLI(vaultDir, rest)
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown goals subcommand: %s (expected list, add, milestone, check-off, checklist, park, unpark, wait-on, mark-replied, due, or complete)\n", sub)
+		fmt.Fprintf(os.Stderr, "unknown goals subcommand: %s (expected list, add, milestone, check-off, checklist, watch, update-leg, park, unpark, wait-on, mark-replied, due, or complete)\n", sub)
 		os.Exit(1)
 	}
 }

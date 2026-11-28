@@ -27,6 +27,7 @@ type TriggerCursor struct {
 	ID                string `json:"id"`
 	LastCheckedAt     string `json:"lastCheckedAt,omitempty"`
 	LastCronSlot      string `json:"lastCronSlot,omitempty"`
+	LastLocalDate     string `json:"lastLocalDate,omitempty"`
 	LastTriggeredAt   string `json:"lastTriggeredAt,omitempty"`
 	LastStdoutSHA256  string `json:"lastStdoutSha256,omitempty"`
 	LastStatus        string `json:"lastStatus,omitempty"`
@@ -271,12 +272,16 @@ func TickScheduleOnce(vaultDir, targetID string, dryRun bool, now time.Time) (ac
 	if !matchedSched.IsEnabled() {
 		return nil, "paused", nil
 	}
-	cronMatched, slotKey := MatchesCron(matchedSched.Cron, now)
+	cronMatched, slotKey, localDate := MatchScheduleCron(vaultDir, *matchedSched, now)
 	if !cronMatched {
 		return nil, "not_due", nil
 	}
 	cursors := LoadTriggerCursors(vaultDir)
-	if slotKey != "" && cursors[matchedSched.ID].LastCronSlot == slotKey {
+	cur := cursors[matchedSched.ID]
+	if slotKey != "" && cur.LastCronSlot == slotKey {
+		return nil, "already_triggered", nil
+	}
+	if IsDailyFixedCron(matchedSched.Cron) && shouldSkipDailyTZShift(cur, localDate, now) {
 		return nil, "already_triggered", nil
 	}
 	if matchedSched.EffectiveMode() == "front_desk_cron" {
@@ -358,40 +363,69 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 		}
 	}
 
+	type preMatchedSched struct {
+		sched     ScheduleTrigger
+		slotKey   string
+		localDate string
+	}
+	// Resolve Active Timezone cron matching BEFORE acquiring RankTriggerCur (avoids nested lock with tz_override/goals).
+	var preMatched []preMatchedSched
+	for _, s := range cfg.Schedules {
+		if onlyFQID != "" && s.FQID() != onlyFQID {
+			continue
+		}
+		if scheduledMode && !s.IsEnabled() {
+			continue
+		}
+		if forceCheck && onlyFQID == "" {
+			if len(s.PrecheckCmd) == 0 {
+				continue
+			}
+		}
+		slotKey := now.UTC().Format("2006-01-02T15:04Z")
+		localDate := now.UTC().Format("2006-01-02")
+		if !forceCheck {
+			matched, sk, ld := MatchScheduleCron(vaultDir, s, now)
+			if !matched {
+				continue
+			}
+			slotKey = sk
+			localDate = ld
+		}
+		preMatched = append(preMatched, preMatchedSched{
+			sched:     s,
+			slotKey:   slotKey,
+			localDate: localDate,
+		})
+	}
+	if len(preMatched) == 0 {
+		return nil, 0, nil
+	}
+
 	type scheduledCandidate struct {
 		sched         ScheduleTrigger
 		slotKey       string
+		localDate     string
 		prevStdoutSHA string
 	}
 	var candidates []scheduledCandidate
 	_ = store.With(context.Background(), store.RankTriggerCur, triggerCursorsLockPath(vaultDir), func(_ context.Context) error {
 		cursors := LoadTriggerCursors(vaultDir)
-		for _, s := range cfg.Schedules {
-			if onlyFQID != "" && s.FQID() != onlyFQID {
-				continue
-			}
-			if scheduledMode && !s.IsEnabled() {
-				continue
-			}
-
-			if forceCheck && onlyFQID == "" {
-				if len(s.PrecheckCmd) == 0 {
-					continue
-				}
-			}
-
+		for _, pm := range preMatched {
+			s := pm.sched
 			cur := cursors[s.ID]
-			slotKey := now.UTC().Format("2006-01-02T15:04Z")
 			if !forceCheck {
-				matched, sk := MatchesCron(s.Cron, now)
-				if !matched || (sk != "" && cur.LastCronSlot == sk) {
+				if pm.slotKey != "" && cur.LastCronSlot == pm.slotKey {
 					continue
 				}
-				slotKey = sk
+				if IsDailyFixedCron(s.Cron) && shouldSkipDailyTZShift(cur, pm.localDate, now) {
+					continue
+				}
 			}
 			candidates = append(candidates, scheduledCandidate{
 				sched:         s,
-				slotKey:       slotKey,
+				slotKey:       pm.slotKey,
+				localDate:     pm.localDate,
 				prevStdoutSHA: cur.LastStdoutSHA256,
 			})
 		}
@@ -404,6 +438,7 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 	type cursorMutation struct {
 		id            string
 		slotKey       string
+		localDate     string
 		errMsg        string
 		statusNote    string
 		pausedNoSkip  bool
@@ -570,6 +605,7 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 					mutations = append(mutations, cursorMutation{
 						id:            s.ID,
 						slotKey:       slotKey,
+						localDate:     cand.localDate,
 						statusNote:    "ok",
 						spawned:       true,
 						nextStdoutSHA: shaHex,
@@ -660,6 +696,7 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 				mutations = append(mutations, cursorMutation{
 					id:            s.ID,
 					slotKey:       slotKey,
+					localDate:     cand.localDate,
 					spawned:       true,
 					nextStdoutSHA: nextStdoutSHA,
 				})
@@ -695,6 +732,9 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 						cur.SkipsCount++
 					} else if m.spawned {
 						cur.LastCronSlot = m.slotKey
+						if m.localDate != "" {
+							cur.LastLocalDate = m.localDate
+						}
 						cur.LastStatus = "ok"
 						cur.LastStdoutSHA256 = m.nextStdoutSHA
 						cur.LastTriggeredAt = now.UTC().Format(time.RFC3339)

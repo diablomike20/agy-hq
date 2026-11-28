@@ -1,6 +1,6 @@
 # RFC-0031: Live External Monitors, Active Timezone Resolution, Verify-Before-Interrupt Corroboration & Safe External-Channel Boundaries
 
-- **Status:** Proposed (Rev 1.1 — Locked `/grill-me` Decisions Q1–Q6; Awaiting Phase 2 Approval)
+- **Status:** Implemented (Phase 2A–2D complete + `CUJ-50`–`CUJ-53` verified on `hq/proactive-live-monitors`)
 - **Authors:** `agy-hq` Architecture
 - **Related Research:** [Research 26 — Live Monitors, Timezone Resolution, Corroboration & Family Channel Audit](../research/26_live_monitors_timezone_corroboration_and_family_channels_audit.md)
 - **Builds On:** [RFC-0014](0014-proactive-engine-and-living-context.md), [RFC-0017a](0017a-connector-protocol-and-watcher-engine.md), [RFC-0023](0023-front-desk-channel-bridge.md), [RFC-0026](0026-declarative-scoped-delegates.md), [RFC-0027](0027-muse-proactive-actions.md), [RFC-0029](0029-rsi-v2-trace-eval-and-heldout-ratchet.md)
@@ -329,7 +329,7 @@ To catch urgent plan changes originating outside Gmail/GChat (WhatsApp, Messenge
 
 **Concrete Phase 2 Addition for Path A (Zero-Infra Ergonomics):**
 - Add `hq goals update-leg <goal-slug> <item-id> [--status=...] [--window-start=...] [--note=...]` and `hq space note <space-slug> --text="..."` so forwarding a family message into Front Desk updates the Goal, refreshes any linked Living Space, and retargets/re-arms linked live monitors in **1 deterministic command**.
-- Add a clean anonymized starter example in `docs/` showing how to configure a family `caller_groups` policy under RFC-0026 without exposing any private Vault memory.
+- Add a clean anonymized starter example in [family-delegate-starter.md](../guides/family-delegate-starter.md) showing how to configure a family `caller_groups` policy under RFC-0026 without exposing any private Vault memory.
 
 ### 6.3 RSI v2 Synergy (`RFC-0029` Integration — Q6)
 

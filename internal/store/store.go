@@ -25,6 +25,7 @@ const (
 	RankExtensions    Rank = 10 // <vault>/extensions.json & <vault>/private/trust.json
 	RankTriggerCur    Rank = 20 // <vault>/memory/trigger_cursors.json
 	RankWatcher       Rank = 30 // <vault>/memory/watchers/<id>/<acct>.json
+	RankMonitors      Rank = 31 // <vault>/memory/monitors/state.json (RFC-0031 ephemeral live monitors)
 	RankPulse         Rank = 32 // <vault>/memory/pulse/state.json (RFC-0027 look-ahead engine)
 	RankTimers        Rank = 35 // <vault>/memory/timers.json (EvaluateDue -> events.Enqueue)
 	RankEvents        Rank = 40 // <vault>/memory/events.json

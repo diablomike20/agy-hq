@@ -13,6 +13,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/monitors"
 	"github.com/zjshen14/agy-hq/internal/workspace"
 )
 
@@ -187,9 +188,96 @@ func evalBuiltinDataSource(vaultDir, target string) ([]LocalizedText, []TableRow
 		metrics := []KPIMetric{{Label: Text("Active Tasks"), Value: Text(fmt.Sprintf("%d", activeTasks)), Tone: "neutral"}}
 		return cols, rows, metrics, nil
 
+	case "monitors":
+		list, err := monitors.List(vaultDir, false)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cols := []LocalizedText{Text("Monitor"), Text("Status"), Text("ETA"), Text("Location"), Text("Updated")}
+		var rows []TableRow
+		alerting := 0
+		for _, m := range list {
+			snap := m.LastObserved
+			if snap == nil {
+				snap = m.Baseline
+			}
+			stLabel := m.Status
+			eta := ""
+			loc := ""
+			updated := m.LastCheckedAt
+			badge := "ok"
+			if snap != nil {
+				if snap.Status != "" {
+					stLabel = snap.Status
+				}
+				eta = snap.ETA
+				loc = snap.Location
+				if snap.SourceUpdatedAt != "" {
+					updated = snap.SourceUpdatedAt
+				}
+				if monitors.IsCriticalStatus(m, *snap) || strings.Contains(strings.ToLower(snap.Status), "cancel") || strings.Contains(strings.ToLower(snap.Status), "delay") || strings.Contains(strings.ToLower(snap.Status), "outage") {
+					badge = "warn"
+					alerting++
+				}
+			}
+			rows = append(rows, TableRow{
+				Cells: []LocalizedText{Text(m.Title), Text(stLabel), Text(eta), Text(loc), Text(updated)},
+				Badge: badge,
+			})
+		}
+		metrics := []KPIMetric{
+			{Label: Text("Live Monitors"), Value: Text(fmt.Sprintf("%d", len(rows))), Tone: "accent"},
+			{Label: Text("Disrupted"), Value: Text(fmt.Sprintf("%d", alerting)), Tone: toneIfPos(alerting)},
+		}
+		return cols, rows, metrics, nil
+
 	default:
 		return nil, nil, nil, fmt.Errorf("unknown hq_builtin target %q", target)
 	}
+}
+
+// AppendNote appends a timestamped owner note into a Living Space's "owner-notes" callout_notes block
+// (creating the block if absent) and rebuilds the Space atomically (RFC-0031 §6.2 `hq space note`).
+func AppendNote(vaultDir, slug, title, text, tone string, now time.Time) (SpaceDoc, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return SpaceDoc{}, fmt.Errorf("note text is required")
+	}
+	doc, err := Load(vaultDir, slug)
+	if err != nil {
+		return SpaceDoc{}, err
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "Update · " + now.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	if strings.TrimSpace(tone) == "" {
+		tone = "info"
+	}
+	note := CalloutNote{
+		Tone:  tone,
+		Title: Text(strings.TrimSpace(title)),
+		Body:  Text(text),
+	}
+	inserted := false
+	for i := range doc.Blocks {
+		if doc.Blocks[i].Type == BlockCalloutNotes && (doc.Blocks[i].ID == "owner-notes" || doc.Blocks[i].ID == "live-notes") {
+			doc.Blocks[i].Notes = append([]CalloutNote{note}, doc.Blocks[i].Notes...)
+			inserted = true
+			break
+		}
+	}
+	if !inserted {
+		doc.Blocks = append(doc.Blocks, BlockSpec{
+			ID:    "owner-notes",
+			Type:  BlockCalloutNotes,
+			Title: Text("Live Updates & Notes"),
+			Notes: []CalloutNote{note},
+		})
+	}
+	return Save(vaultDir, doc, now)
 }
 
 func toneIfPos(n int) string {

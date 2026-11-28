@@ -1094,6 +1094,19 @@ func ListAdvisories(rootDir, vaultDir string) []RSIAdvisory {
 			if distinctConvs < 2 && ev.OccurrenceCount < 2 {
 				continue
 			}
+			if ev.Category == FrictionProactiveNoise && (ev.SkillOrPkg == "monitor" || NonOverridableQuarantineSkills[ev.SkillOrPkg]) {
+				out = append(out, RSIAdvisory{
+					ID:          "adv-tune-" + ev.Fingerprint[:6],
+					Kind:        "proactive_tuning",
+					SkillOrPkg:  ev.SkillOrPkg,
+					Title:       fmt.Sprintf("Tune corroboration/delta thresholds for %s (%dx noisy)", ev.SkillOrPkg, ev.OccurrenceCount),
+					Summary:     fmt.Sprintf("%s (impact=%d) — raise MinETADeltaMinutes, extend CorroborationSpec HoldWindow, or add ResolutionCues.", ev.ErrorExcerpt, ev.ImpactScore),
+					ImpactScore: ev.ImpactScore,
+					ObsID:       ev.ID,
+					SpawnPrompt: fmt.Sprintf("Inspect proactive noise observation %s (`hq rsi context %s --json`) and tune monitor MinETADeltaMinutes or corroboration HoldWindow/ResolutionCues.", ev.ID, ev.ID),
+				})
+				continue
+			}
 			switch ev.TargetSubstrate {
 			case "ring1_cli_triage":
 				out = append(out, RSIAdvisory{
@@ -1107,6 +1120,11 @@ func ListAdvisories(rootDir, vaultDir string) []RSIAdvisory {
 					SpawnPrompt: fmt.Sprintf("Investigate and fix recurring CLI observation %s (`hq rsi context %s --json`): %s", ev.ID, ev.ID, ev.ErrorExcerpt),
 				})
 			case "compile_script_or_route":
+				monitorHint := ""
+				lowerEx := strings.ToLower(ev.CommandPattern + " " + ev.ErrorExcerpt + " " + ev.SkillOrPkg)
+				if strings.Contains(lowerEx, "status") || strings.Contains(lowerEx, "watch") || strings.Contains(lowerEx, "poll") || strings.Contains(lowerEx, "http") || strings.Contains(lowerEx, "board") || strings.Contains(lowerEx, "flight") || strings.Contains(lowerEx, "rail") {
+					monitorHint = " Consider promoting this recurring status check into a 0-token `hq monitor add` poller."
+				}
 				out = append(out, RSIAdvisory{
 					ID:          "adv-compile-" + ev.Fingerprint[:6],
 					Kind:        "compile_script_or_route",
@@ -1115,7 +1133,7 @@ func ListAdvisories(rootDir, vaultDir string) []RSIAdvisory {
 					Summary:     fmt.Sprintf("%s (impact=%d, %d convs)", ev.ErrorExcerpt, ev.ImpactScore, distinctConvs),
 					ImpactScore: ev.ImpactScore,
 					ObsID:       ev.ID,
-					SpawnPrompt: fmt.Sprintf("Audit observation %s (`hq rsi context %s --json`) and compile the repetitive multi-step workflow into a deterministic script or tight skill route.", ev.ID, ev.ID),
+					SpawnPrompt: fmt.Sprintf("Audit observation %s (`hq rsi context %s --json`) and compile the repetitive multi-step workflow into a deterministic script or tight skill route.%s", ev.ID, ev.ID, monitorHint),
 				})
 			}
 		}
