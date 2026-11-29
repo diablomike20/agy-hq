@@ -9,9 +9,8 @@ import (
 
 // Config holds framework defaults and optional Vault overrides for Living Spaces (`living_spaces:` in config.yaml).
 type Config struct {
-	DefaultLocales  []string          `json:"defaultLocales"`
-	LocaleLabels    map[string]string `json:"localeLabels"`
-	DefaultSurfaces []string          `json:"defaultSurfaces"`
+	DefaultLocales []string          `json:"defaultLocales"`
+	LocaleLabels   map[string]string `json:"localeLabels"`
 }
 
 // DefaultConfig returns locale- and domain-neutral OSS framework defaults (single-locale `["en"]`).
@@ -27,7 +26,6 @@ func DefaultConfig() Config {
 			"de": "Deutsch",
 			"ko": "한국어",
 		},
-		DefaultSurfaces: []string{"webui", "artifact"},
 	}
 }
 
@@ -46,10 +44,6 @@ func ParseConfig(content string) Config {
 			case "default_locales":
 				if list, isList := yamlmini.ParseInlineList(rawVal); isList && len(list) > 0 {
 					cfg.DefaultLocales = list
-				}
-			case "default_surfaces":
-				if list, isList := yamlmini.ParseInlineList(rawVal); isList && len(list) > 0 {
-					cfg.DefaultSurfaces = list
 				}
 			case "locale_labels":
 				inLabels = true

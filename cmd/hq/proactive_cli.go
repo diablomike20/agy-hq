@@ -524,8 +524,6 @@ func runGoalsCLI(vaultDir string, args []string) {
 		goalSlug := fs.String("goal", "", "Optional goal slug filter")
 		target := fs.String("target", "", "Waiting-on ID or counterparty name")
 		threadFlag := fs.String("thread", "", "Optional bound thread key")
-		_ = fs.String("connector", "", "Optional connector ID")
-		_ = fs.String("account", "", "Optional account alias")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		_ = fs.Parse(flagArgs)
 		if *target == "" && len(pos) >= 1 {

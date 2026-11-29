@@ -144,7 +144,6 @@ type ObsIndex struct {
 // BucketMetrics represents an aggregated slice (by day, hour, model, tier, kind, or scope).
 type BucketMetrics struct {
 	Key               string      `json:"key"`
-	Label             string      `json:"label,omitempty"`
 	ConvCount         int         `json:"convCount"`
 	Rollup            TokenRollup `json:"rollup"`
 	AvgUncachedPerRun int64       `json:"avgUncachedPerRun,omitempty"`
@@ -306,41 +305,25 @@ type DashboardSummary struct {
 	TaskBadges                 map[string]TaskTokenBadge  `json:"taskBadges,omitempty"`
 }
 
-// ModelCanonicalTier derives "quick", "standard", or "deep" strictly from a model identifier.
-func ModelCanonicalTier(model string) string {
-	return routing.ParseModelID(model).CanonicalTier()
-}
-
-// ModelFamily classifies a model string into its UI model family ("claude", "carbon", "neon", "hydrogen", <future-family>, or "other").
-func ModelFamily(model string) string {
-	return routing.ParseModelID(model).UIFamily()
-}
-
-// NormalizeTier infers "quick", "standard", or "deep" from tier and model strings.
+// normalizeTier infers "quick", "standard", or "deep" from tier and model strings.
 // When model is explicitly known (not empty/"inherit"/"auto"), the model's canonical tier takes precedence
-// if tier is unset; callers checking actual model tier should use ModelCanonicalTier(model).
-func NormalizeTier(tier, model string) string {
+// if tier is unset.
+func normalizeTier(tier, model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m != "" && m != "inherit" && m != "auto" && strings.TrimSpace(tier) == "" {
-		return ModelCanonicalTier(m)
+		return routing.ParseModelID(m).CanonicalTier()
 	}
 	t := strings.ToLower(strings.TrimSpace(tier))
 	if t == "quick" || t == "standard" || t == "deep" {
 		return t
 	}
-	return ModelCanonicalTier(m)
-}
-
-// ModelRatesPerMillion returns API-equivalent USD rates per 1M tokens (input, cacheRead, output)
-// derived strictly from the executed model when known, falling back to fallbackTier only when model is empty.
-func ModelRatesPerMillion(model, fallbackTier string) (inPerM, cachePerM, outPerM float64) {
-	return routing.ParseModelID(model).RatesPerMillion(NormalizeTier(fallbackTier, ""))
+	return routing.ParseModelID(m).CanonicalTier()
 }
 
 // ComputeQuotaCostAndSavings calculates estimated API-equivalent USD cost, prefix-cache USD savings,
 // and internal QuotaUnits (1 QBU = $0.01 for backward CLI/JSON compatibility).
 func ComputeQuotaCostAndSavings(input, cacheRead, output int64, model, tier string) (quotaUnits, estCostUSD, cacheSavedUSD float64) {
-	inPerM, cachePerM, outPerM := ModelRatesPerMillion(model, tier)
+	inPerM, cachePerM, outPerM := routing.ParseModelID(model).RatesPerMillion(normalizeTier(tier, ""))
 	estCostUSD = (float64(input)*inPerM + float64(cacheRead)*cachePerM + float64(output)*outPerM) / 1_000_000.0
 	if inPerM > cachePerM && cacheRead > 0 {
 		cacheSavedUSD = float64(cacheRead) * (inPerM - cachePerM) / 1_000_000.0
@@ -349,39 +332,36 @@ func ComputeQuotaCostAndSavings(input, cacheRead, output int64, model, tier stri
 	return quotaUnits, estCostUSD, cacheSavedUSD
 }
 
-// ComputeQuotaAndCost calculates internal QuotaUnits (1 QBU = $0.01) and estimated API-equivalent USD cost.
-func ComputeQuotaAndCost(input, cacheRead, output int64, model, tier string) (quotaUnits, estCostUSD float64) {
-	q, c, _ := ComputeQuotaCostAndSavings(input, cacheRead, output, model, tier)
-	return q, c
+func addTurnToRollup(r *TokenRollup, t TurnMetrics) {
+	r.TurnCount++
+	r.StepCount += t.StepCount
+	r.PlannerSteps += t.PlannerSteps
+	r.InputTokens += t.InputTokens
+	r.CacheReadTokens += t.CacheReadTokens
+	r.OutputTokens += t.OutputTokens
+	r.UncachedTokens += t.UncachedTokens
+	r.GrossTokens += t.GrossTokens
+	if t.PeakContextTokens > r.PeakContextTokens {
+		r.PeakContextTokens = t.PeakContextTokens
+	}
+	r.CompactionCount += t.CompactionCount
+	r.ActiveLatencyMs += t.ActiveLatencyMs
+	r.HumanWaitMs += t.HumanWaitMs
+	r.QuotaUnits += t.QuotaUnits
+	r.EstCostUSD += t.EstCostUSD
+	r.CacheSavedUSD += t.CacheSavedUSD
+	if denom := r.InputTokens + r.CacheReadTokens; denom > 0 {
+		r.CacheHitRatio = float64(r.CacheReadTokens) / float64(denom)
+	}
 }
 
 // RollupTurns computes a TokenRollup across a slice of TurnMetrics.
-func RollupTurns(turns []TurnMetrics, totalSteps int, model, tier string) TokenRollup {
-	r := TokenRollup{
-		TurnCount: len(turns),
-		StepCount: totalSteps,
-	}
+func RollupTurns(turns []TurnMetrics, totalSteps int) TokenRollup {
+	r := TokenRollup{}
 	for _, t := range turns {
-		r.PlannerSteps += t.PlannerSteps
-		r.InputTokens += t.InputTokens
-		r.CacheReadTokens += t.CacheReadTokens
-		r.OutputTokens += t.OutputTokens
-		r.UncachedTokens += t.UncachedTokens
-		r.GrossTokens += t.GrossTokens
-		if t.PeakContextTokens > r.PeakContextTokens {
-			r.PeakContextTokens = t.PeakContextTokens
-		}
-		r.CompactionCount += t.CompactionCount
-		r.ActiveLatencyMs += t.ActiveLatencyMs
-		r.HumanWaitMs += t.HumanWaitMs
-		r.QuotaUnits += t.QuotaUnits
-		r.EstCostUSD += t.EstCostUSD
-		r.CacheSavedUSD += t.CacheSavedUSD
+		addTurnToRollup(&r, t)
 	}
-	denom := r.InputTokens + r.CacheReadTokens
-	if denom > 0 {
-		r.CacheHitRatio = float64(r.CacheReadTokens) / float64(denom)
-	}
+	r.StepCount = totalSteps
 	return r
 }
 
@@ -450,14 +430,25 @@ func FormatDurationCompact(ms int64) string {
 	return fmt.Sprintf("%dh%02dm", hours, remMins)
 }
 
+// FormatUSD formats an API-equivalent USD estimate cleanly without custom quota jargon.
+func FormatUSD(v float64) string {
+	if v <= 0 {
+		return "$0.00"
+	}
+	if v < 0.01 {
+		return "<$0.01"
+	}
+	return fmt.Sprintf("~$%.2f", v)
+}
+
 func obsIndexFilePath(vaultDir string) string {
 	return filepath.Join(vaultDir, "memory", "obs", "index.json")
 }
 
-// ResolveBrainDir returns the Antigravity brain directory to scan for conversation transcripts.
+// resolveBrainDir returns the Antigravity brain directory to scan for conversation transcripts.
 // When vaultDir is inside os.TempDir() (unit/E2E tests) and HQ_BRAIN_DIR / ANTIGRAVITY_APP_DATA_DIR
 // are unset, hostpaths.Resolve returns a hermetic path inside the temp dir rather than scanning ~/.gemini.
-func ResolveBrainDir(vaultDir string) string {
+func resolveBrainDir(vaultDir string) string {
 	return hostpaths.Resolve(vaultDir).BrainDir
 }
 
@@ -612,11 +603,6 @@ func resolveTranscriptInDirWithStat(dir string) (string, int64, int64) {
 	return "", 0, 0
 }
 
-func resolveTranscriptInDir(dir string) string {
-	p, _, _ := resolveTranscriptInDirWithStat(dir)
-	return p
-}
-
 func mergeJournalCandidate(byConv map[string]transcriptCandidate, h transcriptCandidate, preferExistingModel bool) {
 	if h.convID == "" {
 		return
@@ -706,7 +692,7 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 	byConv := make(map[string]transcriptCandidate)
 
 	// 1. Scan brain directory (<brainDir>/<convId>/.system_generated/logs/transcript.jsonl)
-	brainDir := ResolveBrainDir(vaultDir)
+	brainDir := resolveBrainDir(vaultDir)
 	if brainDir != "" {
 		if entries, err := os.ReadDir(brainDir); err == nil {
 			for _, e := range entries {
@@ -868,7 +854,7 @@ func LoadOrRefreshIndex(vaultDir string) (*ObsIndex, error) {
 	now := time.Now()
 	idxPath := obsIndexFilePath(vaultDir)
 	diskStamp := statFileStamp(idxPath)
-	curBrainDir := ResolveBrainDir(vaultDir)
+	curBrainDir := resolveBrainDir(vaultDir)
 	metaStamps := currentObsMetaStamps(vaultDir, curBrainDir)
 
 	mem, hasMem := obsMemByV[cleanVault]
@@ -964,10 +950,6 @@ func LoadOrRefreshIndex(vaultDir string) (*ObsIndex, error) {
 
 // ParseSinceCutoff converts a window specifier ("today", "24h", "7d", "30d", "all", or Go duration) into a cutoff time.
 func ParseSinceCutoff(since string, now time.Time) time.Time {
-	return parseSinceCutoff(since, now)
-}
-
-func parseSinceCutoff(since string, now time.Time) time.Time {
 	s := strings.ToLower(strings.TrimSpace(since))
 	switch s {
 	case "", "all":
@@ -1045,12 +1027,12 @@ func turnModelTier(t TurnMetrics, cm ConversationMetrics) string {
 		return t.ModelTier
 	}
 	if t.Model != "" {
-		return ModelCanonicalTier(t.Model)
+		return routing.ParseModelID(t.Model).CanonicalTier()
 	}
 	if cm.Model != "" {
-		return ModelCanonicalTier(cm.Model)
+		return routing.ParseModelID(cm.Model).CanonicalTier()
 	}
-	return NormalizeTier(cm.Tier, "")
+	return normalizeTier(cm.Tier, "")
 }
 
 // BuildSummaryReport produces the `hq obs [tokens]` summary and bucket breakdown.
@@ -1069,8 +1051,8 @@ func BuildSummaryReport(vaultDir, sinceFilter, groupBy string, now time.Time) (*
 		return nil, err
 	}
 	budget := LoadBudgetConfig(vaultDir)
-	cutoff := parseSinceCutoff(sinceFilter, now)
-	todayCutoff := parseSinceCutoff("today", now)
+	cutoff := ParseSinceCutoff(sinceFilter, now)
+	todayCutoff := ParseSinceCutoff("today", now)
 
 	rep := &ObsSummaryReport{
 		GeneratedAt: now.Format(time.RFC3339),
@@ -1110,8 +1092,7 @@ func BuildSummaryReport(vaultDir, sinceFilter, groupBy string, now time.Time) (*
 			b = &BucketMetrics{Key: key}
 			m[key] = b
 		}
-		tr := RollupTurns([]TurnMetrics{turn}, turn.StepCount, "", "")
-		b.Rollup = AddRollup(b.Rollup, tr)
+		addTurnToRollup(&b.Rollup, turn)
 		if convTotals != nil {
 			if convTotals[key] == nil {
 				convTotals[key] = make(map[string]*bucketConvTotals)
@@ -1122,8 +1103,8 @@ func BuildSummaryReport(vaultDir, sinceFilter, groupBy string, now time.Time) (*
 				convTotals[key][convID] = ct
 				b.ConvCount++
 			}
-			ct.uncached += tr.UncachedTokens
-			ct.gross += tr.GrossTokens
+			ct.uncached += turn.UncachedTokens
+			ct.gross += turn.GrossTokens
 		}
 	}
 
@@ -1142,8 +1123,7 @@ func BuildSummaryReport(vaultDir, sinceFilter, groupBy string, now time.Time) (*
 				continue
 			}
 			convsSeen[cid] = true
-			tr := RollupTurns([]TurnMetrics{t}, t.StepCount, tModel, tTier)
-			rep.Totals = AddRollup(rep.Totals, tr)
+			addTurnToRollup(&rep.Totals, t)
 
 			var bKey string
 			switch strings.ToLower(groupBy) {
@@ -1220,13 +1200,8 @@ func BuildSummaryReport(vaultDir, sinceFilter, groupBy string, now time.Time) (*
 	return rep, nil
 }
 
-// BuildTopReport ranks conversations/tasks or individual turns by token burn, cost, gross tokens, context size, or latency.
-// In --tree mode with kind="all", only disjoint root trees (ParentConversationID == "") are ranked by default.
-func BuildTopReport(vaultDir, sortBy, kindFilter string, treeMode, turnsMode bool, limit int, now time.Time) (*TopReport, error) {
-	return BuildTopReportWithOptions(vaultDir, sortBy, kindFilter, treeMode, turnsMode, false, limit, now)
-}
-
-// BuildTopReportWithOptions extends BuildTopReport with allNodes so callers can explicitly include intermediate DAG nodes in --tree mode.
+// BuildTopReportWithOptions ranks conversations/tasks or individual turns by token burn, cost, gross tokens, context size, or latency.
+// In --tree mode with kind="all", only disjoint root trees (ParentConversationID == "") are ranked unless allNodes is true.
 func BuildTopReportWithOptions(vaultDir, sortBy, kindFilter string, treeMode, turnsMode, allNodes bool, limit int, now time.Time) (*TopReport, error) {
 	if now.IsZero() {
 		now = time.Now()
@@ -1429,6 +1404,20 @@ func BuildInspectReport(vaultDir, target string, now time.Time) (*InspectReport,
 	return rep, nil
 }
 
+func applyBudgetPcts(sum *DashboardSummary, budget BudgetConfig) {
+	sum.Budget = budget
+	sum.DailyBudgetPct = 0
+	sum.DeepBudgetPct = 0
+	if !budget.TokenCircuitDisabled {
+		if budget.DailyUncachedBudget > 0 {
+			sum.DailyBudgetPct = (float64(sum.TodayUncachedTokens) / float64(budget.DailyUncachedBudget)) * 100.0
+		}
+		if budget.DailyDeepUncachedBudget > 0 {
+			sum.DeepBudgetPct = (float64(sum.TodayDeepUncachedTokens) / float64(budget.DailyDeepUncachedBudget)) * 100.0
+		}
+	}
+}
+
 // BuildDashboardSummary computes the live observability payload for Web UI `/api/state`, `/api/obs`, and `hq_console.md`.
 func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 	if now.IsZero() {
@@ -1462,35 +1451,7 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 		}
 	}
 
-	todayStr := now.Format("2006-01-02")
-	var allInput, allCache, allOutput int64
-
-	// Prepare 7-day trend buckets
-	dayBuckets := make(map[string]*DailyBurnPoint)
-	var dayOrder []string
-	for d := 6; d >= 0; d-- {
-		ds := now.AddDate(0, 0, -d).Format("2006-01-02")
-		dayOrder = append(dayOrder, ds)
-		dayBuckets[ds] = &DailyBurnPoint{Date: ds}
-	}
-
-	tierBuckets := map[string]*TierBurnPoint{
-		"deep":     {Tier: "deep"},
-		"standard": {Tier: "standard"},
-		"quick":    {Tier: "quick"},
-	}
-	tierInput := make(map[string]int64)
-	tierCache := make(map[string]int64)
-
 	for _, cm := range idx.Conversations {
-		allInput += cm.Self.InputTokens
-		allCache += cm.Self.CacheReadTokens
-		allOutput += cm.Self.OutputTokens
-		sum.AllTimeUncachedTokens += cm.Self.UncachedTokens
-		sum.AllTimeGrossTokens += cm.Self.GrossTokens
-		sum.AllTimeEstCostUSD += cm.Self.EstCostUSD
-		sum.AllTimeCacheSavedUSD += cm.Self.CacheSavedUSD
-
 		if hotConvIDs == nil || hotConvIDs[cm.ConversationID] {
 			sum.TaskBadges[cm.ConversationID] = TaskTokenBadge{
 				ConversationID:       cm.ConversationID,
@@ -1504,85 +1465,16 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 				EstCostUSD:           cm.Tree.EstCostUSD,
 				ChildCount:           len(cm.ChildConversationIDs),
 				DescendantCount:      cm.DescendantCount,
-				CompactLabel: fmt.Sprintf("%s uncached · %.0f%% cached · ~$%.2f",
+				CompactLabel: fmt.Sprintf("%s uncached · %.0f%% cached · %s",
 					FormatTokensCompact(cm.Tree.UncachedTokens),
 					cm.Tree.CacheHitRatio*100.0,
-					cm.Tree.EstCostUSD,
+					FormatUSD(cm.Tree.EstCostUSD),
 				),
 			}
 		}
-
-		for _, t := range cm.Turns {
-			tKey := turnModelTier(t, cm)
-			tb := tierBuckets[tKey]
-			if tb == nil {
-				tb = tierBuckets["standard"]
-			}
-			tb.UncachedTokens += t.UncachedTokens
-			tb.GrossTokens += t.GrossTokens
-			tb.QuotaUnits += t.QuotaUnits
-			tb.EstCostUSD += t.EstCostUSD
-			tierInput[tKey] += t.InputTokens
-			tierCache[tKey] += t.CacheReadTokens
-
-			ds := turnLocalDateStr(t, now.Location())
-			if dp, ok := dayBuckets[ds]; ok {
-				dp.UncachedTokens += t.UncachedTokens
-				dp.CacheReadTokens += t.CacheReadTokens
-				dp.OutputTokens += t.OutputTokens
-				dp.GrossTokens += t.GrossTokens
-				dp.QuotaUnits += t.QuotaUnits
-				dp.EstCostUSD += t.EstCostUSD
-				dp.CacheSavedUSD += t.CacheSavedUSD
-			}
-			if ds == todayStr {
-				sum.TodayInputTokens += t.InputTokens
-				sum.TodayCacheReadTokens += t.CacheReadTokens
-				sum.TodayOutputTokens += t.OutputTokens
-				sum.TodayUncachedTokens += t.UncachedTokens
-				sum.TodayGrossTokens += t.GrossTokens
-				sum.TodayQuotaUnits += t.QuotaUnits
-				sum.TodayEstCostUSD += t.EstCostUSD
-				sum.TodayCacheSavedUSD += t.CacheSavedUSD
-				sum.TodayTurnCount++
-				if t.ColdStartInputTokens >= 50_000 {
-					sum.TodayColdSpikes++
-					sum.TodayColdSpikeTokens += t.ColdStartInputTokens
-				}
-				if tKey == "deep" {
-					sum.TodayDeepUncachedTokens += t.UncachedTokens
-				}
-			}
-		}
-	}
-	_ = allOutput
-
-	if denom := sum.TodayInputTokens + sum.TodayCacheReadTokens; denom > 0 {
-		sum.TodayCacheHitRatio = float64(sum.TodayCacheReadTokens) / float64(denom)
-	}
-	if denom := allInput + allCache; denom > 0 {
-		sum.AllTimeCacheHitRatio = float64(allCache) / float64(denom)
 	}
 
-	for _, ds := range dayOrder {
-		dp := dayBuckets[ds]
-		inTok := dp.UncachedTokens - dp.OutputTokens
-		if denom := inTok + dp.CacheReadTokens; denom > 0 {
-			dp.CacheHitRatio = float64(dp.CacheReadTokens) / float64(denom)
-		}
-		sum.DailyTrend = append(sum.DailyTrend, *dp)
-	}
-
-	for _, tKey := range []string{"deep", "standard", "quick"} {
-		tb := tierBuckets[tKey]
-		if denom := tierInput[tKey] + tierCache[tKey]; denom > 0 {
-			tb.CacheHitRatio = float64(tierCache[tKey]) / float64(denom)
-		}
-		if sum.AllTimeUncachedTokens > 0 {
-			tb.SharePct = (float64(tb.UncachedTokens) / float64(sum.AllTimeUncachedTokens)) * 100.0
-		}
-		sum.TierBreakdown = append(sum.TierBreakdown, *tb)
-	}
+	populateDashboardWindows(&sum, idx, now)
 
 	if fd, ok := kernel.GetFrontDesk(vaultDir); ok && fd.ConversationID != "" {
 		sum.FrontDeskConvID = fd.ConversationID
@@ -1606,16 +1498,7 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 		}
 	}
 
-	if !budget.TokenCircuitDisabled {
-		if budget.DailyUncachedBudget > 0 {
-			sum.DailyBudgetPct = (float64(sum.TodayUncachedTokens) / float64(budget.DailyUncachedBudget)) * 100.0
-		}
-		if budget.DailyDeepUncachedBudget > 0 {
-			sum.DeepBudgetPct = (float64(sum.TodayDeepUncachedTokens) / float64(budget.DailyDeepUncachedBudget)) * 100.0
-		}
-	}
-
-	populateDashboardWindows(&sum, idx, now)
+	applyBudgetPcts(&sum, budget)
 
 	allAnomalies := EvaluateAnomalies(vaultDir, idx, budget, now)
 	sum.TotalAnomalies = len(allAnomalies)
@@ -1624,7 +1507,7 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 	} else {
 		sum.Anomalies = allAnomalies
 	}
-	saveSummaryCache(vaultDir, ResolveBrainDir(vaultDir), now, sum)
+	saveSummaryCache(vaultDir, resolveBrainDir(vaultDir), now, sum)
 	return sum
 }
 
@@ -1637,7 +1520,7 @@ func GetFrontDeskContextStatus(vaultDir, transcriptPath string) (currentTokens i
 		return 0, budget, ""
 	}
 	if transcriptPath == "" && fd.ArtifactDir != "" {
-		transcriptPath = resolveTranscriptInDir(fd.ArtifactDir)
+		transcriptPath, _, _ = resolveTranscriptInDirWithStat(fd.ArtifactDir)
 	}
 	compactedPending := false
 	if transcriptPath != "" {

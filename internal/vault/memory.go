@@ -578,16 +578,26 @@ func NormalizeScopeSet(ctx SessionScopeContext) map[string]bool {
 	return set
 }
 
-func isImminentExpiry(f Fact, now time.Time) bool {
-	if strings.TrimSpace(f.ExpiresAt) == "" || now.IsZero() {
+// IsFactExpiringSoon reports whether expiresAt (RFC3339 or YYYY-MM-DD) lies within ImminentExpiryWindow after now.
+func IsFactExpiringSoon(expiresAt string, now time.Time) bool {
+	s := strings.TrimSpace(expiresAt)
+	if s == "" || now.IsZero() {
 		return false
 	}
-	exp, err := time.Parse(time.RFC3339, strings.TrimSpace(f.ExpiresAt))
+	exp, err := time.Parse(time.RFC3339, s)
 	if err != nil {
-		return false
+		d, dErr := time.Parse("2006-01-02", s)
+		if dErr != nil {
+			return false
+		}
+		exp = time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 0, time.UTC)
 	}
 	rem := exp.Sub(now)
 	return rem > 0 && rem <= ImminentExpiryWindow
+}
+
+func isImminentExpiry(f Fact, now time.Time) bool {
+	return IsFactExpiringSoon(f.ExpiresAt, now)
 }
 
 // TokenizeStems extracts lowercase normalized non-stopword tokens with simple suffix stemming.
@@ -1262,8 +1272,36 @@ func TruncateMemoryIndex(content string, maxLines, maxBytes int) (string, bool) 
 
 type memoryAuditData struct {
 	activeFacts []Fact
+	entities    []EntityDossier
 	memBytes    []byte
 	userBytes   []byte
+}
+
+// MemoryAuditSnapshot bundles a MemoryStatusReport with the already-loaded MEMORY.md bytes,
+// active facts, and entity cards from a single audit pass so dashboard builders avoid duplicate I/O.
+type MemoryAuditSnapshot struct {
+	Report        *MemoryStatusReport
+	ActiveFacts   []Fact
+	Entities      []EntityDossier
+	MemoryMDBytes []byte
+}
+
+// AuditMemorySnapshotAt performs a single-pass Vault memory audit at now and returns both the
+// summary report and underlying active facts, entities, and MEMORY.md content.
+func AuditMemorySnapshotAt(vaultDir string, now time.Time) (*MemoryAuditSnapshot, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rep, data, err := auditMemoryInternal(vaultDir, nil, now)
+	if err != nil {
+		return nil, err
+	}
+	return &MemoryAuditSnapshot{
+		Report:        rep,
+		ActiveFacts:   data.activeFacts,
+		Entities:      data.entities,
+		MemoryMDBytes: data.memBytes,
+	}, nil
 }
 
 // AuditMemory evaluates dual-cap MEMORY.md & USER.md budgets, Topic Wiki graph integrity
@@ -1440,6 +1478,7 @@ func auditMemoryInternal(vaultDir string, completedTaskSlugs []string, now time.
 	}
 	data := memoryAuditData{
 		activeFacts: activeFacts,
+		entities:    entities,
 		memBytes:    memBytes,
 		userBytes:   userBytes,
 	}

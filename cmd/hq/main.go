@@ -536,8 +536,13 @@ Commands:
   status [--quiet]                    Show pending approvals and active worktrees
   tasks [--active|--all|--archive|--kind=|--scope=|--search=]  Query tiered Task Board & cold archive
   tasks <stats|compact|sync-sidebar|pin|unpin>  Task Board telemetry, compaction, sidebar archive sync, and pinning
-  goals <list|add|milestone|check-off|wait-on|mark-replied|due|complete>  Stateful multi-day goals & counterparty SLAs
-  outbox <add|list|act|eval>        4-tier attention outbox, quiet-hours DND & signal-to-noise eval
+  goals <list|add|milestone|check-off|wait-on|mark-replied|due|complete|watch|update-leg>  Stateful multi-day goals, counterparty SLAs & live watches
+  tz <status|set|clear>               Inspect or override active travel/location timezone (RFC-0031)
+  monitor <list|status|add|check|pause|resume|remove>  Deterministic 0-token live-state monitors & corroboration (RFC-0031)
+  outbox <add|list|act|eval>          4-tier attention outbox, quiet-hours DND & signal-to-noise eval
+  pulse [run|status|reconcile]        Deterministic 0-token proactive pulse loop & decision execution
+  cancel <id-or-scope>                Reverse or undo a recent proactive action (RFC-0027)
+  approvals <list|expired|restage|dismiss-expired>  Inspect and restage pending or expired approval proposals
   events <enqueue|list|inspect|retry|drop|dispatch|token>  Durable crash-safe Event Inbox & webhook token
   timers <set|list|cancel>            Durable one-shot Follow-Up & recurring Schedule timers
   triggers <list|pause|resume|fire|remove>   Inspect, pause, resume, fire, or remove schedules/chat crons
@@ -549,15 +554,17 @@ Commands:
   watch <precheck|read|query|ack>     Proactive watcher precheck, tainted read/query, and event ack
   offer stage --connector=...         Stage taint-safe outbound offers with participant_lock & /dev/fd/3
   brief <collect|commit|format-quarantined>  Lease-based Morning Brief packet assembly & commit
+  console [sync|open]                 Sync or open the live HQ Console (Web UI / Artifact Pane)
   sidecar console                     Run native Go stdio JSON-RPC console sidecar
   progress <save|show|list|archive>   Structured cross-run & pre-compaction task checkpoints
   exec-sandboxed [--net-isolated] -- <cmd>  Execute subprocess inside OS credential sandbox
   ideas <list|promote|snooze|dismiss> Triage non-interrupting proactive suggestions
   spaces <list|active|pin|hide|auto>  Manage schedule-aware Console Spaces
+  space <create|list|show|build|refresh|sync-goal|note|export-artifact|export>  Persistent interactive Living Spaces (RFC-0027)
   obs <tokens|top|inspect|anomalies|budget|reconcile>  Token, prefix cache, latency & context observability
   models [list|pin|unpin] [--json]    Inspect live Antigravity models, 7d cache hit rates & Vault tier pins
-  memory <status|topics|add-fact|prune-fact|forget|entities|add-entity|lookup|compact|verify-transcript|commit>  4-layer living memory engine
-  rsi <mine|hypothesize|verify|propose|apply|ablate|export|migrate-overlays|status>  Two-Tier 4-Stage Agent Recursive Self-Improvement engine
+  memory <status|topics|add-fact|prune-fact|forget|entities|add-entity|lookup|profile|dream-plan|compact|verify-transcript|commit>  4-layer living memory engine
+  rsi <mine|record-correction|hypothesize|verify|probes|record-probe|propose|apply|stage-nightly|eval|ablate|export|migrate-overlays|status>  Two-Tier 4-Stage Agent Recursive Self-Improvement engine
   ci <check-pii|check-harness|scrub-history|pre-commit|pre-push|install-hooks>  CI/CD PII & Harness verification
   heartbeat [--dry-run]               Run 0-token gatekeeper pre-check and inbox router once
   daemon [install|uninstall|status]   Run or manage the HQ Console background daemon service
@@ -568,9 +575,9 @@ Commands:
   reject <id> [--reason=...]          Reject a pending proposal
   worktree <add|list|attach|remove|prune>  Manage isolated git worktrees & prune merged orphans in <vault>/worktrees/
   workspace <providers|list|create|adopt|status|handoff|unbind|remove|own|prune>  Manage pluggable provider workspaces (RFC-0025)
-  gchat <init|spaces|search|read|draft|triage> Layer 1 Google Chat primitives & sidecar precheck
-  spawn --task=<slug> --prompt="..."  Spawn a dedicated Task Conversation in an isolated worktree
-  subagent --role="..." --model=...   Spawn a nested child subagent under the current conversation
+  gchat <init|accounts|login|logout|restore-session|spaces|search|read-quarantined|draft|propose|send-draft|precheck|triage-result>  Layer 1 Google Chat primitives & sidecar precheck
+  spawn --task=<slug> [--tier=quick|routine|standard|heavy|deep-medium|deep] --prompt="..."  Spawn a dedicated Task Conversation in an isolated worktree
+  subagent --role="..." [--tier=...] [--model=...] --prompt="..."  Spawn a nested child subagent under the current conversation
   complete <task-slug-or-conv-id>     Mark an active task as completed
   archive <task-slug-or-conv-id>      Archive a completed task conversation
   reopen <task-slug-or-conv-id>       Reopen an archived task conversation (recalls from cold archive if needed)

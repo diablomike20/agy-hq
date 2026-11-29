@@ -129,13 +129,16 @@ func runProposeCLI(rootDir, vaultDir string, args []string) {
 			}
 		}
 	}
-	if strings.TrimSpace(*ttlStr) != "" {
-		if d, tErr := time.ParseDuration(strings.TrimSpace(*ttlStr)); tErr == nil {
-			if meta == nil {
-				meta = make(map[string]string)
-			}
-			meta["expiresAt"] = time.Now().Add(d).UTC().Format(time.RFC3339Nano)
+	if rawTTL := strings.TrimSpace(*ttlStr); rawTTL != "" {
+		d, tErr := time.ParseDuration(rawTTL)
+		if tErr != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "hq propose failed: invalid --ttl %q (expected positive Go duration like 24h or 30m)\n", rawTTL)
+			os.Exit(1)
 		}
+		if meta == nil {
+			meta = make(map[string]string)
+		}
+		meta["expiresAt"] = time.Now().Add(d).UTC().Format(time.RFC3339Nano)
 	}
 	prop, err := approvals.CreateWithOptions(vaultDir, approvals.CreateOptions{
 		ActionType:        *actionType,
@@ -167,15 +170,18 @@ func runProposeCLI(rootDir, vaultDir string, args []string) {
 
 func runApproveCLI(vaultDir string, args []string) {
 	denyIfCallerTainted(vaultDir, "approve")
-	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: hq approve <proposal-id> [--sha256=<prefix>] [--cap=<token>]")
-		os.Exit(1)
-	}
-	id := args[0]
+	id, flagArgs := splitFirstPositionalAndFlags(args)
 	fs := flag.NewFlagSet("approve", flag.ExitOnError)
 	shaPrefix := fs.String("sha256", "", "SHA-256 prefix verification")
 	capTok := fs.String("cap", "", "One-shot human-presence capability token")
-	_ = fs.Parse(args[1:])
+	_ = fs.Parse(flagArgs)
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		fmt.Fprintln(os.Stderr, "usage: hq approve <proposal-id> [--sha256=<prefix>] [--cap=<token>]")
+		os.Exit(1)
+	}
 	out, err := approvals.ApproveFromCLI(vaultDir, id, *shaPrefix, *capTok)
 	_ = webui.SyncMarkdownConsole(vaultDir)
 	if out != "" {
@@ -245,7 +251,7 @@ func runRejectCLI(vaultDir string, args []string) {
 
 func runGChatCLI(rootDir, vaultDir string, args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: hq gchat <init|add-account|accounts|login|launch-chrome|spaces|search|read-quarantined|draft|propose|send-draft|precheck|triage-result> [args]")
+		fmt.Fprintln(os.Stderr, "usage: hq gchat <init|add-account|accounts|login|logout|restore-session|launch-chrome|spaces|search|read-quarantined|draft|propose|send-draft|precheck|triage-result> [args]")
 		os.Exit(1)
 	}
 	sub, rest := args[0], args[1:]

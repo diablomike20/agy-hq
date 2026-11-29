@@ -78,10 +78,7 @@ func runMonitorCLI(vaultDir string, args []string) {
 
 	// Invariant M1: Tainted sessions may never create, edit, resume, or remove outbound monitors.
 	if sub == "add" || sub == "pause" || sub == "resume" || sub == "remove" {
-		if _, tainted := checkCallerTaintedEnv(vaultDir); tainted {
-			fmt.Fprintln(os.Stderr, "hq monitor denied: tainted sessions cannot create or mutate outbound live monitors (RFC-0031 Invariant M1)")
-			os.Exit(1)
-		}
+		denyIfCallerTainted(vaultDir, "monitor "+sub)
 	}
 
 	switch sub {
@@ -179,7 +176,7 @@ func runMonitorCLI(vaultDir string, args []string) {
 					MinETADeltaMinutes: *minETADelta,
 				},
 			}
-			src1 := monitors.SourceSpec{
+			mon.Sources = buildMonitorSources(monitors.SourceSpec{
 				ID:              "primary",
 				URL:             strings.TrimSpace(*urlStr),
 				Provider:        strings.TrimSpace(*provider),
@@ -192,14 +189,7 @@ func runMonitorCLI(vaultDir string, args []string) {
 				ETARegex:        strings.TrimSpace(*etaRx),
 				LocationRegex:   strings.TrimSpace(*locRx),
 				UpdatedRegex:    strings.TrimSpace(*updatedRx),
-			}
-			mon.Sources = append(mon.Sources, src1)
-			if strings.TrimSpace(*secondaryURL) != "" {
-				src2 := src1
-				src2.ID = "secondary"
-				src2.URL = strings.TrimSpace(*secondaryURL)
-				mon.Sources = append(mon.Sources, src2)
-			}
+			}, *secondaryURL)
 		}
 		saved, err := monitors.Add(vaultDir, mon, monitors.AddOptions{
 			Now:              now,
@@ -277,11 +267,19 @@ func runMonitorCLI(vaultDir string, args []string) {
 	}
 }
 
-func runGoalsWatchCLI(vaultDir string, rest []string) {
-	if _, tainted := checkCallerTaintedEnv(vaultDir); tainted {
-		fmt.Fprintln(os.Stderr, "hq goals watch denied: tainted sessions cannot arm outbound live monitors")
-		os.Exit(1)
+func buildMonitorSources(primary monitors.SourceSpec, secondaryURL string) []monitors.SourceSpec {
+	sources := []monitors.SourceSpec{primary}
+	if sec := strings.TrimSpace(secondaryURL); sec != "" {
+		src2 := primary
+		src2.ID = "secondary"
+		src2.URL = sec
+		sources = append(sources, src2)
 	}
+	return sources
+}
+
+func runGoalsWatchCLI(vaultDir string, rest []string) {
+	denyIfCallerTainted(vaultDir, "goals watch")
 	goalSlug, flagArgs := splitFirstPositionalAndFlags(rest)
 	fs := flag.NewFlagSet("goals watch", flag.ExitOnError)
 	id := fs.String("id", "", "Monitor ID (defaults to <goal>-watch)")
@@ -319,10 +317,11 @@ func runGoalsWatchCLI(vaultDir string, rest []string) {
 		monTitle = found.Title
 	}
 	now := time.Now()
-	sources := []monitors.SourceSpec{{ID: "primary", URL: strings.TrimSpace(*urlStr), Provider: strings.TrimSpace(*provider)}}
-	if strings.TrimSpace(*secondaryURL) != "" {
-		sources = append(sources, monitors.SourceSpec{ID: "secondary", URL: strings.TrimSpace(*secondaryURL)})
-	}
+	sources := buildMonitorSources(monitors.SourceSpec{
+		ID:       "primary",
+		URL:      strings.TrimSpace(*urlStr),
+		Provider: strings.TrimSpace(*provider),
+	}, *secondaryURL)
 	saved, err := monitors.Add(vaultDir, monitors.Monitor{
 		ID:               monID,
 		Title:            monTitle,

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/transcript"
 )
@@ -165,7 +166,7 @@ func collectWinningSpawnEdges(vaultDir string, idx *ObsIndex, taskByConv map[str
 		if parentCM, ok := idx.Conversations[swarmParent]; ok && strings.TrimSpace(parentCM.Scope) != "" && parentCM.Scope != "general" {
 			parentScope = parentCM.Scope
 		}
-		tier := ModelCanonicalTier(cm.Model)
+		tier := routing.ParseModelID(cm.Model).CanonicalTier()
 		edgeByChild[normChild] = SubagentSpawnEdge{
 			ChildConversationID:  normChild,
 			ParentConversationID: swarmParent,
@@ -272,10 +273,10 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 			cm.Title = "[HQ] Front Desk"
 			cm.Scope = "hq"
 			if cm.Model == "" {
-				cm.Model = "gemini-4-hydrogen-medium"
+				cm.Model = routing.BuiltinDefaultModel("routine")
 				cm.ModelSource = "fallback"
 			}
-			cm.Tier = ModelCanonicalTier(cm.Model)
+			cm.Tier = routing.ParseModelID(cm.Model).CanonicalTier()
 			cm.Status = "active"
 		} else {
 			if t, ok := taskByConv[cid]; ok {
@@ -396,23 +397,23 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 			}
 			switch strings.ToLower(strings.TrimSpace(tierHint)) {
 			case "deep":
-				cm.Model = "gemini-4-carbon-high"
+				cm.Model = routing.BuiltinDefaultModel("deep")
 			case "quick":
-				cm.Model = "gemini-4-hydrogen-low"
+				cm.Model = routing.BuiltinDefaultModel("quick")
 			default:
-				cm.Model = "gemini-4-neon-medium"
+				cm.Model = routing.BuiltinDefaultModel("standard")
 			}
 			cm.ModelSource = "fallback"
 		} else if cm.ModelSource == "" {
 			cm.ModelSource = "journal"
 		}
-		cm.Tier = ModelCanonicalTier(cm.Model)
+		cm.Tier = routing.ParseModelID(cm.Model).CanonicalTier()
 
 		// Recompute per-turn model, cost, and cache savings on a cloned Turns slice if changed
 		turnsChanged := false
 		for ti := range cm.Turns {
 			tModel := resolveTurnModelFromSpans(cm.Turns[ti], cm.JournalSpans, cm.Model)
-			tTier := ModelCanonicalTier(tModel)
+			tTier := routing.ParseModelID(tModel).CanonicalTier()
 			q, c, s := ComputeQuotaCostAndSavings(cm.Turns[ti].InputTokens, cm.Turns[ti].CacheReadTokens, cm.Turns[ti].OutputTokens, tModel, tTier)
 			if cm.Turns[ti].Model != tModel || cm.Turns[ti].ModelTier != tTier ||
 				!floatApproxEqual(cm.Turns[ti].QuotaUnits, q) ||
@@ -431,7 +432,7 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 				cm.Turns[ti].CacheSavedUSD = s
 			}
 		}
-		cm.Self = RollupTurns(cm.Turns, cm.Self.StepCount, cm.Model, cm.Tier)
+		cm.Self = RollupTurns(cm.Turns, cm.Self.StepCount)
 
 		if turnsChanged || cm.Title != origTitle || cm.TaskSlug != origSlug || cm.Kind != origKind ||
 			cm.Scope != origScope || cm.Tier != origTier || cm.RequestedTier != origReqTier ||

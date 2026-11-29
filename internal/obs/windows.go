@@ -3,6 +3,8 @@ package obs
 import (
 	"sort"
 	"time"
+
+	"github.com/zjshen14/agy-hq/internal/routing"
 )
 
 const (
@@ -123,249 +125,184 @@ func resolveDirectChildUnderRoot(idx *ObsIndex, cid, rootID string) string {
 	}
 }
 
-func populateDashboardWindows(sum *DashboardSummary, idx *ObsIndex, now time.Time) {
-	if sum == nil || idx == nil {
-		return
-	}
-	loc := now.Location()
+type modelAcc struct {
+	row   ModelBurnRow
+	convs map[string]bool
+}
 
-	// 1. Build 24h HourlyTrend (24 hourly buckets ending at current local hour)
-	curHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, loc)
-	hourMap := make(map[string]*HourlyBurnPoint, 24)
-	hourOrder := make([]string, 0, 24)
-	for h := 23; h >= 0; h-- {
-		ht := curHour.Add(-time.Duration(h) * time.Hour)
-		key := ht.Format("2006-01-02 15:00")
-		hourOrder = append(hourOrder, key)
-		hourMap[key] = &HourlyBurnPoint{
-			Hour:  key,
-			Label: ht.Format("15:04"),
-		}
-	}
-	for _, cm := range idx.Conversations {
-		for _, t := range cm.Turns {
-			hk := turnLocalHourStr(t, loc)
-			if hp, ok := hourMap[hk]; ok {
-				hp.UncachedTokens += t.UncachedTokens
-				hp.CacheReadTokens += t.CacheReadTokens
-				hp.OutputTokens += t.OutputTokens
-				hp.GrossTokens += t.GrossTokens
-				hp.EstCostUSD += t.EstCostUSD
-			}
-		}
-	}
-	sum.HourlyTrend = make([]HourlyBurnPoint, 0, 24)
-	for _, hk := range hourOrder {
-		hp := hourMap[hk]
-		inTok := hp.UncachedTokens - hp.OutputTokens
-		if denom := inTok + hp.CacheReadTokens; denom > 0 {
-			hp.CacheHitRatio = float64(hp.CacheReadTokens) / float64(denom)
-		}
-		sum.HourlyTrend = append(sum.HourlyTrend, *hp)
-	}
+type childAcc struct {
+	row   TaskTreeChildRow
+	input int64
+}
 
-	// 2. Build selectable windows ("today", "7d", "30d", "all")
-	windowNames := []string{"today", "7d", "30d", "all"}
-	sum.Windows = make(map[string]WindowBreakdown, len(windowNames))
-	for _, wName := range windowNames {
-		cutoff := parseSinceCutoff(wName, now)
-		sum.Windows[wName] = buildWindowBreakdown(idx, wName, cutoff)
+type treeAcc struct {
+	row      TaskTreeBurnRow
+	children map[string]*childAcc
+}
+
+type windowAcc struct {
+	name       string
+	cutoff     time.Time
+	wb         WindowBreakdown
+	quotaUnits float64
+	convsSeen  map[string]bool
+	byModel    map[string]*modelAcc
+	byFamily   map[string]*modelAcc
+	trees      map[string]*treeAcc
+}
+
+func newWindowAcc(name string, cutoff time.Time) *windowAcc {
+	return &windowAcc{
+		name:      name,
+		cutoff:    cutoff,
+		wb:        WindowBreakdown{Window: name},
+		convsSeen: make(map[string]bool),
+		byModel:   make(map[string]*modelAcc),
+		byFamily:  make(map[string]*modelAcc),
+		trees:     make(map[string]*treeAcc),
 	}
 }
 
-func buildWindowBreakdown(idx *ObsIndex, wName string, cutoff time.Time) WindowBreakdown {
-	wb := WindowBreakdown{Window: wName}
-	convsSeen := make(map[string]bool)
-
-	type modelAcc struct {
-		row   ModelBurnRow
-		convs map[string]bool
-	}
-	byModel := make(map[string]*modelAcc)
-	byFamily := make(map[string]*modelAcc)
-
-	type childAcc struct {
-		row   TaskTreeChildRow
-		input int64
-	}
-	type treeAcc struct {
-		row      TaskTreeBurnRow
-		children map[string]*childAcc
-	}
-	trees := make(map[string]*treeAcc)
-
-	for cid, cm := range idx.Conversations {
-		rootID := cm.RootConversationID
-		if rootID == "" {
-			rootID = cid
+func addModelAcc(m map[string]*modelAcc, key, model, family, tier, cid string, t TurnMetrics) {
+	acc := m[key]
+	if acc == nil {
+		acc = &modelAcc{
+			row: ModelBurnRow{
+				Model:  model,
+				Family: family,
+				Tier:   tier,
+			},
+			convs: make(map[string]bool),
 		}
-		if _, rootExists := idx.Conversations[rootID]; !rootExists {
-			rootID = cid
+		m[key] = acc
+	}
+	if !acc.convs[cid] {
+		acc.convs[cid] = true
+		acc.row.ConvCount++
+	}
+	acc.row.TurnCount++
+	acc.row.InputTokens += t.InputTokens
+	acc.row.CacheReadTokens += t.CacheReadTokens
+	acc.row.OutputTokens += t.OutputTokens
+	acc.row.UncachedTokens += t.UncachedTokens
+	acc.row.GrossTokens += t.GrossTokens
+	acc.row.EstCostUSD += t.EstCostUSD
+	acc.row.CacheSavedUSD += t.CacheSavedUSD
+}
+
+func finalizeModelRows(m map[string]*modelAcc, totalUncached int64, tieBreakByFamily bool) []ModelBurnRow {
+	rows := make([]ModelBurnRow, 0, len(m))
+	for _, acc := range m {
+		r := acc.row
+		if denom := r.InputTokens + r.CacheReadTokens; denom > 0 {
+			r.CacheHitRatio = float64(r.CacheReadTokens) / float64(denom)
 		}
-		rootCM := idx.Conversations[rootID]
-		directChildID := resolveDirectChildUnderRoot(idx, cid, rootID)
+		if totalUncached > 0 {
+			r.SharePct = (float64(r.UncachedTokens) / float64(totalUncached)) * 100.0
+		}
+		rows = append(rows, r)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if !floatApproxEqual(rows[i].EstCostUSD, rows[j].EstCostUSD) {
+			return rows[i].EstCostUSD > rows[j].EstCostUSD
+		}
+		if rows[i].UncachedTokens != rows[j].UncachedTokens {
+			return rows[i].UncachedTokens > rows[j].UncachedTokens
+		}
+		if tieBreakByFamily {
+			return rows[i].Family < rows[j].Family
+		}
+		return rows[i].Model < rows[j].Model
+	})
+	return rows
+}
 
-		for _, t := range cm.Turns {
-			if !turnMatchesCutoff(t, cutoff) {
-				continue
-			}
-			convsSeen[cid] = true
-			wb.TurnCount++
-			wb.InputTokens += t.InputTokens
-			wb.CacheReadTokens += t.CacheReadTokens
-			wb.OutputTokens += t.OutputTokens
-			wb.UncachedTokens += t.UncachedTokens
-			wb.GrossTokens += t.GrossTokens
-			wb.EstCostUSD += t.EstCostUSD
-			wb.CacheSavedUSD += t.CacheSavedUSD
-			if t.ColdStartInputTokens >= 50_000 {
-				wb.ColdSpikes++
-				wb.ColdSpikeTokens += t.ColdStartInputTokens
-			}
+func (wa *windowAcc) observeTurn(idx *ObsIndex, cid, rootID, directChildID string, rootCM ConversationMetrics, t TurnMetrics, tModel, tTier, tFam string) {
+	wa.convsSeen[cid] = true
+	wa.wb.TurnCount++
+	wa.wb.InputTokens += t.InputTokens
+	wa.wb.CacheReadTokens += t.CacheReadTokens
+	wa.wb.OutputTokens += t.OutputTokens
+	wa.wb.UncachedTokens += t.UncachedTokens
+	wa.wb.GrossTokens += t.GrossTokens
+	wa.wb.EstCostUSD += t.EstCostUSD
+	wa.wb.CacheSavedUSD += t.CacheSavedUSD
+	wa.quotaUnits += t.QuotaUnits
+	if t.ColdStartInputTokens >= 50_000 {
+		wa.wb.ColdSpikes++
+		wa.wb.ColdSpikeTokens += t.ColdStartInputTokens
+	}
+	if tTier == "deep" {
+		wa.wb.DeepUncached += t.UncachedTokens
+	}
 
-			tModel := turnModel(t, cm)
-			tTier := turnModelTier(t, cm)
-			tFam := ModelFamily(tModel)
-			if tTier == "deep" {
-				wb.DeepUncached += t.UncachedTokens
-			}
+	addModelAcc(wa.byModel, tModel, tModel, tFam, tTier, cid, t)
+	addModelAcc(wa.byFamily, tFam, tFam, tFam, tTier, cid, t)
 
-			// Model rollup
-			ma := byModel[tModel]
-			if ma == nil {
-				ma = &modelAcc{
-					row: ModelBurnRow{
-						Model:  tModel,
-						Family: tFam,
-						Tier:   tTier,
+	ta := wa.trees[rootID]
+	if ta == nil {
+		ta = &treeAcc{
+			row: TaskTreeBurnRow{
+				ConversationID:  rootID,
+				TaskSlug:        rootCM.TaskSlug,
+				Title:           rootCM.Title,
+				Kind:            rootCM.Kind,
+				Scope:           rootCM.Scope,
+				Model:           rootCM.Model,
+				DescendantCount: rootCM.DescendantCount,
+			},
+			children: make(map[string]*childAcc),
+		}
+		wa.trees[rootID] = ta
+	}
+	ta.row.TurnCount++
+	ta.row.InputTokens += t.InputTokens
+	ta.row.CacheReadTokens += t.CacheReadTokens
+	ta.row.OutputTokens += t.OutputTokens
+	ta.row.UncachedTokens += t.UncachedTokens
+	ta.row.GrossTokens += t.GrossTokens
+	ta.row.EstCostUSD += t.EstCostUSD
+	ta.row.CacheSavedUSD += t.CacheSavedUSD
+	if t.PeakContextTokens > ta.row.PeakContext {
+		ta.row.PeakContext = t.PeakContextTokens
+	}
+	if cid == rootID {
+		ta.row.SelfUncached += t.UncachedTokens
+	} else {
+		ta.row.SubagentUncached += t.UncachedTokens
+		if directChildID != "" {
+			chCM := idx.Conversations[directChildID]
+			ca := ta.children[directChildID]
+			if ca == nil {
+				ca = &childAcc{
+					row: TaskTreeChildRow{
+						ConversationID: directChildID,
+						Title:          chCM.Title,
+						Kind:           chCM.Kind,
+						Model:          chCM.Model,
 					},
-					convs: make(map[string]bool),
 				}
-				byModel[tModel] = ma
+				ta.children[directChildID] = ca
 			}
-			if !ma.convs[cid] {
-				ma.convs[cid] = true
-				ma.row.ConvCount++
-			}
-			ma.row.TurnCount++
-			ma.row.InputTokens += t.InputTokens
-			ma.row.CacheReadTokens += t.CacheReadTokens
-			ma.row.OutputTokens += t.OutputTokens
-			ma.row.UncachedTokens += t.UncachedTokens
-			ma.row.GrossTokens += t.GrossTokens
-			ma.row.EstCostUSD += t.EstCostUSD
-			ma.row.CacheSavedUSD += t.CacheSavedUSD
-
-			// Family rollup
-			fa := byFamily[tFam]
-			if fa == nil {
-				fa = &modelAcc{
-					row: ModelBurnRow{
-						Model:  tFam,
-						Family: tFam,
-						Tier:   tTier,
-					},
-					convs: make(map[string]bool),
-				}
-				byFamily[tFam] = fa
-			}
-			if !fa.convs[cid] {
-				fa.convs[cid] = true
-				fa.row.ConvCount++
-			}
-			fa.row.TurnCount++
-			fa.row.InputTokens += t.InputTokens
-			fa.row.CacheReadTokens += t.CacheReadTokens
-			fa.row.OutputTokens += t.OutputTokens
-			fa.row.UncachedTokens += t.UncachedTokens
-			fa.row.GrossTokens += t.GrossTokens
-			fa.row.EstCostUSD += t.EstCostUSD
-			fa.row.CacheSavedUSD += t.CacheSavedUSD
-
-			// Disjoint Root Tree rollup
-			ta := trees[rootID]
-			if ta == nil {
-				ta = &treeAcc{
-					row: TaskTreeBurnRow{
-						ConversationID:  rootID,
-						TaskSlug:        rootCM.TaskSlug,
-						Title:           rootCM.Title,
-						Kind:            rootCM.Kind,
-						Scope:           rootCM.Scope,
-						Model:           rootCM.Model,
-						DescendantCount: rootCM.DescendantCount,
-					},
-					children: make(map[string]*childAcc),
-				}
-				trees[rootID] = ta
-			}
-			ta.row.TurnCount++
-			ta.row.InputTokens += t.InputTokens
-			ta.row.CacheReadTokens += t.CacheReadTokens
-			ta.row.OutputTokens += t.OutputTokens
-			ta.row.UncachedTokens += t.UncachedTokens
-			ta.row.GrossTokens += t.GrossTokens
-			ta.row.EstCostUSD += t.EstCostUSD
-			ta.row.CacheSavedUSD += t.CacheSavedUSD
-			if t.PeakContextTokens > ta.row.PeakContext {
-				ta.row.PeakContext = t.PeakContextTokens
-			}
-			if cid == rootID {
-				ta.row.SelfUncached += t.UncachedTokens
-			} else {
-				ta.row.SubagentUncached += t.UncachedTokens
-				if directChildID != "" {
-					chCM := idx.Conversations[directChildID]
-					ca := ta.children[directChildID]
-					if ca == nil {
-						ca = &childAcc{
-							row: TaskTreeChildRow{
-								ConversationID: directChildID,
-								Title:          chCM.Title,
-								Kind:           chCM.Kind,
-								Model:          chCM.Model,
-							},
-						}
-						ta.children[directChildID] = ca
-					}
-					ca.input += t.InputTokens
-					ca.row.TurnCount++
-					ca.row.UncachedTokens += t.UncachedTokens
-					ca.row.CacheReadTokens += t.CacheReadTokens
-					ca.row.OutputTokens += t.OutputTokens
-					ca.row.GrossTokens += t.GrossTokens
-					ca.row.EstCostUSD += t.EstCostUSD
-				}
-			}
+			ca.input += t.InputTokens
+			ca.row.TurnCount++
+			ca.row.UncachedTokens += t.UncachedTokens
+			ca.row.CacheReadTokens += t.CacheReadTokens
+			ca.row.OutputTokens += t.OutputTokens
+			ca.row.GrossTokens += t.GrossTokens
+			ca.row.EstCostUSD += t.EstCostUSD
 		}
 	}
+}
 
-	wb.ConvCount = len(convsSeen)
+func (wa *windowAcc) finalize() WindowBreakdown {
+	wb := wa.wb
+	wb.ConvCount = len(wa.convsSeen)
 	if denom := wb.InputTokens + wb.CacheReadTokens; denom > 0 {
 		wb.CacheHitRatio = float64(wb.CacheReadTokens) / float64(denom)
 	}
 
-	// Finalize ByModel
-	models := make([]ModelBurnRow, 0, len(byModel))
-	for _, ma := range byModel {
-		r := ma.row
-		if denom := r.InputTokens + r.CacheReadTokens; denom > 0 {
-			r.CacheHitRatio = float64(r.CacheReadTokens) / float64(denom)
-		}
-		if wb.UncachedTokens > 0 {
-			r.SharePct = (float64(r.UncachedTokens) / float64(wb.UncachedTokens)) * 100.0
-		}
-		models = append(models, r)
-	}
-	sort.Slice(models, func(i, j int) bool {
-		if !floatApproxEqual(models[i].EstCostUSD, models[j].EstCostUSD) {
-			return models[i].EstCostUSD > models[j].EstCostUSD
-		}
-		if models[i].UncachedTokens != models[j].UncachedTokens {
-			return models[i].UncachedTokens > models[j].UncachedTokens
-		}
-		return models[i].Model < models[j].Model
-	})
+	models := finalizeModelRows(wa.byModel, wb.UncachedTokens, false)
 	if len(models) > maxWindowModels {
 		tail := ModelBurnRow{
 			Model:  "other-models",
@@ -392,33 +329,10 @@ func buildWindowBreakdown(idx *ObsIndex, wName string, cutoff time.Time) WindowB
 		models = append(models[:maxWindowModels-1], tail)
 	}
 	wb.ByModel = models
+	wb.ByFamily = finalizeModelRows(wa.byFamily, wb.UncachedTokens, true)
 
-	// Finalize ByFamily
-	families := make([]ModelBurnRow, 0, len(byFamily))
-	for _, fa := range byFamily {
-		r := fa.row
-		if denom := r.InputTokens + r.CacheReadTokens; denom > 0 {
-			r.CacheHitRatio = float64(r.CacheReadTokens) / float64(denom)
-		}
-		if wb.UncachedTokens > 0 {
-			r.SharePct = (float64(r.UncachedTokens) / float64(wb.UncachedTokens)) * 100.0
-		}
-		families = append(families, r)
-	}
-	sort.Slice(families, func(i, j int) bool {
-		if !floatApproxEqual(families[i].EstCostUSD, families[j].EstCostUSD) {
-			return families[i].EstCostUSD > families[j].EstCostUSD
-		}
-		if families[i].UncachedTokens != families[j].UncachedTokens {
-			return families[i].UncachedTokens > families[j].UncachedTokens
-		}
-		return families[i].Family < families[j].Family
-	})
-	wb.ByFamily = families
-
-	// Finalize TopRootTrees
-	rootRows := make([]TaskTreeBurnRow, 0, len(trees))
-	for _, ta := range trees {
+	rootRows := make([]TaskTreeBurnRow, 0, len(wa.trees))
+	for _, ta := range wa.trees {
 		r := ta.row
 		if denom := r.InputTokens + r.CacheReadTokens; denom > 0 {
 			r.CacheHitRatio = float64(r.CacheReadTokens) / float64(denom)
@@ -458,6 +372,187 @@ func buildWindowBreakdown(idx *ObsIndex, wName string, cutoff time.Time) WindowB
 		rootRows = rootRows[:maxWindowRootTrees]
 	}
 	wb.TopRootTrees = rootRows
-
 	return wb
+}
+
+func populateDashboardWindows(sum *DashboardSummary, idx *ObsIndex, now time.Time) {
+	if sum == nil || idx == nil {
+		return
+	}
+	loc := now.Location()
+
+	// 1. Prepare 7-day DailyTrend, 24h HourlyTrend, TierBreakdown, and 4 window accumulators in one pass
+	dayBuckets := make(map[string]*DailyBurnPoint, 7)
+	dayOrder := make([]string, 0, 7)
+	for d := 6; d >= 0; d-- {
+		ds := now.AddDate(0, 0, -d).Format("2006-01-02")
+		dayOrder = append(dayOrder, ds)
+		dayBuckets[ds] = &DailyBurnPoint{Date: ds}
+	}
+
+	curHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, loc)
+	hourMap := make(map[string]*HourlyBurnPoint, 24)
+	hourOrder := make([]string, 0, 24)
+	for h := 23; h >= 0; h-- {
+		ht := curHour.Add(-time.Duration(h) * time.Hour)
+		key := ht.Format("2006-01-02 15:00")
+		hourOrder = append(hourOrder, key)
+		hourMap[key] = &HourlyBurnPoint{
+			Hour:  key,
+			Label: ht.Format("15:04"),
+		}
+	}
+
+	tierBuckets := map[string]*TierBurnPoint{
+		"deep":     {Tier: "deep"},
+		"standard": {Tier: "standard"},
+		"quick":    {Tier: "quick"},
+	}
+	tierInput := make(map[string]int64, 3)
+	tierCache := make(map[string]int64, 3)
+
+	windowNames := []string{"today", "7d", "30d", "all"}
+	accs := make([]*windowAcc, 0, len(windowNames))
+	for _, wName := range windowNames {
+		accs = append(accs, newWindowAcc(wName, ParseSinceCutoff(wName, now)))
+	}
+
+	var extraInput, extraCache, extraUncached, extraGross int64
+	var extraCost, extraSaved float64
+
+	for cid, cm := range idx.Conversations {
+		if len(cm.Turns) == 0 && cm.Self.GrossTokens > 0 {
+			extraInput += cm.Self.InputTokens
+			extraCache += cm.Self.CacheReadTokens
+			extraUncached += cm.Self.UncachedTokens
+			extraGross += cm.Self.GrossTokens
+			extraCost += cm.Self.EstCostUSD
+			extraSaved += cm.Self.CacheSavedUSD
+			continue
+		}
+		rootID := cm.RootConversationID
+		if rootID == "" {
+			rootID = cid
+		}
+		if _, rootExists := idx.Conversations[rootID]; !rootExists {
+			rootID = cid
+		}
+		rootCM := idx.Conversations[rootID]
+		directChildID := resolveDirectChildUnderRoot(idx, cid, rootID)
+
+		for _, t := range cm.Turns {
+			tModel := turnModel(t, cm)
+			tTier := turnModelTier(t, cm)
+			tFam := routing.ParseModelID(tModel).UIFamily()
+
+			tb := tierBuckets[tTier]
+			if tb == nil {
+				tb = tierBuckets["standard"]
+			}
+			tb.UncachedTokens += t.UncachedTokens
+			tb.GrossTokens += t.GrossTokens
+			tb.QuotaUnits += t.QuotaUnits
+			tb.EstCostUSD += t.EstCostUSD
+			tierInput[tTier] += t.InputTokens
+			tierCache[tTier] += t.CacheReadTokens
+
+			ts := turnEffectiveTime(t)
+			if !ts.IsZero() {
+				localTS := ts
+				if loc != nil {
+					localTS = ts.In(loc)
+				}
+				if dp, ok := dayBuckets[localTS.Format("2006-01-02")]; ok {
+					dp.UncachedTokens += t.UncachedTokens
+					dp.CacheReadTokens += t.CacheReadTokens
+					dp.OutputTokens += t.OutputTokens
+					dp.GrossTokens += t.GrossTokens
+					dp.QuotaUnits += t.QuotaUnits
+					dp.EstCostUSD += t.EstCostUSD
+					dp.CacheSavedUSD += t.CacheSavedUSD
+				}
+				if hp, ok := hourMap[localTS.Format("2006-01-02 15:00")]; ok {
+					hp.UncachedTokens += t.UncachedTokens
+					hp.CacheReadTokens += t.CacheReadTokens
+					hp.OutputTokens += t.OutputTokens
+					hp.GrossTokens += t.GrossTokens
+					hp.EstCostUSD += t.EstCostUSD
+				}
+			}
+
+			for _, wa := range accs {
+				if wa.cutoff.IsZero() || (!ts.IsZero() && !ts.Before(wa.cutoff)) {
+					wa.observeTurn(idx, cid, rootID, directChildID, rootCM, t, tModel, tTier, tFam)
+				}
+			}
+		}
+	}
+
+	sum.DailyTrend = make([]DailyBurnPoint, 0, 7)
+	for _, ds := range dayOrder {
+		dp := dayBuckets[ds]
+		inTok := dp.UncachedTokens - dp.OutputTokens
+		if denom := inTok + dp.CacheReadTokens; denom > 0 {
+			dp.CacheHitRatio = float64(dp.CacheReadTokens) / float64(denom)
+		}
+		sum.DailyTrend = append(sum.DailyTrend, *dp)
+	}
+
+	sum.HourlyTrend = make([]HourlyBurnPoint, 0, 24)
+	for _, hk := range hourOrder {
+		hp := hourMap[hk]
+		inTok := hp.UncachedTokens - hp.OutputTokens
+		if denom := inTok + hp.CacheReadTokens; denom > 0 {
+			hp.CacheHitRatio = float64(hp.CacheReadTokens) / float64(denom)
+		}
+		sum.HourlyTrend = append(sum.HourlyTrend, *hp)
+	}
+
+	sum.Windows = make(map[string]WindowBreakdown, len(accs))
+	var todayQuotaUnits float64
+	for _, wa := range accs {
+		sum.Windows[wa.name] = wa.finalize()
+		if wa.name == "today" {
+			todayQuotaUnits = wa.quotaUnits
+		}
+	}
+
+	// Populate Today* and AllTime* directly from finalized Windows["today"] / Windows["all"]
+	todayWin := sum.Windows["today"]
+	sum.TodayInputTokens = todayWin.InputTokens
+	sum.TodayCacheReadTokens = todayWin.CacheReadTokens
+	sum.TodayOutputTokens = todayWin.OutputTokens
+	sum.TodayUncachedTokens = todayWin.UncachedTokens
+	sum.TodayGrossTokens = todayWin.GrossTokens
+	sum.TodayCacheHitRatio = todayWin.CacheHitRatio
+	sum.TodayDeepUncachedTokens = todayWin.DeepUncached
+	sum.TodayQuotaUnits = todayQuotaUnits
+	sum.TodayEstCostUSD = todayWin.EstCostUSD
+	sum.TodayCacheSavedUSD = todayWin.CacheSavedUSD
+	sum.TodayColdSpikes = todayWin.ColdSpikes
+	sum.TodayColdSpikeTokens = todayWin.ColdSpikeTokens
+	sum.TodayTurnCount = todayWin.TurnCount
+
+	allWin := sum.Windows["all"]
+	allInput := allWin.InputTokens + extraInput
+	allCache := allWin.CacheReadTokens + extraCache
+	sum.AllTimeUncachedTokens = allWin.UncachedTokens + extraUncached
+	sum.AllTimeGrossTokens = allWin.GrossTokens + extraGross
+	sum.AllTimeEstCostUSD = allWin.EstCostUSD + extraCost
+	sum.AllTimeCacheSavedUSD = allWin.CacheSavedUSD + extraSaved
+	if denom := allInput + allCache; denom > 0 {
+		sum.AllTimeCacheHitRatio = float64(allCache) / float64(denom)
+	}
+
+	sum.TierBreakdown = make([]TierBurnPoint, 0, 3)
+	for _, tKey := range []string{"deep", "standard", "quick"} {
+		tb := tierBuckets[tKey]
+		if denom := tierInput[tKey] + tierCache[tKey]; denom > 0 {
+			tb.CacheHitRatio = float64(tierCache[tKey]) / float64(denom)
+		}
+		if sum.AllTimeUncachedTokens > 0 {
+			tb.SharePct = (float64(tb.UncachedTokens) / float64(sum.AllTimeUncachedTokens)) * 100.0
+		}
+		sum.TierBreakdown = append(sum.TierBreakdown, *tb)
+	}
 }

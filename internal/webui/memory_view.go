@@ -95,7 +95,8 @@ func BuildMemoryDashboard(vaultDir string, now time.Time) MemoryDashboardSummary
 		MemoryMaxBytes: vault.MaxMemoryIndexBytes,
 	}
 
-	if rep, err := vault.AuditMemory(vaultDir, nil); err == nil && rep != nil {
+	if snap, err := vault.AuditMemorySnapshotAt(vaultDir, now); err == nil && snap != nil && snap.Report != nil {
+		rep := snap.Report
 		out.MemoryLines = rep.MemoryLines
 		if rep.MemoryMaxLines > 0 {
 			out.MemoryMaxLines = rep.MemoryMaxLines
@@ -119,13 +120,7 @@ func BuildMemoryDashboard(vaultDir string, now time.Time) MemoryDashboardSummary
 		if out.MemoryMaxBytes > 0 {
 			bytePct = (float64(out.MemoryBytes) / float64(out.MemoryMaxBytes)) * 100.0
 		}
-		out.BudgetFillPct = linePct
-		if bytePct > out.BudgetFillPct {
-			out.BudgetFillPct = bytePct
-		}
-		if out.BudgetFillPct > 100 {
-			out.BudgetFillPct = 100
-		}
+		out.BudgetFillPct = min(max(linePct, bytePct), 100)
 
 		// Health warnings summary
 		if rep.OverBudget {
@@ -198,19 +193,15 @@ func BuildMemoryDashboard(vaultDir string, now time.Time) MemoryDashboardSummary
 		out.Topics = topics
 		out.TopicCount = len(topics)
 		out.PlaybookCount = playbooks
-	}
 
-	// Active priorities from MEMORY.md
-	out.ActivePriorities = parseMemoryIndexLines(filepath.Join(vaultDir, "MEMORY.md"))
+		// Active priorities from already-read MEMORY.md bytes
+		out.ActivePriorities = parseMemoryIndexBytes(snap.MemoryMDBytes)
 
-	// Active facts (sorted: Pinned -> ExpiringSoon -> newest ValidFrom -> Topic/ID)
-	if activeFacts, expiredFacts, _, err := vault.LoadFactsStateAt(vaultDir, now); err == nil {
-		out.ActiveFactCount = len(activeFacts)
-		out.ExpiredFactCount = len(expiredFacts)
-		rows := make([]MemoryFactRow, 0, len(activeFacts))
+		// Active facts (sorted: Pinned -> ExpiringSoon -> newest ValidFrom -> Topic/ID)
+		rows := make([]MemoryFactRow, 0, len(snap.ActiveFacts))
 		expSoonCount := 0
-		for _, f := range activeFacts {
-			expSoon := isFactExpiringSoon(f.ExpiresAt, now)
+		for _, f := range snap.ActiveFacts {
+			expSoon := vault.IsFactExpiringSoon(f.ExpiresAt, now)
 			if expSoon {
 				expSoonCount++
 			}
@@ -244,12 +235,10 @@ func BuildMemoryDashboard(vaultDir string, now time.Time) MemoryDashboardSummary
 		})
 		out.Facts = rows
 		out.ExpiringSoonCount = expSoonCount
-	}
 
-	// Entity dossiers (omit host file Path)
-	if entities, err := vault.ListEntities(vaultDir); err == nil {
-		erows := make([]MemoryEntityRow, 0, len(entities))
-		for _, e := range entities {
+		// Entity dossiers (omit host file Path)
+		erows := make([]MemoryEntityRow, 0, len(snap.Entities))
+		for _, e := range snap.Entities {
 			erows = append(erows, MemoryEntityRow{
 				Slug:      e.Slug,
 				Name:      e.Name,
@@ -291,26 +280,8 @@ func BuildMemoryDashboard(vaultDir string, now time.Time) MemoryDashboardSummary
 	return out
 }
 
-func isFactExpiringSoon(expiresAt string, now time.Time) bool {
-	s := strings.TrimSpace(expiresAt)
-	if s == "" {
-		return false
-	}
-	var exp time.Time
-	var err error
-	if exp, err = time.Parse(time.RFC3339, s); err != nil {
-		if d, dErr := time.Parse("2006-01-02", s); dErr == nil {
-			exp = time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 0, time.UTC)
-		} else {
-			return false
-		}
-	}
-	return exp.After(now) && exp.Sub(now) <= vault.ImminentExpiryWindow
-}
-
-func parseMemoryIndexLines(path string) []string {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
+func parseMemoryIndexBytes(data []byte) []string {
+	if len(data) == 0 {
 		return nil
 	}
 	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
@@ -369,54 +340,26 @@ func computeMemoryStateStamp(vaultDir string) int64 {
 
 // registerMemoryRoutes mounts CSRF-protected interactive Memory maintenance endpoints for Live Mode.
 func registerMemoryRoutes(mux *http.ServeMux, vaultDir, csrfToken string) {
-	mux.HandleFunc("/api/memory/prune-fact", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := decodeCSRFPostAction(w, r, csrfToken)
-		if !ok {
-			return
-		}
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/memory/prune-fact", false, func(p postActionPayload) csrfPostResult {
 		if p.ID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
-				"ok":      false,
-				"message": "fact id is required",
-			})
-			return
+			return csrfPostResult{OK: false, StatusCode: http.StatusBadRequest, Message: "fact id is required"}
 		}
 		pruned, err := vault.PruneFact(vaultDir, p.ID, "console-prune")
 		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]interface{}{
-				"ok":      false,
-				"message": fmt.Sprintf("Error pruning fact %s: %v", p.ID, err),
-			})
-			return
+			return csrfPostResult{OK: false, Message: fmt.Sprintf("Error pruning fact %s: %v", p.ID, err)}
 		}
-		invalidateStateCache(vaultDir)
-		_ = SyncMarkdownConsole(vaultDir)
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":      true,
-			"id":      pruned.ID,
-			"message": fmt.Sprintf("Pruned fact %s", pruned.ID),
-		})
+		return csrfPostResult{OK: true, Message: fmt.Sprintf("Pruned fact %s", pruned.ID), Extra: map[string]interface{}{"id": pruned.ID}}
 	})
 
-	mux.HandleFunc("/api/memory/compact-facts", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := decodeCSRFPostAction(w, r, csrfToken); !ok {
-			return
-		}
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/memory/compact-facts", false, func(_ postActionPayload) csrfPostResult {
 		before, after, err := vault.CompactFacts(vaultDir)
 		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]interface{}{
-				"ok":      false,
-				"message": fmt.Sprintf("Error compacting facts: %v", err),
-			})
-			return
+			return csrfPostResult{OK: false, Message: fmt.Sprintf("Error compacting facts: %v", err)}
 		}
-		invalidateStateCache(vaultDir)
-		_ = SyncMarkdownConsole(vaultDir)
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":      true,
-			"before":  before,
-			"after":   after,
-			"message": fmt.Sprintf("Compacted facts.jsonl (%d -> %d lines)", before, after),
-		})
+		return csrfPostResult{
+			OK:      true,
+			Message: fmt.Sprintf("Compacted facts.jsonl (%d -> %d lines)", before, after),
+			Extra:   map[string]interface{}{"before": before, "after": after},
+		}
 	})
 }

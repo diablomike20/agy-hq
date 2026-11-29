@@ -414,18 +414,8 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		fmt.Fprintln(os.Stderr, "hq spawn: --share-from requires --workspace=<provider-fqid>")
 		os.Exit(1)
 	}
-	effectiveTier := strings.TrimSpace(*tier)
-	if *orchestrator && effectiveTier == "" {
-		effectiveTier = "heavy"
-	}
 	isForced := *force || *ignoreBudget
-	var resolvedModel, resolvedTier string
-	if strings.EqualFold(strings.TrimSpace(*model), "inherit") {
-		resolvedModel = kernel.ResolveParentConversationModel(vaultDir, *parentConv, *depth)
-		resolvedTier = routing.ParseModelID(resolvedModel).CanonicalTier()
-	} else {
-		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModelThrottled(vaultDir, *prompt, *model, *depth, effectiveTier, isForced)
-	}
+	resolvedModel, resolvedTier := resolveSpawnModelAndTier(vaultDir, *prompt, *model, *depth, *tier, *orchestrator, isForced, *parentConv)
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
 	if *asSubagent {
 		runSubagentSpawnCLI(rootDir, vaultDir, "hq spawn --subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)
@@ -557,21 +547,23 @@ func runSubagentCLI(rootDir, vaultDir string, args []string) {
 		fmt.Fprintln(os.Stderr, "usage: hq subagent --role=\"[<tier>] <scope>: <role>\" [--tier=quick|routine|standard|heavy|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--parent=<conv-id>] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--task=<slug>] [--force] [--ignore-budget] --prompt=\"...\"")
 		os.Exit(1)
 	}
-	effectiveTier := strings.TrimSpace(*tier)
-	if *orchestrator && effectiveTier == "" {
-		effectiveTier = "heavy"
-	}
 	isForced := *force || *ignoreBudget
-	var resolvedModel, resolvedTier string
-	if strings.EqualFold(strings.TrimSpace(*model), "inherit") {
-		resolvedModel = kernel.ResolveParentConversationModel(vaultDir, *parentConv, *depth)
-		resolvedTier = routing.ParseModelID(resolvedModel).CanonicalTier()
-	} else {
-		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModelThrottled(vaultDir, *prompt, *model, *depth, effectiveTier, isForced)
-	}
+	resolvedModel, resolvedTier := resolveSpawnModelAndTier(vaultDir, *prompt, *model, *depth, *tier, *orchestrator, isForced, *parentConv)
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
 	runSubagentSpawnCLI(rootDir, vaultDir, "hq subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)
+}
 
+func resolveSpawnModelAndTier(vaultDir, prompt, model, depth, tier string, orchestrator, isForced bool, parentConv string) (string, string) {
+	effectiveTier := strings.TrimSpace(tier)
+	if orchestrator && effectiveTier == "" {
+		effectiveTier = "heavy"
+	}
+	if strings.EqualFold(strings.TrimSpace(model), "inherit") {
+		resolvedModel := kernel.ResolveParentConversationModel(vaultDir, parentConv, depth)
+		return resolvedModel, routing.ParseModelID(resolvedModel).CanonicalTier()
+	}
+	resolvedModel, resolvedTier, _ := kernel.ResolveVaultModelThrottled(vaultDir, prompt, model, depth, effectiveTier, isForced)
+	return resolvedModel, resolvedTier
 }
 
 func runTasksCLI(vaultDir string, args []string) {

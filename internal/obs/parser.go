@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/transcript"
 )
@@ -509,9 +510,9 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 		sort.Strings(curTurn.ToolsUsed)
 		if cm.Model != "" {
 			curTurn.Model = cm.Model
-			curTurn.ModelTier = ModelCanonicalTier(cm.Model)
+			curTurn.ModelTier = routing.ParseModelID(cm.Model).CanonicalTier()
 		} else if cm.Tier != "" {
-			curTurn.ModelTier = NormalizeTier(cm.Tier, "")
+			curTurn.ModelTier = normalizeTier(cm.Tier, "")
 		}
 		curTurn.QuotaUnits, curTurn.EstCostUSD, curTurn.CacheSavedUSD = ComputeQuotaCostAndSavings(
 			curTurn.InputTokens,
@@ -842,7 +843,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 	}
 
 	cm.Turns = turns
-	cm.Self = RollupTurns(turns, stepCount, cm.Model, cm.Tier)
+	cm.Self = RollupTurns(turns, stepCount)
 	cm.Tree = cm.Self
 	return cm, nil
 }
@@ -996,7 +997,7 @@ func FindSpawnEdgeInActiveSpawners(vaultDir, childConvID string) (SubagentSpawnE
 		return SubagentSpawnEdge{}, false
 	}
 	cachedIdx := loadCachedIndex(vaultDir)
-	brainDir := ResolveBrainDir(vaultDir)
+	brainDir := resolveBrainDir(vaultDir)
 	for _, sp := range spawners {
 		spID := strings.ToLower(strings.TrimSpace(sp.ConversationID))
 		if spID == "" || spID == cid {

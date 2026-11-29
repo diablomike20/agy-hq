@@ -12,7 +12,6 @@ const (
 	BlockComparisonTable   = "comparison_table"
 	BlockChecklistLedger   = "checklist_ledger"
 	BlockCalloutNotes      = "callout_notes"
-	BlockMetricBars        = "metric_bars"
 	BlockInteractiveMap    = "interactive_map"
 	BlockStoryCards        = "story_cards"
 )
@@ -181,20 +180,6 @@ type CalloutNote struct {
 	CopyAltLabel LocalizedText `json:"copyAltLabel,omitempty"`
 }
 
-// MetricBarRow renders a horizontal proportion/progress bar row in a `metric_bars` block,
-// with optional threshold marker ticks (e.g., 120k Warn & 180k Crit on a 512k ceiling bar).
-type MetricBarRow struct {
-	Label         LocalizedText `json:"label"`
-	Value         LocalizedText `json:"value"`
-	Sub           LocalizedText `json:"sub,omitempty"`
-	Pct           float64       `json:"pct"`
-	WarnMarkerPct float64       `json:"warnMarkerPct,omitempty"`
-	CritMarkerPct float64       `json:"critMarkerPct,omitempty"`
-	Tone          string        `json:"tone,omitempty"` // neutral | ok | warn | danger | accent
-	Group         string        `json:"group,omitempty"`
-	Perspectives  []string      `json:"perspectives,omitempty"`
-}
-
 // MapZone renders a labeled rectangular region on an `interactive_map` inline SVG diagram.
 type MapZone struct {
 	X     float64       `json:"x"`
@@ -264,7 +249,7 @@ type StoryCard struct {
 // BlockSpec is one composable section in a Living Space.
 type BlockSpec struct {
 	ID           string        `json:"id"`
-	Type         string        `json:"type"` // kpi_strip | timeline_accordion | comparison_table | checklist_ledger | callout_notes | metric_bars | interactive_map | story_cards
+	Type         string        `json:"type"` // kpi_strip | timeline_accordion | comparison_table | checklist_ledger | callout_notes | interactive_map | story_cards
 	Title        LocalizedText `json:"title,omitempty"`
 	Group        string        `json:"group,omitempty"`
 	DataSourceID string        `json:"dataSourceId,omitempty"`
@@ -286,8 +271,6 @@ type BlockSpec struct {
 	Items []ChecklistRow `json:"items,omitempty"`
 	// callout_notes fields
 	Notes []CalloutNote `json:"notes,omitempty"`
-	// metric_bars fields
-	Bars []MetricBarRow `json:"bars,omitempty"`
 	// interactive_map fields
 	Map *MapSpec `json:"map,omitempty"`
 	// story_cards fields

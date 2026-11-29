@@ -37,7 +37,7 @@ func obsSummaryCacheFilePath(vaultDir string) string {
 // Front Desk lease and its transcript.jsonl so caches and daemon ticks detect /compact
 // checkpoints and new turns without scanning or parsing transcripts.
 func FrontDeskTranscriptStamp(vaultDir string) (convID, transcriptPath string, size, modNano int64) {
-	return currentFrontDeskTranscriptStamp(vaultDir, ResolveBrainDir(vaultDir))
+	return currentFrontDeskTranscriptStamp(vaultDir, resolveBrainDir(vaultDir))
 }
 
 func currentFrontDeskTranscriptStamp(vaultDir, brainDir string) (convID, transcriptPath string, size, modNano int64) {
@@ -167,18 +167,7 @@ func loadSummaryCache(vaultDir, brainDir string, now time.Time, maxAge time.Dura
 	if sum.TaskBadges == nil {
 		sum.TaskBadges = make(map[string]TaskTokenBadge)
 	}
-	budget := LoadBudgetConfig(vaultDir)
-	sum.Budget = budget
-	sum.DailyBudgetPct = 0
-	sum.DeepBudgetPct = 0
-	if !budget.TokenCircuitDisabled {
-		if budget.DailyUncachedBudget > 0 {
-			sum.DailyBudgetPct = (float64(sum.TodayUncachedTokens) / float64(budget.DailyUncachedBudget)) * 100.0
-		}
-		if budget.DailyDeepUncachedBudget > 0 {
-			sum.DeepBudgetPct = (float64(sum.TodayDeepUncachedTokens) / float64(budget.DailyDeepUncachedBudget)) * 100.0
-		}
-	}
+	applyBudgetPcts(&sum, LoadBudgetConfig(vaultDir))
 	return sum, true
 }
 
@@ -191,7 +180,7 @@ func BuildDashboardSummaryCached(vaultDir string, now time.Time, maxAge time.Dur
 		now = time.Now()
 	}
 	if maxAge > 0 && !store.InGoTest() {
-		if sum, ok := loadSummaryCache(vaultDir, ResolveBrainDir(vaultDir), now, maxAge); ok {
+		if sum, ok := loadSummaryCache(vaultDir, resolveBrainDir(vaultDir), now, maxAge); ok {
 			return sum
 		}
 	}

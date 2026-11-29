@@ -1108,9 +1108,9 @@ func TestRFC0030TokenCalibrationJournalSpansDisjointTreesAndCacheStamps(t *testi
 	if supCM.ParentConversationID != taskID || taskCM.DescendantCount != 2 {
 		t.Fatalf("expected supID linked under taskID with DescendantCount=2, got parent=%q desc=%d", supCM.ParentConversationID, taskCM.DescendantCount)
 	}
-	topTree, err := BuildTopReport(vaultDir, "uncached", "all", true, false, 10, now)
+	topTree, err := BuildTopReportWithOptions(vaultDir, "uncached", "all", true, false, false, 10, now)
 	if err != nil {
-		t.Fatalf("BuildTopReport --tree: %v", err)
+		t.Fatalf("BuildTopReportWithOptions --tree: %v", err)
 	}
 	if len(topTree.Items) != 2 {
 		t.Fatalf("expected 2 disjoint root trees (Front Desk + Task), got %d: %+v", len(topTree.Items), topTree.Items)

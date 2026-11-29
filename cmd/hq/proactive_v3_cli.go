@@ -339,7 +339,7 @@ func runLivingSpaceCLI(vaultDir string, args []string) {
 		fmt.Printf("Exported standalone Living Space -> %s\n", outPath)
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown space subcommand: %s (expected create, list, show, build, refresh, sync-goal, export-artifact, or export)\n", sub)
+		fmt.Fprintf(os.Stderr, "unknown space subcommand: %s (expected create, list, show, build, refresh, sync-goal, note, export-artifact, or export)\n", sub)
 		os.Exit(1)
 	}
 }

@@ -152,6 +152,9 @@
   .badge-info { background: var(--accent-glow); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); }
   .badge-danger { background: var(--danger-glow); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
   .badge-violet { background: rgba(167, 139, 250, 0.16); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.35); }
+  .badge-muted { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border: 1px solid var(--border); }
+  .btn-sm { font-size: 11px; padding: 4px 8px; }
+  .h2-sub { text-transform: none; font-weight: normal; font-size: 11px; }
 
   .mem-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 10px; }
   .mem-search {
@@ -341,7 +344,7 @@
 <section class="tab-panel {{if eq $defTab "needs_me"}}active{{end}}" id="panel-needs_me">
   <h2>
     <span>Pending Approvals (<span id="pending-count">{{len .Pending}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">1-Tap Cryptographic SHA-256 Authorization</span>
+    <span class="muted h2-sub">1-Tap Cryptographic SHA-256 Authorization</span>
   </h2>
   <div id="pending-list">
   {{if .Pending}}
@@ -393,8 +396,8 @@
         </div>
         <div class="muted" style="margin:4px 0">ID: <code>{{.Proposal.ID}}</code> · Expired: <code>{{.Timestamp}}</code></div>
         <div class="actions">
-          <button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="restage-proposal" data-id="{{.Proposal.ID}}">↻ Re-open 24h Card</button>
-          <button type="button" class="btn btn-reject" style="font-size:11px;padding:4px 8px" data-hq-action="dismiss-expired" data-id="{{.Proposal.ID}}">✕ Dismiss</button>
+          <button type="button" class="btn btn-approve btn-sm" data-hq-action="restage-proposal" data-id="{{.Proposal.ID}}">↻ Re-open 24h Card</button>
+          <button type="button" class="btn btn-reject btn-sm" data-hq-action="dismiss-expired" data-id="{{.Proposal.ID}}">✕ Dismiss</button>
         </div>
       </div>
       {{end}}
@@ -416,7 +419,7 @@
         {{if .Summary}}<div class="muted" style="margin:4px 0;color:#cbd5e1">{{.Summary}}</div>{{end}}
         <div class="actions">
           {{range .Decisions}}
-          <button type="button" class="btn {{if .Recommended}}btn-approve{{else}}btn-secondary{{end}}" style="font-size:11px;padding:4px 8px" data-hq-action="outbox-act" data-id="{{$itemID}}" data-opt="{{.ID}}">{{.Label}}</button>
+          <button type="button" class="btn {{if .Recommended}}btn-approve{{else}}btn-secondary{{end}} btn-sm" data-hq-action="outbox-act" data-id="{{$itemID}}" data-opt="{{.ID}}">{{.Label}}</button>
           {{end}}
         </div>
       </div>
@@ -460,9 +463,9 @@
       </div>
       {{if .Summary}}<div class="muted" style="margin:4px 0;color:#cbd5e1">{{.Summary}}</div>{{end}}
       <div class="actions">
-        <button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="idea-action" data-id="{{.ID}}" data-idea-op="promote">Promote</button>
-        <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="idea-action" data-id="{{.ID}}" data-idea-op="snooze">Snooze 24h</button>
-        <button type="button" class="btn btn-reject" style="font-size:11px;padding:4px 8px" data-hq-action="idea-action" data-id="{{.ID}}" data-idea-op="dismiss">Dismiss</button>
+        <button type="button" class="btn btn-approve btn-sm" data-hq-action="idea-action" data-id="{{.ID}}" data-idea-op="promote">Promote</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-hq-action="idea-action" data-id="{{.ID}}" data-idea-op="snooze">Snooze 24h</button>
+        <button type="button" class="btn btn-reject btn-sm" data-hq-action="idea-action" data-id="{{.ID}}" data-idea-op="dismiss">Dismiss</button>
       </div>
     </div>
     {{end}}
@@ -476,7 +479,7 @@
 <section class="tab-panel {{if eq $defTab "work"}}active{{end}}" id="panel-work">
   <h2>
     <span>Live Task Board (<span id="task-count">{{len .Tasks}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Layer-1 Coordinated Tasks &amp; Subagents</span>
+    <span class="muted h2-sub">Layer-1 Coordinated Tasks &amp; Subagents</span>
   </h2>
   <div id="tasks-list">
   {{if .Tasks}}
@@ -492,10 +495,10 @@
       {{if .LastSummary}}<div class="muted" style="margin:4px 0 8px;color:#cbd5e1">{{.LastSummary}}</div>{{end}}
       <div class="actions">
         {{if eq .Status "active"}}
-        <button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="complete-task" data-slug="{{.TaskSlug}}">Complete</button>
+        <button type="button" class="btn btn-approve btn-sm" data-hq-action="complete-task" data-slug="{{.TaskSlug}}">Complete</button>
         {{end}}
         {{if ne .Status "archived"}}
-        <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="archive-task" data-slug="{{.TaskSlug}}">Archive</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-hq-action="archive-task" data-slug="{{.TaskSlug}}">Archive</button>
         {{end}}
       </div>
     </div>
@@ -507,7 +510,7 @@
 
   <h2>
     <span id="workspaces-heading">Active Workspaces ({{len .Workspaces}})</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Git Worktrees &amp; Provider Workspaces · Read-Only</span>
+    <span class="muted h2-sub">Git Worktrees &amp; Provider Workspaces · Read-Only</span>
   </h2>
   <div id="workspaces-list">
   {{if .Workspaces}}
@@ -554,8 +557,8 @@
         </div>
         {{end}}
         <div class="actions">
-          <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="space-override" data-id="{{.ID}}" data-mode="hide">Hide Space</button>
-          {{if .OverrideMode}}<button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="space-override" data-id="{{.ID}}" data-mode="auto">Reset Schedule</button>{{end}}
+          <button type="button" class="btn btn-secondary btn-sm" data-hq-action="space-override" data-id="{{.ID}}" data-mode="hide">Hide Space</button>
+          {{if .OverrideMode}}<button type="button" class="btn btn-secondary btn-sm" data-hq-action="space-override" data-id="{{.ID}}" data-mode="auto">Reset Schedule</button>{{end}}
         </div>
       </div>
       {{end}}
@@ -581,10 +584,10 @@
         <div class="muted" style="margin:4px 0">Updated {{.UpdatedAt}}{{if .GoalSlug}} · Goal: <code>{{.GoalSlug}}</code>{{end}}{{if $isStatic}} · Artifact: <code>space_{{.Slug}}.html</code>{{end}}</div>
         <div class="actions">
           {{if $isStatic}}
-          <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="space-refresh" data-slug="{{.Slug}}">📋 Copy Refresh Cmd</button>
-          <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="space-export" data-slug="{{.Slug}}">📋 Copy Export Cmd</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-hq-action="space-refresh" data-slug="{{.Slug}}">📋 Copy Refresh Cmd</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-hq-action="space-export" data-slug="{{.Slug}}">📋 Copy Export Cmd</button>
           {{else}}
-          <a class="btn btn-secondary" style="font-size:11px;padding:4px 8px" href="/living-spaces/{{.Slug}}" target="_blank">Open Sandboxed Space ↗</a>
+          <a class="btn btn-secondary btn-sm" href="/living-spaces/{{.Slug}}" target="_blank">Open Sandboxed Space ↗</a>
           {{end}}
         </div>
       </div>
@@ -670,7 +673,7 @@
 
   <h2>
     <span>Verified Facts (<span id="mem-facts-count">{{len .Memory.Facts}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Scoped Bi-Temporal Preferences &amp; Decisions</span>
+    <span class="muted h2-sub">Scoped Bi-Temporal Preferences &amp; Decisions</span>
   </h2>
   <div id="mem-facts-list">
     {{if .Memory.Facts}}
@@ -679,7 +682,7 @@
         <div class="meta-row">
           <div class="mem-badges">
             <span class="badge badge-info">{{.Topic}}</span>
-            {{range .Scopes}}<span class="badge" style="background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid var(--border)">{{.}}</span>{{end}}
+            {{range .Scopes}}<span class="badge badge-muted">{{.}}</span>{{end}}
             {{if .Pinned}}<span class="badge badge-violet">📌 pinned</span>{{end}}
             {{if .Verified}}<span class="badge badge-pass">✓ verified</span>{{end}}
             {{if .ExpiresAt}}<span class="badge {{if .ExpiringSoon}}badge-warn{{else}}badge-info{{end}}">⏰ {{.ExpiresAt}}</span>{{end}}
@@ -697,7 +700,7 @@
 
   <h2>
     <span>Topic Wiki &amp; Active Playbooks (<span id="mem-topics-count">{{len .Memory.Topics}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Click any topic to expand its summary &amp; playbook</span>
+    <span class="muted h2-sub">Click any topic to expand its summary &amp; playbook</span>
   </h2>
   <div id="mem-topics-list">
     {{if .Memory.Topics}}
@@ -708,7 +711,7 @@
             <strong>📘 {{.Title}}</strong>
             <span class="badge badge-info">{{.Slug}}</span>
             {{if .ActivePlaybook}}<span class="badge badge-violet">📋 Playbook</span>{{end}}
-            {{range .Scopes}}<span class="badge" style="background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid var(--border)">{{.}}</span>{{end}}
+            {{range .Scopes}}<span class="badge badge-muted">{{.}}</span>{{end}}
           </span>
           <span class="muted mono">{{.LineCount}}L · {{.ByteSize}}B</span>
         </summary>
@@ -727,7 +730,7 @@
 
   <h2>
     <span>Contact &amp; Channel Dossiers (<span id="mem-entities-count">{{len .Memory.Entities}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">On-Demand Entity Lookup · 0 SessionStart Tokens</span>
+    <span class="muted h2-sub">On-Demand Entity Lookup · 0 SessionStart Tokens</span>
   </h2>
   <div id="mem-entities-list">
     {{if .Memory.Entities}}
@@ -757,7 +760,7 @@
   <div class="card" id="mem-private-note" style="margin-top:14px;border-style:dashed">
     <div class="meta-row">
       <span><strong>🔒 Private Household Profile Boundary</strong> — <span id="mem-private-count">{{.Memory.ProfileFieldCount}}</span> field(s) across <span id="mem-private-sections">{{.Memory.ProfileSectionCount}}</span> section(s) kept strictly local in <code>private/</code> (never rendered in Console HTML/JSON).</span>
-      <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="memory-profile-cmd">📋 Copy CLI</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-hq-action="memory-profile-cmd">📋 Copy CLI</button>
     </div>
   </div>
 </section>
@@ -824,7 +827,7 @@
 
   <h2>
     <span>Usage by Model &amp; Family</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px" id="tok-model-win-note">Window: Today</span>
+    <span class="muted h2-sub" id="tok-model-win-note">Window: Today</span>
   </h2>
   <div class="card" id="tok-models-card">
     <div class="family-bar" id="tok-family-bar"></div>
@@ -851,7 +854,7 @@
 
   <h2>
     <span>Top Task &amp; Coordinator Trees (Disjoint — Zero Double-Counting)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Click any tree with subagents to expand</span>
+    <span class="muted h2-sub">Click any tree with subagents to expand</span>
   </h2>
   <div id="tok-trees-list">
     <div class="card muted">No conversations active in selected window.</div>
@@ -859,7 +862,7 @@
 
   <h2>
     <span>7-Day Daily &amp; 24-Hour Activity Trends</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Pure SVG · Hover bars for exact tokens &amp; cost</span>
+    <span class="muted h2-sub">Pure SVG · Hover bars for exact tokens &amp; cost</span>
   </h2>
   <div class="charts-grid">
     <div class="card">
@@ -874,7 +877,7 @@
 
   <h2>
     <span>Active 24h Token &amp; Context Alerts (<span id="obs-anom-count">{{.Observability.TotalAnomalies}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Scoped to live state &amp; last 24h</span>
+    <span class="muted h2-sub">Scoped to live state &amp; last 24h</span>
   </h2>
   <div id="obs-anomalies">
   {{if .Observability.Anomalies}}
@@ -894,7 +897,7 @@
   </div>
 </section>
 
-<!-- ==================== TAB 4: OPS ==================== -->
+<!-- ==================== TAB 5: OPS ==================== -->
 <section class="tab-panel" id="panel-ops">
   <h2>Proactive Gatekeeper &amp; Daily Auto-Spawn Quota</h2>
   <div class="card" id="quota-card">
@@ -916,7 +919,7 @@
 
   <h2>
     <span>Scheduled Automations (<span id="schedules-count">{{len .Schedules}}</span>)</span>
-    <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Core OS Daemons &amp; Conversation Crons</span>
+    <span class="muted h2-sub">Core OS Daemons &amp; Conversation Crons</span>
   </h2>
   <div id="schedules-list">
   {{if .Schedules}}
@@ -940,15 +943,15 @@
       {{if eq .Kind "daemon"}}
       <div class="actions">
         {{if .Enabled}}
-        <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="pause">Pause</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="pause">Pause</button>
         {{else}}
-        <button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="resume">Resume</button>
+        <button type="button" class="btn btn-approve btn-sm" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="resume">Resume</button>
         {{end}}
-        <button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="fire">Run Now</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="fire">Run Now</button>
       </div>
       {{else}}
       <div class="actions">
-        <button type="button" class="btn btn-reject" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="remove">Remove</button>
+        <button type="button" class="btn btn-reject btn-sm" data-hq-action="trigger-action" data-id="{{.ID}}" data-trigger-op="remove">Remove</button>
       </div>
       {{end}}
     </div>
@@ -962,7 +965,7 @@
   {{if or .Delegates.PolicyConfigured .Delegates.TransportCount .Delegates.PendingNudges}}
     <h2>
       <span>Delegated Peers ({{.Delegates.EnabledPolicyCount}}/{{.Delegates.PolicyCount}})</span>
-      <span class="muted" style="text-transform:none;font-weight:normal;font-size:11px">Scoped Peer Policies &amp; Audit · Read-Only</span>
+      <span class="muted h2-sub">Scoped Peer Policies &amp; Audit · Read-Only</span>
     </h2>
     <div id="delegates-panel">
       <div class="card">
@@ -1137,66 +1140,24 @@ function activateTab(tabId, persist) {
   });
 })();
 
-async function approveProposal(id, sha) {
-  if (!confirm('Execute approved action for proposal ' + id + ' (sha256: ' + sha + ')?')) return;
-  try {
-    const res = await hqFetch('/api/approve', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, sha256: sha, csrf_token: CSRF_TOKEN })
-    });
-    const data = await res.json();
-    showFlash(data.message || ('Approved ' + id), !data.ok);
-    await refreshState();
-  } catch (err) {
-    showFlash('Error approving ' + id + ': ' + err.message, true);
-  }
+function setText(id, v) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = v;
 }
 
-async function rejectProposal(id) {
-  const reason = prompt('Reason for rejecting ' + id + ' (optional):', 'Rejected via HQ Console');
-  if (reason === null) return;
+async function hqPost(url, payload, fallbackMsg, extractMsg) {
   try {
-    const res = await hqFetch('/api/reject', {
+    const res = await hqFetch(url, {
       method: 'POST',
       headers: postHeaders(),
-      body: JSON.stringify({ id: id, reason: reason, csrf_token: CSRF_TOKEN })
+      body: JSON.stringify(Object.assign({}, payload || {}, { csrf_token: CSRF_TOKEN }))
     });
     const data = await res.json();
-    showFlash(data.message || ('Rejected ' + id), !data.ok);
+    const msg = extractMsg ? extractMsg(data) : (data.message || data.error || fallbackMsg);
+    showFlash(msg || fallbackMsg, !data.ok);
     await refreshState();
   } catch (err) {
-    showFlash('Error rejecting ' + id + ': ' + err.message, true);
-  }
-}
-
-async function completeTask(slug) {
-  try {
-    const res = await hqFetch('/api/tasks/complete', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ slug: slug, csrf_token: CSRF_TOKEN })
-    });
-    const data = await res.json();
-    showFlash(data.message || ('Completed ' + slug), !data.ok);
-    await refreshState();
-  } catch (err) {
-    showFlash('Error completing ' + slug + ': ' + err.message, true);
-  }
-}
-
-async function archiveTask(slug) {
-  try {
-    const res = await hqFetch('/api/tasks/archive', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ slug: slug, csrf_token: CSRF_TOKEN })
-    });
-    const data = await res.json();
-    showFlash(data.message || ('Archived ' + slug), !data.ok);
-    await refreshState();
-  } catch (err) {
-    showFlash('Error archiving ' + slug + ': ' + err.message, true);
+    showFlash('Error: ' + (err && err.message ? err.message : fallbackMsg), true);
   }
 }
 
@@ -1261,70 +1222,44 @@ document.addEventListener('click', function(ev) {
     return;
   }
   if (act === 'approve') {
-    approveProposal(id, btn.getAttribute('data-sha') || '');
+    const sha = btn.getAttribute('data-sha') || '';
+    if (!confirm('Execute approved action for proposal ' + id + ' (sha256: ' + sha + ')?')) return;
+    hqPost('/api/approve', { id: id, sha256: sha }, 'Approved ' + id);
   } else if (act === 'reject') {
-    rejectProposal(id);
+    const reason = prompt('Reason for rejecting ' + id + ' (optional):', 'Rejected via HQ Console');
+    if (reason === null) return;
+    hqPost('/api/reject', { id: id, reason: reason }, 'Rejected ' + id);
   } else if (act === 'complete-task') {
-    completeTask(btn.getAttribute('data-slug') || '');
+    const slug = btn.getAttribute('data-slug') || '';
+    hqPost('/api/tasks/complete', { slug: slug }, 'Completed ' + slug);
   } else if (act === 'archive-task') {
-    archiveTask(btn.getAttribute('data-slug') || '');
+    const slug = btn.getAttribute('data-slug') || '';
+    hqPost('/api/tasks/archive', { slug: slug }, 'Archived ' + slug);
   } else if (act === 'idea-action' && id) {
     const op = btn.getAttribute('data-idea-op') || '';
     let reason = '';
     if (op === 'dismiss') {
       reason = prompt('Optional reason for dismissing idea ' + id + ':', 'Not relevant right now') || '';
     }
-    hqFetch('/api/ideas/action', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, action: op, reason: reason, duration: '24h', csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.message || ('Updated ' + id), !d.ok); refreshState(); });
+    hqPost('/api/ideas/action', { id: id, action: op, reason: reason, duration: '24h' }, 'Updated ' + id);
   } else if (act === 'space-override' && id) {
     const mode = btn.getAttribute('data-mode') || 'auto';
-    hqFetch('/api/console-spaces/set', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, mode: mode, csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.message || ('Updated space ' + id), !d.ok); refreshState(); });
+    hqPost('/api/console-spaces/set', { id: id, mode: mode }, 'Updated space ' + id);
   } else if (act === 'trigger-action' && id) {
     const op = btn.getAttribute('data-trigger-op') || '';
-    hqFetch('/api/triggers/action', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, action: op, csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.message || ('Updated schedule ' + id), !d.ok); refreshState(); });
+    hqPost('/api/triggers/action', { id: id, action: op }, 'Updated schedule ' + id);
   } else if (act === 'outbox-act' && id) {
     const opt = btn.getAttribute('data-opt') || '';
-    hqFetch('/api/outbox/act', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, option: opt, csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash((d.result && d.result.summary) || d.error || 'Updated decision', !d.ok); refreshState(); });
+    hqPost('/api/outbox/act', { id: id, option: opt }, 'Updated decision', d => (d.result && d.result.summary) || d.error || 'Updated decision');
   } else if (act === 'restage-proposal' && id) {
-    hqFetch('/api/approvals/restage', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.ok ? ('Restaged as ' + (d.proposal && d.proposal.id)) : (d.error || 'Restage failed'), !d.ok); refreshState(); });
+    hqPost('/api/approvals/restage', { id: id }, 'Restage failed', d => d.ok ? ('Restaged as ' + (d.proposal && d.proposal.id)) : (d.error || 'Restage failed'));
   } else if (act === 'dismiss-expired' && id) {
-    hqFetch('/api/approvals/dismiss-expired', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.ok ? ('Dismissed expired ' + id) : (d.error || 'Dismiss failed'), !d.ok); refreshState(); });
+    hqPost('/api/approvals/dismiss-expired', { id: id }, 'Dismiss failed', d => d.ok ? ('Dismissed expired ' + id) : (d.error || 'Dismiss failed'));
   } else if (act === 'memory-prune-fact' && id) {
     if (!confirm('Soft-expire verified fact ' + id + ' from active memory?')) return;
-    hqFetch('/api/memory/prune-fact', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ id: id, csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.message || ('Pruned ' + id), !d.ok); refreshState(); });
+    hqPost('/api/memory/prune-fact', { id: id }, 'Pruned ' + id);
   } else if (act === 'memory-compact') {
-    hqFetch('/api/memory/compact-facts', {
-      method: 'POST',
-      headers: postHeaders(),
-      body: JSON.stringify({ csrf_token: CSRF_TOKEN })
-    }).then(r => r.json()).then(d => { showFlash(d.message || 'Compacted facts', !d.ok); refreshState(); });
+    hqPost('/api/memory/compact-facts', {}, 'Compacted facts');
   } else if (act === 'memory-profile-cmd') {
     copyCommandText('hq memory profile get');
   }
@@ -1609,7 +1544,6 @@ function matchesMemoryScope(scopes, filter, extra) {
 
 function renderMemoryTab(mem) {
   if (!mem) return;
-  const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
 
   // Tab badge
   const tbMem = document.getElementById('tab-badge-memory');
@@ -1700,7 +1634,7 @@ function renderMemoryTab(mem) {
       for (const item of filteredFacts) {
         let badges = '<span class="badge badge-info">' + escapeHTML(item.topic) + '</span>';
         for (const sc of (item.scopes || [])) {
-          badges += '<span class="badge" style="background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid var(--border)">' + escapeHTML(sc) + '</span>';
+          badges += '<span class="badge badge-muted">' + escapeHTML(sc) + '</span>';
         }
         if (item.pinned) badges += '<span class="badge badge-violet">📌 pinned</span>';
         if (item.verified) badges += '<span class="badge badge-pass">✓ verified</span>';
@@ -1742,7 +1676,7 @@ function renderMemoryTab(mem) {
         let badges = '<strong>📘 ' + escapeHTML(tp.title) + '</strong> <span class="badge badge-info">' + escapeHTML(tp.slug) + '</span>';
         if (tp.activePlaybook) badges += ' <span class="badge badge-violet">📋 Playbook</span>';
         for (const sc of (tp.scopes || [])) {
-          badges += ' <span class="badge" style="background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid var(--border)">' + escapeHTML(sc) + '</span>';
+          badges += ' <span class="badge badge-muted">' + escapeHTML(sc) + '</span>';
         }
         let body = '';
         if (tp.summary) body += '<div style="color:#cbd5e1">' + escapeHTML(tp.summary) + '</div>';
@@ -1827,7 +1761,6 @@ function renderAllFromState(state) {
   // Global KPI Strip & Tab Badges
   const gkActTile = document.getElementById('gkpi-actions-tile');
   if (gkActTile) gkActTile.className = 'kpi-tile ' + (actionTotal > 0 ? 'tone-warn' : 'tone-ok');
-  const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   setText('gkpi-actions', actionTotal);
   setText('gkpi-actions-sub', pending.length + ' pending · ' + ideas.length + ' ideas');
   setText('gkpi-tasks', tasks.length);
@@ -1887,8 +1820,8 @@ function renderAllFromState(state) {
         eHtml += '<div class="card"><div class="meta-row"><strong>⏰ ' + escapeHTML(prop.summary) + '</strong><span class="badge badge-warn">expired</span></div>' +
           '<div class="muted" style="margin:4px 0">ID: <code>' + escapeHTML(prop.id) + '</code> · Expired: <code>' + escapeHTML(rec.timestamp) + '</code></div>' +
           '<div class="actions">' +
-          '<button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="restage-proposal" data-id="' + escapeHTML(prop.id) + '">↻ Re-open 24h Card</button>' +
-          '<button type="button" class="btn btn-reject" style="font-size:11px;padding:4px 8px" data-hq-action="dismiss-expired" data-id="' + escapeHTML(prop.id) + '">✕ Dismiss</button>' +
+          '<button type="button" class="btn btn-approve btn-sm" data-hq-action="restage-proposal" data-id="' + escapeHTML(prop.id) + '">↻ Re-open 24h Card</button>' +
+          '<button type="button" class="btn btn-reject btn-sm" data-hq-action="dismiss-expired" data-id="' + escapeHTML(prop.id) + '">✕ Dismiss</button>' +
           '</div></div>';
       }
       expSec.innerHTML = eHtml + '</div>';
@@ -1929,9 +1862,9 @@ function renderAllFromState(state) {
           '<div class="meta-row"><strong>💡 ' + escapeHTML(it.title) + '</strong><span class="badge badge-info">' + escapeHTML(it.sourceSkill || 'idea') + '</span></div>' +
           (it.summary ? '<div class="muted" style="margin:4px 0;color:#cbd5e1">' + escapeHTML(it.summary) + '</div>' : '') +
           '<div class="actions">' +
-          '<button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="idea-action" data-id="' + escapeHTML(it.id) + '" data-idea-op="promote">Promote</button>' +
-          '<button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="idea-action" data-id="' + escapeHTML(it.id) + '" data-idea-op="snooze">Snooze 24h</button>' +
-          '<button type="button" class="btn btn-reject" style="font-size:11px;padding:4px 8px" data-hq-action="idea-action" data-id="' + escapeHTML(it.id) + '" data-idea-op="dismiss">Dismiss</button>' +
+          '<button type="button" class="btn btn-approve btn-sm" data-hq-action="idea-action" data-id="' + escapeHTML(it.id) + '" data-idea-op="promote">Promote</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-hq-action="idea-action" data-id="' + escapeHTML(it.id) + '" data-idea-op="snooze">Snooze 24h</button>' +
+          '<button type="button" class="btn btn-reject btn-sm" data-hq-action="idea-action" data-id="' + escapeHTML(it.id) + '" data-idea-op="dismiss">Dismiss</button>' +
           '</div></div>';
       }
       ideasList.innerHTML = iHtml;
@@ -1961,8 +1894,8 @@ function renderAllFromState(state) {
           '<div class="muted" style="margin:4px 0">Slug: <code>' + escapeHTML(t.taskSlug) + '</code> · Model: ' + escapeHTML(t.model) + ' · Conv: <a href="conversation://' + escapeHTML(t.conversationId) + '">' + escapeHTML(t.conversationId) + '</a>' + tokBadgeHtml + '</div>' +
           (t.lastSummary ? '<div class="muted" style="margin:4px 0 8px;color:#cbd5e1">' + escapeHTML(t.lastSummary) + '</div>' : '') +
           '<div class="actions">' +
-          (t.status === 'active' ? '<button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="complete-task" data-slug="' + escapeHTML(t.taskSlug) + '">Complete</button>' : '') +
-          (t.status !== 'archived' ? '<button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="archive-task" data-slug="' + escapeHTML(t.taskSlug) + '">Archive</button>' : '') +
+          (t.status === 'active' ? '<button type="button" class="btn btn-approve btn-sm" data-hq-action="complete-task" data-slug="' + escapeHTML(t.taskSlug) + '">Complete</button>' : '') +
+          (t.status !== 'archived' ? '<button type="button" class="btn btn-secondary btn-sm" data-hq-action="archive-task" data-slug="' + escapeHTML(t.taskSlug) + '">Archive</button>' : '') +
           '</div></div>';
       }
       tasksList.innerHTML = html;
@@ -1979,7 +1912,7 @@ function renderAllFromState(state) {
   // 4. Tokens Tab
   renderTokensTab(obs);
 
-  // 4. Ops: Quota & Schedules & Health
+  // 5. Ops: Quota & Schedules & Health
   if (state.quota) {
     const autoUsed = (state.quota.autoSpawnsToday || state.quota.interactiveSpawnsToday)
       ? (state.quota.autoSpawnsToday || 0)
@@ -2027,13 +1960,13 @@ function renderAllFromState(state) {
         if (s.kind === 'daemon') {
           actions = '<div class="actions">' +
             (s.enabled
-              ? '<button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="pause">Pause</button>'
-              : '<button type="button" class="btn btn-approve" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="resume">Resume</button>') +
-            '<button type="button" class="btn btn-secondary" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="fire">Run Now</button>' +
+              ? '<button type="button" class="btn btn-secondary btn-sm" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="pause">Pause</button>'
+              : '<button type="button" class="btn btn-approve btn-sm" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="resume">Resume</button>') +
+            '<button type="button" class="btn btn-secondary btn-sm" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="fire">Run Now</button>' +
             '</div>';
         } else {
           actions = '<div class="actions">' +
-            '<button type="button" class="btn btn-reject" style="font-size:11px;padding:4px 8px" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="remove">Remove</button>' +
+            '<button type="button" class="btn btn-reject btn-sm" data-hq-action="trigger-action" data-id="' + escapeHTML(s.id) + '" data-trigger-op="remove">Remove</button>' +
             '</div>';
         }
         shtml += '<div class="card" id="sched-' + escapeHTML(s.id) + '">' +

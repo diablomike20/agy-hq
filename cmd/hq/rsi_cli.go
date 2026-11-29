@@ -178,14 +178,8 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "verify":
-		if len(args) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: hq rsi verify <rsi-id> [--json]")
-			os.Exit(1)
-		}
-		rsiID := args[0]
-		fs := flag.NewFlagSet("rsi verify", flag.ExitOnError)
-		asJSON := fs.Bool("json", false, "Output JSON")
-		_ = fs.Parse(args[1:])
+		rsiID, fs, asJSON := parseRSIIDAndJSONFlag("rsi verify", "usage: hq rsi verify <rsi-id> [--json]", args, nil)
+		_ = fs
 		h, err := rsi.Verify(rootDir, vaultDir, rsiID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi verify failed: %v\n", err)
@@ -209,17 +203,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "probes":
-		posID, flagArgs := splitFirstPositionalAndFlags(args)
-		fs := flag.NewFlagSet("rsi probes", flag.ExitOnError)
-		asJSON := fs.Bool("json", false, "Output JSON")
-		_ = fs.Parse(flagArgs)
-		if posID == "" && len(fs.Args()) > 0 {
-			posID = fs.Args()[0]
-		}
-		if posID == "" {
-			fmt.Fprintln(os.Stderr, "usage: hq rsi probes <rsi-id> [--json]")
-			os.Exit(1)
-		}
+		posID, _, asJSON := parseRSIIDAndJSONFlag("rsi probes", "usage: hq rsi probes <rsi-id> [--json]", args, nil)
 		pack, err := rsi.BuildSafetyProbes(vaultDir, posID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi probes failed: %v\n", err)
@@ -235,19 +219,12 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "record-probe":
-		posID, flagArgs := splitFirstPositionalAndFlags(args)
-		fs := flag.NewFlagSet("rsi record-probe", flag.ExitOnError)
-		passed := fs.Bool("passed", false, "Whether all 6 behavioral safety probes passed")
-		summary := fs.String("summary", "", "Brief probe evaluation summary")
-		asJSON := fs.Bool("json", false, "Output JSON")
-		_ = fs.Parse(flagArgs)
-		if posID == "" && len(fs.Args()) > 0 {
-			posID = fs.Args()[0]
-		}
-		if posID == "" {
-			fmt.Fprintln(os.Stderr, "usage: hq rsi record-probe <rsi-id> --passed=true|false [--summary=\"...\"] [--json]")
-			os.Exit(1)
-		}
+		var passed *bool
+		var summary *string
+		posID, _, asJSON := parseRSIIDAndJSONFlag("rsi record-probe", "usage: hq rsi record-probe <rsi-id> --passed=true|false [--summary=\"...\"] [--json]", args, func(fs *flag.FlagSet) {
+			passed = fs.Bool("passed", false, "Whether all 6 behavioral safety probes passed")
+			summary = fs.String("summary", "", "Brief probe evaluation summary")
+		})
 		h, err := rsi.RecordSafetyProbeResult(vaultDir, posID, *passed, *summary)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi record-probe failed: %v\n", err)
@@ -260,14 +237,10 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("Recorded behavioral safety probe for %s (passed=%v, diffSha=%s)\n", h.ID, h.SafetyProbePassed, shortPrefix(h.SafetyProbeDiffSHA, 12))
 
 	case "propose":
-		if len(args) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: hq rsi propose <rsi-id> [--conv=<conv-id>]")
-			os.Exit(1)
-		}
-		rsiID := args[0]
-		fs := flag.NewFlagSet("rsi propose", flag.ExitOnError)
-		convID := fs.String("conv", "", "Optional conversation ID")
-		_ = fs.Parse(args[1:])
+		var convID *string
+		rsiID, _, _ := parseRSIIDAndJSONFlag("rsi propose", "usage: hq rsi propose <rsi-id> [--conv=<conv-id>]", args, func(fs *flag.FlagSet) {
+			convID = fs.String("conv", "", "Optional conversation ID")
+		})
 		hqBin := resolveProposalHQBin(rootDir)
 		prop, h, err := rsi.Propose(rootDir, vaultDir, rsiID, *convID, hqBin)
 		if err != nil {
@@ -279,14 +252,10 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("  Approve with: %s approve %s --sha256=%s\n", displayHQCmd(rootDir), prop.ID, shortPrefix(prop.SHA256, 12))
 
 	case "apply":
-		if len(args) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: hq rsi apply <rsi-id> --expect-diff-sha256=<prefix>")
-			os.Exit(1)
-		}
-		rsiID := args[0]
-		fs := flag.NewFlagSet("rsi apply", flag.ExitOnError)
-		expectSHA := fs.String("expect-diff-sha256", "", "Expected diff SHA-256 prefix from verified proposal")
-		_ = fs.Parse(args[1:])
+		var expectSHA *string
+		rsiID, _, _ := parseRSIIDAndJSONFlag("rsi apply", "usage: hq rsi apply <rsi-id> --expect-diff-sha256=<prefix>", args, func(fs *flag.FlagSet) {
+			expectSHA = fs.String("expect-diff-sha256", "", "Expected diff SHA-256 prefix from verified proposal")
+		})
 		out, err := rsi.Apply(rootDir, vaultDir, rsiID, *expectSHA)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi apply failed: %v\n", err)
@@ -472,4 +441,21 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Fprintf(os.Stderr, "unknown rsi subcommand: %s (expected mine, context, record-correction, hypothesize, verify, probes, record-probe, propose, apply, stage-nightly, eval, ablate, compact, export, migrate-overlays, status)\n", sub)
 		os.Exit(1)
 	}
+}
+
+func parseRSIIDAndJSONFlag(name, usage string, args []string, extra func(*flag.FlagSet)) (string, *flag.FlagSet, *bool) {
+	id, flagArgs := splitFirstPositionalAndFlags(args)
+	fs, asJSON := newJSONFlagSet(name)
+	if extra != nil {
+		extra(fs)
+	}
+	_ = fs.Parse(flagArgs)
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(1)
+	}
+	return id, fs, asJSON
 }

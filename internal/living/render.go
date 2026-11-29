@@ -220,11 +220,9 @@ func RenderHTML(doc SpaceDoc, opts RenderOptions) ([]byte, error) {
 		case BlockComparisonTable:
 			renderComparisonTable(&body, blk, col)
 		case BlockChecklistLedger:
-			renderChecklistLedger(&body, blk, doc.GoalSlug, col)
+			renderChecklistLedger(&body, blk, col)
 		case BlockCalloutNotes:
 			renderCalloutNotes(&body, blk, col)
-		case BlockMetricBars:
-			renderMetricBars(&body, blk, col)
 		case BlockInteractiveMap:
 			renderInteractiveMap(&body, blk, col)
 		case BlockStoryCards:
@@ -257,16 +255,11 @@ func RenderHTML(doc SpaceDoc, opts RenderOptions) ([]byte, error) {
 	}
 	i18nJSON := safeJSONForScript(i18nPayload)
 
-	surfaceClass := "surface-webui"
-	if opts.Surface == "artifact" {
-		surfaceClass = "surface-artifact"
-	}
-
 	var docHTML strings.Builder
 	docHTML.WriteString("<!DOCTYPE html>\n<html lang=\"" + html.EscapeString(primary) + "\" data-theme=\"" + html.EscapeString(theme) + "\">\n<head>\n<meta charset=\"utf-8\">\n")
 	docHTML.WriteString("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
 	docHTML.WriteString("<title>" + html.EscapeString(pageTitle) + "</title>\n")
-	docHTML.WriteString("<style>\n" + livingSpaceCSS + "\n</style>\n</head>\n<body class=\"" + surfaceClass + "\">\n<main class=\"wrap\">\n")
+	docHTML.WriteString("<style>\n" + livingSpaceCSS + "\n</style>\n</head>\n<body>\n<main class=\"wrap\">\n")
 	docHTML.WriteString(body.String())
 	docHTML.WriteString("\n</main>\n<script id=\"hq-i18n\" type=\"application/json\">" + i18nJSON + "</script>\n")
 	docHTML.WriteString("<script>\n" + livingSpaceJS + "\n</script>\n</body>\n</html>\n")
@@ -365,7 +358,7 @@ func renderComparisonTable(sb *strings.Builder, blk BlockSpec, col *i18nCollecto
 	sb.WriteString(`</tbody></table></div>`)
 }
 
-func renderChecklistLedger(sb *strings.Builder, blk BlockSpec, goalSlug string, col *i18nCollector) {
+func renderChecklistLedger(sb *strings.Builder, blk BlockSpec, col *i18nCollector) {
 	var openRows, confirmedRows, skippedRows []ChecklistRow
 	for _, it := range blk.Items {
 		switch strings.ToLower(strings.TrimSpace(it.Status)) {
@@ -434,7 +427,38 @@ func renderChecklistLedger(sb *strings.Builder, blk BlockSpec, goalSlug string, 
 		renderGroup("Skipped", "b-skip", false, skippedRows)
 		sb.WriteString(`</details>`)
 	}
-	_ = goalSlug
+}
+
+func renderActionRow(sb *strings.Builder, col *i18nCollector, linkURL string, linkLabel LocalizedText, copyText string, copyLabel LocalizedText, copyAltText string, copyAltLabel LocalizedText) {
+	href := safeHref(linkURL)
+	if href == "" && strings.TrimSpace(copyText) == "" && strings.TrimSpace(copyAltText) == "" {
+		return
+	}
+	sb.WriteString(`<div class="act-row">`)
+	if href != "" {
+		lbl := linkLabel
+		if lbl.IsEmpty() {
+			lbl = Text("Open ↗")
+		}
+		sb.WriteString(fmt.Sprintf(`<a class="copy-btn link-btn" href="%s" target="_blank" rel="noopener noreferrer">%s</a>`, href, col.span(lbl)))
+	}
+	if strings.TrimSpace(copyText) != "" {
+		lbl := copyLabel
+		if lbl.IsEmpty() {
+			lbl = Text("Copy")
+		}
+		sb.WriteString(fmt.Sprintf(`<button type="button" class="copy-btn primary-btn" data-copy="%s">📋 %s</button>`,
+			html.EscapeString(copyText), col.span(lbl)))
+	}
+	if strings.TrimSpace(copyAltText) != "" {
+		lbl := copyAltLabel
+		if lbl.IsEmpty() {
+			lbl = Text("Copy Alt")
+		}
+		sb.WriteString(fmt.Sprintf(`<button type="button" class="copy-btn" data-copy="%s">📋 %s</button>`,
+			html.EscapeString(copyAltText), col.span(lbl)))
+	}
+	sb.WriteString(`</div>`)
 }
 
 func renderCalloutNotes(sb *strings.Builder, blk BlockSpec, col *i18nCollector) {
@@ -443,67 +467,8 @@ func renderCalloutNotes(sb *strings.Builder, blk BlockSpec, col *i18nCollector) 
 		tone := safeTone(n.Tone, "info")
 		sb.WriteString(fmt.Sprintf(`<article class="note tone-%s" data-group="%s" data-perspectives="%s" data-searchable="1"><h3>%s</h3><p>%s</p>`,
 			tone, html.EscapeString(strings.ToLower(n.Group)), html.EscapeString(attrList(n.Perspectives)), col.span(n.Title), col.span(n.Body)))
-		hasActions := strings.TrimSpace(n.CopyText) != "" || strings.TrimSpace(n.CopyAltText) != "" || safeHref(n.LinkURL) != ""
-		if hasActions {
-			sb.WriteString(`<div class="act-row">`)
-			if href := safeHref(n.LinkURL); href != "" {
-				lbl := n.LinkLabel
-				if lbl.IsEmpty() {
-					lbl = Text("Open ↗")
-				}
-				sb.WriteString(fmt.Sprintf(`<a class="copy-btn link-btn" href="%s" target="_blank" rel="noopener noreferrer">%s</a>`, href, col.span(lbl)))
-			}
-			if strings.TrimSpace(n.CopyText) != "" {
-				lbl := n.CopyLabel
-				if lbl.IsEmpty() {
-					lbl = Text("Copy")
-				}
-				sb.WriteString(fmt.Sprintf(`<button type="button" class="copy-btn primary-btn" data-copy="%s">📋 %s</button>`,
-					html.EscapeString(n.CopyText), col.span(lbl)))
-			}
-			if strings.TrimSpace(n.CopyAltText) != "" {
-				lbl := n.CopyAltLabel
-				if lbl.IsEmpty() {
-					lbl = Text("Copy Alt")
-				}
-				sb.WriteString(fmt.Sprintf(`<button type="button" class="copy-btn" data-copy="%s">📋 %s</button>`,
-					html.EscapeString(n.CopyAltText), col.span(lbl)))
-			}
-			sb.WriteString(`</div>`)
-		}
+		renderActionRow(sb, col, n.LinkURL, n.LinkLabel, n.CopyText, n.CopyLabel, n.CopyAltText, n.CopyAltLabel)
 		sb.WriteString(`</article>`)
-	}
-	sb.WriteString(`</div>`)
-}
-
-func clampBarPct(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 100 {
-		return 100
-	}
-	return v
-}
-
-func renderMetricBars(sb *strings.Builder, blk BlockSpec, col *i18nCollector) {
-	sb.WriteString(`<div class="mbar-list">`)
-	for _, r := range blk.Bars {
-		tone := safeTone(r.Tone, "accent")
-		pct := clampBarPct(r.Pct)
-		sb.WriteString(fmt.Sprintf(`<div class="mbar-row" data-group="%s" data-perspectives="%s" data-searchable="1"><div class="mbar-top"><span class="mbar-lbl">%s</span><span class="mbar-val">%s</span></div><div class="mbar-track"><span class="mbar-fill tone-%s" style="width:%.1f%%"></span>`,
-			html.EscapeString(strings.ToLower(r.Group)), html.EscapeString(attrList(r.Perspectives)), col.span(r.Label), col.span(r.Value), tone, pct))
-		if r.WarnMarkerPct > 0 && r.WarnMarkerPct < 100 {
-			sb.WriteString(fmt.Sprintf(`<i class="mbar-tick tick-warn" style="left:%.1f%%" title="Warn"></i>`, clampBarPct(r.WarnMarkerPct)))
-		}
-		if r.CritMarkerPct > 0 && r.CritMarkerPct < 100 {
-			sb.WriteString(fmt.Sprintf(`<i class="mbar-tick tick-crit" style="left:%.1f%%" title="Critical"></i>`, clampBarPct(r.CritMarkerPct)))
-		}
-		sb.WriteString(`</div>`)
-		if !r.Sub.IsEmpty() {
-			sb.WriteString(`<div class="mbar-sub">` + col.span(r.Sub) + `</div>`)
-		}
-		sb.WriteString(`</div>`)
 	}
 	sb.WriteString(`</div>`)
 }
@@ -556,13 +521,6 @@ h3{margin:0 0 6px;font-size:14px}
 .kpi-lbl{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:4px;font-weight:600}
 .kpi-val{font-family:var(--font-disp);font-size:20px;font-weight:700;line-height:1.2}.kpi-sub{font-size:12px;color:var(--muted);margin-top:4px}
 .bar{height:6px;background:var(--bdr);border-radius:999px;overflow:hidden;margin-top:7px}.bar span{display:block;height:100%;background:var(--acc);transition:width .25s ease}
-.mbar-list{display:flex;flex-direction:column;gap:10px}
-.mbar-row{border:1px solid var(--bdr);border-radius:10px;padding:11px 13px;background:var(--bg)}
-.mbar-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px}.mbar-lbl{font-weight:600}.mbar-val{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.mbar-track{position:relative;height:8px;background:var(--bdr);border-radius:999px;margin-top:6px;overflow:visible}
-.mbar-fill{display:block;height:100%;border-radius:999px;background:var(--acc)}.mbar-fill.tone-ok{background:var(--ok)}.mbar-fill.tone-warn{background:var(--warn)}.mbar-fill.tone-danger{background:var(--danger)}.mbar-fill.tone-neutral{background:var(--muted)}
-.mbar-tick{position:absolute;top:-3px;bottom:-3px;width:2px;border-radius:1px}.mbar-tick.tick-warn{background:var(--warn)}.mbar-tick.tick-crit{background:var(--danger)}
-.mbar-sub{font-size:12px;color:var(--muted);margin-top:5px}
 .timeline{position:relative;display:flex;flex-direction:column;gap:10px;padding-left:14px}
 .timeline::before{content:"";position:absolute;left:5px;top:14px;bottom:14px;width:2px;background:var(--bdr);border-radius:2px}
 .tl-item{position:relative;border:1px solid var(--bdr);border-radius:12px;padding:12px 14px;background:var(--bg);transition:border-color .15s ease}
@@ -811,15 +769,13 @@ const livingSpaceJS = `
       btn.textContent='✓ Copied — paste in chat';
       setTimeout(function(){btn.classList.remove('copied');btn.textContent=orig;},1800);
     };
-    if(navigator.clipboard&&navigator.clipboard.writeText){
-      navigator.clipboard.writeText(txt).then(done).catch(function(){
-        var ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';
-        document.body.appendChild(ta);ta.select();try{document.execCommand('copy');done();}catch(e){}document.body.removeChild(ta);
-      });
-    }else{
+    var fallback=function(){
       var ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';
       document.body.appendChild(ta);ta.select();try{document.execCommand('copy');done();}catch(e){}document.body.removeChild(ta);
-    }
+    };
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(txt).then(done).catch(fallback);
+    }else{fallback();}
   }
   document.querySelectorAll('.copy-btn[data-copy]').forEach(function(b){
     b.addEventListener('click',function(){copyToClipboard(b.getAttribute('data-copy')||'',b);});

@@ -36,17 +36,6 @@ func ConsoleDefaultTab(state DashboardState) string {
 	return "needs_me"
 }
 
-// FormatUSD formats an API-equivalent USD estimate cleanly without custom quota jargon.
-func FormatUSD(v float64) string {
-	if v <= 0 {
-		return "$0.00"
-	}
-	if v < 0.01 {
-		return "<$0.01"
-	}
-	return fmt.Sprintf("~$%.2f", v)
-}
-
 // ContextFillPct computes clamped context fill percentage against ceiling (defaulting to 512k).
 func ContextFillPct(cur, ceiling int64) float64 {
 	if ceiling <= 0 {
@@ -86,7 +75,7 @@ func StateBootstrapJSON(state DashboardState) template.JS {
 	return template.JS(safe)
 }
 
-// RenderStaticConsoleHTML renders the unified 4-tab console.html template in offline/snapshot mode
+// RenderStaticConsoleHTML renders the unified 5-tab console.html template in offline/snapshot mode
 // (zero external assets, zero /api/state polling, 1-tap Copy CLI command buttons, strict CSP compatible).
 func RenderStaticConsoleHTML(state DashboardState) ([]byte, error) {
 	staticState := state
@@ -102,7 +91,7 @@ func RenderStaticConsoleHTML(state DashboardState) ([]byte, error) {
 // SyncConsoleLiveArtifact compiles DashboardState using the unified console.html template into
 // `<vault>/living_spaces/hq-console/index.html` and `<frontDesk.ArtifactDir>/hq_console_live.html`
 // (+ `.metadata.json`) in 0 LLM tokens so Antigravity Mobile / Remote Control users can open the
-// exact same 4-tab interactive Console inside the Artifact Pane.
+// exact same 5-tab interactive Console inside the Artifact Pane.
 func SyncConsoleLiveArtifact(vaultDir string, state DashboardState, unchangedBody bool) error {
 	spaceDir := living.SpaceDir(vaultDir, ConsoleLivingSpaceSlug)
 	indexPath := filepath.Join(spaceDir, "index.html")
@@ -136,16 +125,13 @@ func SyncConsoleLiveArtifact(vaultDir string, state DashboardState, unchangedBod
 		return err
 	}
 	if artDir != "" {
-		_ = os.MkdirAll(artDir, 0o755)
-		meta := map[string]interface{}{
-			"summary":         "Live Interactive [HQ] Console (Mobile & Artifact Pane) — Needs Me, Work, Memory, Tokens, and Ops",
-			"updatedAt":       time.Now().UTC().Format(time.RFC3339Nano),
-			"requestFeedback": false,
-			"userFacing":      true,
-		}
-		metaBytes, _ := json.MarshalIndent(meta, "", "  ")
-		_ = store.WriteAtomic(artHTML, rawHTML, 0o644)
-		_ = store.WriteAtomic(artMeta, metaBytes, 0o644)
+		_ = store.WriteArtifact(
+			artHTML,
+			rawHTML,
+			"Live Interactive [HQ] Console (Mobile & Artifact Pane) — Needs Me, Work, Memory, Tokens, and Ops",
+			time.Now(),
+			0o644,
+		)
 		syncUserLivingSpaceArtifacts(vaultDir, artDir, state.ProactiveV3.LivingSpaces)
 	}
 	return nil
@@ -158,6 +144,7 @@ func syncUserLivingSpaceArtifacts(vaultDir, artDir string, spaces []living.Space
 	if artDir == "" || len(spaces) == 0 {
 		return
 	}
+	now := time.Now()
 	for _, ls := range spaces {
 		if ls.Slug == "" || ls.Slug == ConsoleLivingSpaceSlug {
 			continue
@@ -168,26 +155,22 @@ func syncUserLivingSpaceArtifacts(vaultDir, artDir string, spaces []living.Space
 			continue
 		}
 		dstHTML := filepath.Join(artDir, "space_"+ls.Slug+".html")
-		dstMeta := dstHTML + ".metadata.json"
 		if prev, rErr := os.ReadFile(dstHTML); rErr == nil && bytes.Equal(prev, raw) {
-			if _, mErr := os.Stat(dstMeta); mErr == nil {
+			if _, mErr := os.Stat(dstHTML + ".metadata.json"); mErr == nil {
 				continue
 			}
 		}
-		_ = os.MkdirAll(artDir, 0o755)
 		title := strings.TrimSpace(ls.Title)
 		if title == "" {
 			title = ls.Slug
 		}
-		meta := map[string]interface{}{
-			"summary":         fmt.Sprintf("Living Space: %s (Mobile & Artifact Pane ready)", title),
-			"updatedAt":       time.Now().UTC().Format(time.RFC3339Nano),
-			"requestFeedback": false,
-			"userFacing":      true,
-		}
-		metaBytes, _ := json.MarshalIndent(meta, "", "  ")
-		_ = store.WriteAtomic(dstHTML, raw, 0o644)
-		_ = store.WriteAtomic(dstMeta, metaBytes, 0o644)
+		_ = store.WriteArtifact(
+			dstHTML,
+			raw,
+			fmt.Sprintf("Living Space: %s (Mobile & Artifact Pane ready)", title),
+			now,
+			0o644,
+		)
 	}
 }
 
@@ -200,6 +183,18 @@ func computeObsStateStamp(vaultDir string) int64 {
 	return stamp
 }
 
+func proposalDraftPayload(p approvals.Proposal) string {
+	if p.Metadata != nil {
+		if dp := p.Metadata["draftPayload"]; dp != "" {
+			return dp
+		}
+		if bp := p.Metadata["bodyPreview"]; bp != "" {
+			return bp
+		}
+	}
+	return ""
+}
+
 func consoleTemplateFuncs() template.FuncMap {
 	return template.FuncMap{
 		"shortSHA": func(s string) string {
@@ -208,18 +203,8 @@ func consoleTemplateFuncs() template.FuncMap {
 			}
 			return s
 		},
-		"draftPayload": func(p approvals.Proposal) string {
-			if p.Metadata != nil {
-				if dp := p.Metadata["draftPayload"]; dp != "" {
-					return dp
-				}
-				if bp := p.Metadata["bodyPreview"]; bp != "" {
-					return bp
-				}
-			}
-			return ""
-		},
-		"base": filepath.Base,
+		"draftPayload": proposalDraftPayload,
+		"base":         filepath.Base,
 		"mulf": func(a, b float64) float64 {
 			return a * b
 		},
@@ -230,7 +215,7 @@ func consoleTemplateFuncs() template.FuncMap {
 			return float64(a) / float64(b)
 		},
 		"fmtTokens":   obs.FormatTokensCompact,
-		"fmtUSD":      FormatUSD,
+		"fmtUSD":      obs.FormatUSD,
 		"actionCount": ConsoleActionCount,
 		"defaultTab":  ConsoleDefaultTab,
 		"stateJSON":   StateBootstrapJSON,

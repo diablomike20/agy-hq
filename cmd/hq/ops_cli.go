@@ -448,12 +448,12 @@ func runObsCLI(vaultDir string, args []string) {
 
 		fmt.Printf("HQ Token & Context Observability (Window: %s | GroupBy: %s)\n", rep.Since, rep.GroupBy)
 		fmt.Printf("════════════════════════════════════════════════════════════════════════════════════════\n")
-		fmt.Printf("  Uncached Burn (In+Out): %s  (Input: %s | Output: %s | Est: ~$%.2f | Cache Saved: ~$%.2f)\n",
+		fmt.Printf("  Uncached Burn (In+Out): %s  (Input: %s | Output: %s | Est: %s | Cache Saved: %s)\n",
 			obs.FormatTokensCompact(rep.Totals.UncachedTokens),
 			obs.FormatTokensCompact(rep.Totals.InputTokens),
 			obs.FormatTokensCompact(rep.Totals.OutputTokens),
-			rep.Totals.EstCostUSD,
-			rep.Totals.CacheSavedUSD)
+			obs.FormatUSD(rep.Totals.EstCostUSD),
+			obs.FormatUSD(rep.Totals.CacheSavedUSD))
 		fmt.Printf("  Gross Billed (w/Cache): %s  (Cache Read: %s | Prefix Cache Hit Ratio: %.1f%%)\n",
 			obs.FormatTokensCompact(rep.Totals.GrossTokens),
 			obs.FormatTokensCompact(rep.Totals.CacheReadTokens),
@@ -507,7 +507,7 @@ func runObsCLI(vaultDir string, args []string) {
 				obs.FormatTokensCompact(b.Rollup.CacheReadTokens),
 				obs.FormatTokensCompact(b.Rollup.GrossTokens),
 				b.Rollup.CacheHitRatio*100.0,
-				fmt.Sprintf("~$%.2f", b.Rollup.EstCostUSD),
+				obs.FormatUSD(b.Rollup.EstCostUSD),
 				obs.FormatDurationCompact(b.Rollup.ActiveLatencyMs))
 		}
 
@@ -593,7 +593,7 @@ func runObsCLI(vaultDir string, args []string) {
 				obs.FormatTokensCompact(item.Metrics.UncachedTokens),
 				obs.FormatTokensCompact(item.Metrics.GrossTokens),
 				item.Metrics.CacheHitRatio*100.0,
-				fmt.Sprintf("~$%.2f", item.Metrics.EstCostUSD),
+				obs.FormatUSD(item.Metrics.EstCostUSD),
 				obs.FormatTokensCompact(item.Metrics.PeakContextTokens))
 		}
 
@@ -636,20 +636,20 @@ func runObsCLI(vaultDir string, args []string) {
 			curCtxStr,
 			obs.FormatTokensCompact(cm.Self.PeakContextTokens),
 			cm.Self.CompactionCount)
-		fmt.Printf("  Self Burn: Uncached %s (In: %s, Out: %s) | Gross %s | CHR %.1f%% | Est ~$%.2f | Latency %s\n",
+		fmt.Printf("  Self Burn: Uncached %s (In: %s, Out: %s) | Gross %s | CHR %.1f%% | Est %s | Latency %s\n",
 			obs.FormatTokensCompact(cm.Self.UncachedTokens),
 			obs.FormatTokensCompact(cm.Self.InputTokens),
 			obs.FormatTokensCompact(cm.Self.OutputTokens),
 			obs.FormatTokensCompact(cm.Self.GrossTokens),
 			cm.Self.CacheHitRatio*100.0,
-			cm.Self.EstCostUSD,
+			obs.FormatUSD(cm.Self.EstCostUSD),
 			obs.FormatDurationCompact(cm.Self.ActiveLatencyMs))
 		if len(cm.ChildConversationIDs) > 0 {
-			fmt.Printf("  Tree Burn: Uncached %s | Gross %s | CHR %.1f%% | Est ~$%.2f (%d direct child / %d descendant subagent(s))\n",
+			fmt.Printf("  Tree Burn: Uncached %s | Gross %s | CHR %.1f%% | Est %s (%d direct child / %d descendant subagent(s))\n",
 				obs.FormatTokensCompact(cm.Tree.UncachedTokens),
 				obs.FormatTokensCompact(cm.Tree.GrossTokens),
 				cm.Tree.CacheHitRatio*100.0,
-				cm.Tree.EstCostUSD,
+				obs.FormatUSD(cm.Tree.EstCostUSD),
 				len(cm.ChildConversationIDs),
 				cm.DescendantCount)
 		}
@@ -657,7 +657,7 @@ func runObsCLI(vaultDir string, args []string) {
 		if *showChildren && len(rep.Children) > 0 {
 			fmt.Printf("\nChild Subagents (%d):\n", len(rep.Children))
 			for _, ch := range rep.Children {
-				fmt.Printf("  - [%s] %s (%s | %s): Uncached %s, Gross %s, CHR %.1f%%, Est ~$%.2f, Turns %d\n",
+				fmt.Printf("  - [%s] %s (%s | %s): Uncached %s, Gross %s, CHR %.1f%%, Est %s, Turns %d\n",
 					shortPrefix(ch.ConversationID, 8),
 					ch.Title,
 					ch.Tier,
@@ -665,7 +665,7 @@ func runObsCLI(vaultDir string, args []string) {
 					obs.FormatTokensCompact(ch.Self.UncachedTokens),
 					obs.FormatTokensCompact(ch.Self.GrossTokens),
 					ch.Self.CacheHitRatio*100.0,
-					ch.Self.EstCostUSD,
+					obs.FormatUSD(ch.Self.EstCostUSD),
 					ch.Self.TurnCount)
 			}
 		}
@@ -692,7 +692,7 @@ func runObsCLI(vaultDir string, args []string) {
 					obs.FormatTokensCompact(t.CacheReadTokens),
 					obs.FormatTokensCompact(t.GrossTokens),
 					t.CacheHitRatio*100.0,
-					fmt.Sprintf("~$%.2f", t.EstCostUSD),
+					obs.FormatUSD(t.EstCostUSD),
 					obs.FormatDurationCompact(t.ActiveLatencyMs))
 			}
 		}
@@ -881,7 +881,6 @@ func runPluginCLI(rootDir, vaultDir string, args []string) {
 	switch sub {
 	case "install":
 		fs := flag.NewFlagSet("plugin install", flag.ExitOnError)
-		_ = fs.Bool("force", false, "Force reinstall even if already at the same version")
 		globalScope := fs.Bool("global", false, "Install into ~/.gemini/config/plugins/agy-hq/ across all projects (default: project-scoped)")
 		consoleSidecar := fs.Bool("console-sidecar", false, "Also install the UI-only agy-hq-console sidecar in ~/.gemini/config/sidecars/agy-hq-console/ (zero global hooks/rules)")
 		projectFlag := fs.String("project", "", "Optional target project directory to attach .agents/plugins.json and .agents/skills.json in project-scoped mode")
@@ -1041,6 +1040,3 @@ func runPluginCLI(rootDir, vaultDir string, args []string) {
 		os.Exit(1)
 	}
 }
-
-// resolveBodyInput selects the message body from --body, --body-stdin, or --body-file,
-// rejecting conflicting flags so callers cannot accidentally mix inline and piped inputs.

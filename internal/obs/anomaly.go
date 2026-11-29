@@ -447,6 +447,21 @@ func init() {
 	kernel.RegisteredBudgetUsageProvider = CurrentDailyBudgetUsage
 }
 
+func sumTodayUncached(idx *ObsIndex, now time.Time) (todayUncached, todayDeepUncached int64) {
+	todayStr := now.Format("2006-01-02")
+	for _, cm := range idx.Conversations {
+		for _, t := range cm.Turns {
+			if turnLocalDateStr(t, now.Location()) == todayStr {
+				todayUncached += t.UncachedTokens
+				if turnModelTier(t, cm) == "deep" {
+					todayDeepUncached += t.UncachedTokens
+				}
+			}
+		}
+	}
+	return todayUncached, todayDeepUncached
+}
+
 // CurrentDailyBudgetUsage returns today's overall uncached and deep-tier budget fractions (`0.0..1.0+`).
 func CurrentDailyBudgetUsage(vaultDir string, now time.Time) (dailyPct, deepPct float64, ok bool) {
 	if strings.TrimSpace(vaultDir) == "" {
@@ -460,18 +475,7 @@ func CurrentDailyBudgetUsage(vaultDir string, now time.Time) (dailyPct, deepPct 
 	if err != nil || idx == nil {
 		return 0, 0, false
 	}
-	todayStr := now.Format("2006-01-02")
-	var todayUncached, todayDeepUncached int64
-	for _, cm := range idx.Conversations {
-		for _, t := range cm.Turns {
-			if turnLocalDateStr(t, now.Location()) == todayStr {
-				todayUncached += t.UncachedTokens
-				if turnModelTier(t, cm) == "deep" {
-					todayDeepUncached += t.UncachedTokens
-				}
-			}
-		}
-	}
+	todayUncached, todayDeepUncached := sumTodayUncached(idx, now)
 	if cfg.DailyUncachedBudget > 0 {
 		dailyPct = float64(todayUncached) / float64(cfg.DailyUncachedBudget)
 	}
@@ -493,18 +497,7 @@ func SyncDailyBudgetCircuitBreaker(vaultDir string, now time.Time) (tripped bool
 	if err != nil || idx == nil {
 		return false, ""
 	}
-	todayStr := now.Format("2006-01-02")
-	var todayUncached, todayDeepUncached int64
-	for _, cm := range idx.Conversations {
-		for _, t := range cm.Turns {
-			if turnLocalDateStr(t, now.Location()) == todayStr {
-				todayUncached += t.UncachedTokens
-				if turnModelTier(t, cm) == "deep" {
-					todayDeepUncached += t.UncachedTokens
-				}
-			}
-		}
-	}
+	todayUncached, todayDeepUncached := sumTodayUncached(idx, now)
 
 	if !cfg.TokenCircuitDisabled {
 		if cfg.DailyUncachedBudget > 0 && todayUncached >= cfg.DailyUncachedBudget {

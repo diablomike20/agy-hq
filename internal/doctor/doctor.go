@@ -322,9 +322,25 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 				detail += fmt.Sprintf(" · CDP standby (fallback=gmail-bridge:%s)", defCfg.GmailFallbackAlias)
 			}
 		}
+		gchatStatus := "PASS"
+		var degraded []string
+		for alias, acct := range gchatReg.Accounts {
+			if !acct.Enabled {
+				continue
+			}
+			wm := connector.LoadAccountWatermark(vaultDir, "gchat", alias)
+			if wm.ConsecutiveFailures > 0 {
+				degraded = append(degraded, fmt.Sprintf("%s(%d failures: %s)", alias, wm.ConsecutiveFailures, wm.LastError))
+			}
+		}
+		if len(degraded) > 0 {
+			sort.Strings(degraded)
+			gchatStatus = "WARN"
+			detail += " · precheck degraded: " + strings.Join(degraded, "; ")
+		}
 		results = append(results, CheckResult{
 			Name:   "Google Chat Integration",
-			Status: "PASS",
+			Status: gchatStatus,
 			Detail: detail,
 		})
 	}
@@ -543,14 +559,17 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 		})
 	}
 
-	// 15. Check Model Routing Tiers & Host Roots (RFC-0017d)
+	// 15. Check Model Routing Tiers & Host Roots (RFC-0017d / RFC-0032)
 	rQuick := routing.Resolve(vaultDir, routing.Request{ExplicitTier: "quick"})
 	rRoutine := routing.Resolve(vaultDir, routing.Request{ExplicitTier: "routine"})
+	rStandard := routing.Resolve(vaultDir, routing.Request{ExplicitTier: "standard"})
+	rHeavy := routing.Resolve(vaultDir, routing.Request{ExplicitTier: "heavy"})
 	rDeep := routing.Resolve(vaultDir, routing.Request{ExplicitTier: "deep"})
 	results = append(results, CheckResult{
 		Name:   "Model Routing & Host Roots",
 		Status: "PASS",
-		Detail: fmt.Sprintf("quick=%s (%s), routine=%s, deep=%s · appData=%s", rQuick.ModelID, rQuick.Source, rRoutine.ModelID, rDeep.ModelID, roots.AppDataDir),
+		Detail: fmt.Sprintf("quick=%s (%s), routine=%s, standard=%s, heavy=%s, deep=%s · appData=%s",
+			rQuick.ModelID, rQuick.Source, rRoutine.ModelID, rStandard.ModelID, rHeavy.ModelID, rDeep.ModelID, roots.AppDataDir),
 	})
 
 	lsDiag := kernel.DiagnoseLSSession(vaultDir)

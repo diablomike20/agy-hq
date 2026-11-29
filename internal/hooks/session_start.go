@@ -277,7 +277,7 @@ func HandleSessionStart(r io.Reader, w io.Writer, vaultDir string) error {
 					}
 					if !fd.LiveConsolePinned {
 						initLines = append(initLines, fmt.Sprintf(
-							"  - `write_file(Path=%q, Content=\"{{HQ_SYNC}}\", Overwrite=true, ArtifactMetadata={UserFacing: true, RequestFeedback: false, Summary: \"Live Interactive [HQ] Console (Mobile & Artifact Pane) — Needs Me, Work, Tokens, and Ops\"})`",
+							"  - `write_file(Path=%q, Content=\"{{HQ_SYNC}}\", Overwrite=true, ArtifactMetadata={UserFacing: true, RequestFeedback: false, Summary: \"Live Interactive [HQ] Console (Mobile & Artifact Pane) — Needs Me, Work, Memory, Tokens, and Ops\"})`",
 							liveArtPath,
 						))
 					}

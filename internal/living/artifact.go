@@ -2,7 +2,6 @@ package living
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,21 +50,14 @@ func ExportArtifact(vaultDir, slug, artifactDir string, now time.Time) (string, 
 		return "", err
 	}
 	htmlPath := filepath.Join(artifactDir, "space_"+doc.Slug+".html")
-	if err := store.WriteAtomic(htmlPath, htmlBytes, 0o600); err != nil {
-		return "", err
-	}
 	primary := "en"
 	if len(doc.Locales) > 0 {
 		primary = doc.Locales[0]
 	}
-	meta := map[string]interface{}{
-		"artifactType": "ARTIFACT_TYPE_OTHER",
-		"summary":      fmt.Sprintf("Living Space: %s (%s)", doc.Title.Resolve(primary, "en"), doc.Slug),
-		"updatedAt":    now.UTC().Format(time.RFC3339Nano),
-		"userFacing":   true,
+	summary := fmt.Sprintf("Living Space: %s (%s)", doc.Title.Resolve(primary, "en"), doc.Slug)
+	if err := store.WriteArtifact(htmlPath, htmlBytes, summary, now, 0o600); err != nil {
+		return "", err
 	}
-	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
-	_ = store.WriteAtomic(htmlPath+".metadata.json", append(metaBytes, '\n'), 0o600)
 	return htmlPath, nil
 }
 

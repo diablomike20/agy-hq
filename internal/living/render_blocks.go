@@ -274,26 +274,7 @@ func renderStoryCards(sb *strings.Builder, blk BlockSpec, col *i18nCollector) {
 			sb.WriteString(`<div class="story-meta">` + col.span(c.Meta) + `</div>`)
 		}
 
-		hasActions := strings.TrimSpace(c.CopyText) != "" || safeHref(c.LinkURL) != ""
-		if hasActions {
-			sb.WriteString(`<div class="act-row">`)
-			if href := safeHref(c.LinkURL); href != "" {
-				lbl := c.LinkLabel
-				if lbl.IsEmpty() {
-					lbl = Text("Open ↗")
-				}
-				sb.WriteString(fmt.Sprintf(`<a class="copy-btn link-btn" href="%s" target="_blank" rel="noopener noreferrer">%s</a>`, href, col.span(lbl)))
-			}
-			if strings.TrimSpace(c.CopyText) != "" {
-				lbl := c.CopyLabel
-				if lbl.IsEmpty() {
-					lbl = Text("Copy")
-				}
-				sb.WriteString(fmt.Sprintf(`<button type="button" class="copy-btn primary-btn" data-copy="%s">📋 %s</button>`,
-					html.EscapeString(c.CopyText), col.span(lbl)))
-			}
-			sb.WriteString(`</div>`)
-		}
+		renderActionRow(sb, col, c.LinkURL, c.LinkLabel, c.CopyText, c.CopyLabel, "", LocalizedText{})
 		sb.WriteString(`</div></article>`)
 	}
 	sb.WriteString(`</div>`)

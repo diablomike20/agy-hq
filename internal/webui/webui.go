@@ -154,6 +154,7 @@ type postActionPayload struct {
 	Slug      string `json:"slug"`
 	Mode      string `json:"mode"`
 	Action    string `json:"action"`
+	Option    string `json:"option"`
 	Reason    string `json:"reason"`
 	Duration  string `json:"duration"`
 	Resume    bool   `json:"resume"`
@@ -179,6 +180,7 @@ func decodeCSRFPostAction(w http.ResponseWriter, r *http.Request, csrfToken stri
 		p.Slug = r.FormValue("slug")
 		p.Mode = r.FormValue("mode")
 		p.Action = r.FormValue("action")
+		p.Option = r.FormValue("option")
 		p.Reason = r.FormValue("reason")
 		p.Duration = r.FormValue("duration")
 		p.CSRFToken = r.FormValue("csrf_token")
@@ -190,6 +192,7 @@ func decodeCSRFPostAction(w http.ResponseWriter, r *http.Request, csrfToken stri
 	p.Slug = strings.TrimSpace(p.Slug)
 	p.Mode = strings.TrimSpace(p.Mode)
 	p.Action = strings.ToLower(strings.TrimSpace(p.Action))
+	p.Option = strings.TrimSpace(p.Option)
 	p.Reason = strings.TrimSpace(p.Reason)
 	p.Duration = strings.TrimSpace(p.Duration)
 	p.CSRFToken = strings.TrimSpace(p.CSRFToken)
@@ -201,6 +204,53 @@ func decodeCSRFPostAction(w http.ResponseWriter, r *http.Request, csrfToken stri
 		return p, false
 	}
 	return p, true
+}
+
+type csrfPostResult struct {
+	OK         bool
+	StatusCode int
+	Message    string
+	ErrMsg     string
+	Extra      map[string]interface{}
+}
+
+func registerCSRFPost(mux *http.ServeMux, vaultDir, csrfToken, path string, allowHTML bool, fn func(postActionPayload) csrfPostResult) {
+	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+		p, ok := decodeCSRFPostAction(w, r, csrfToken)
+		if !ok {
+			return
+		}
+		res := fn(p)
+		invalidateStateCache(vaultDir)
+		if res.OK || res.StatusCode == 0 || res.StatusCode < http.StatusBadRequest {
+			_ = SyncMarkdownConsole(vaultDir)
+		}
+		if allowHTML && !wantsJSONResponse(r) {
+			flash := res.Message
+			if flash == "" {
+				flash = res.ErrMsg
+			}
+			state := loadState(vaultDir, flash)
+			state.CSRFToken = csrfToken
+			renderHTML(w, state)
+			return
+		}
+		status := res.StatusCode
+		if status == 0 {
+			status = http.StatusOK
+		}
+		resp := map[string]interface{}{"ok": res.OK}
+		if res.Message != "" {
+			resp["message"] = res.Message
+		}
+		if res.ErrMsg != "" {
+			resp["error"] = res.ErrMsg
+		}
+		for k, v := range res.Extra {
+			resp[k] = v
+		}
+		writeJSON(w, status, resp)
+	})
 }
 
 func wantsJSONResponse(r *http.Request) bool {
@@ -420,29 +470,7 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		writeJSON(w, http.StatusOK, rep)
 	})
 
-	handleCSRFPost := func(path string, allowHTML bool, fn func(postActionPayload) (bool, string, *string)) {
-		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
-			p, ok := decodeCSRFPostAction(w, r, csrfToken)
-			if !ok {
-				return
-			}
-			succeeded, msg, extraOut := fn(p)
-			_ = SyncMarkdownConsole(vaultDir)
-			if allowHTML && !wantsJSONResponse(r) {
-				state := loadState(vaultDir, msg)
-				state.CSRFToken = csrfToken
-				renderHTML(w, state)
-				return
-			}
-			resp := map[string]interface{}{"ok": succeeded, "message": msg}
-			if extraOut != nil {
-				resp["output"] = *extraOut
-			}
-			writeJSON(w, http.StatusOK, resp)
-		})
-	}
-
-	handleCSRFPost("/api/approve", true, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/approve", true, func(p postActionPayload) csrfPostResult {
 		out, err := approvals.ApproveFromTrustedDaemon(vaultDir, p.ID, p.SHA256)
 		msg := fmt.Sprintf("Approved %s", p.ID)
 		if out != "" {
@@ -451,10 +479,10 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		if err != nil {
 			msg = fmt.Sprintf("Error approving %s: %v (%s)", p.ID, err, strings.TrimSpace(out))
 		}
-		return err == nil, msg, &out
+		return csrfPostResult{OK: err == nil, Message: msg, Extra: map[string]interface{}{"output": out}}
 	})
 
-	handleCSRFPost("/api/reject", true, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/reject", true, func(p postActionPayload) csrfPostResult {
 		reason := p.Reason
 		if reason == "" {
 			reason = "Rejected via HQ Console"
@@ -467,46 +495,37 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		if err != nil {
 			msg = fmt.Sprintf("Error rejecting %s: %v", p.ID, err)
 		}
-		return err == nil, msg, nil
+		return csrfPostResult{OK: err == nil, Message: msg}
 	})
 
-	handleCSRFPost("/api/tasks/complete", true, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/tasks/complete", true, func(p postActionPayload) csrfPostResult {
 		err := kernel.CompleteTask(vaultDir, p.Slug, "")
 		msg := fmt.Sprintf("Completed task %s", p.Slug)
 		if err != nil {
 			msg = fmt.Sprintf("Error completing %s: %v", p.Slug, err)
 		}
-		return err == nil, msg, nil
+		return csrfPostResult{OK: err == nil, Message: msg}
 	})
 
-	handleCSRFPost("/api/tasks/archive", true, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/tasks/archive", true, func(p postActionPayload) csrfPostResult {
 		err := kernel.ArchiveTask(vaultDir, p.Slug, false)
 		msg := fmt.Sprintf("Archived task %s", p.Slug)
 		if err != nil {
 			msg = fmt.Sprintf("Error archiving %s: %v", p.Slug, err)
 		}
-		return err == nil, msg, nil
+		return csrfPostResult{OK: err == nil, Message: msg}
 	})
 
-	mux.HandleFunc("/api/console-spaces", func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedSameOriginRequest(r) {
-			http.Error(w, "forbidden cross-origin request", http.StatusForbidden)
-			return
-		}
-		spaces, _ := ListSpaces(vaultDir, time.Now())
-		writeJSON(w, http.StatusOK, spaces)
-	})
-
-	handleCSRFPost("/api/console-spaces/set", false, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/console-spaces/set", false, func(p postActionPayload) csrfPostResult {
 		err := SetSpaceOverride(vaultDir, p.ID, p.Mode)
 		msg := fmt.Sprintf("Updated space %s (%s)", p.ID, p.Mode)
 		if err != nil {
 			msg = fmt.Sprintf("Error updating space %s: %v", p.ID, err)
 		}
-		return err == nil, msg, nil
+		return csrfPostResult{OK: err == nil, Message: msg}
 	})
 
-	handleCSRFPost("/api/ideas/action", false, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/ideas/action", false, func(p postActionPayload) csrfPostResult {
 		now := time.Now()
 		var err error
 		switch p.Action {
@@ -529,10 +548,10 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		if err != nil {
 			msg = fmt.Sprintf("Error updating idea %s: %v", p.ID, err)
 		}
-		return err == nil, msg, nil
+		return csrfPostResult{OK: err == nil, Message: msg}
 	})
 
-	handleCSRFPost("/api/triggers/action", false, func(p postActionPayload) (bool, string, *string) {
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/triggers/action", false, func(p postActionPayload) csrfPostResult {
 		now := time.Now()
 		var err error
 		msg := fmt.Sprintf("Schedule %s: %s", p.ID, p.Action)
@@ -555,7 +574,7 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		if err != nil {
 			msg = fmt.Sprintf("Error updating schedule %s: %v", p.ID, err)
 		}
-		return err == nil, msg, nil
+		return csrfPostResult{OK: err == nil, Message: msg}
 	})
 
 	mux.HandleFunc("/favicon.svg", func(w http.ResponseWriter, r *http.Request) {
@@ -729,7 +748,7 @@ func invalidateStateCache(vaultDir string) {
 }
 
 // loadStateCached coalesces concurrent GET / and GET /api/state requests per vaultDir
-// (singleflight) and serves a short 2s read-through cache while Vault mutation stamps match.
+// (singleflight) and serves a short 15s read-through cache while Vault mutation stamps match.
 func loadStateCached(vaultDir string) DashboardState {
 	key := filepath.Clean(vaultDir)
 	fp := computeVaultStateFingerprint(vaultDir)

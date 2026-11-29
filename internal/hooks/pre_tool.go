@@ -718,7 +718,7 @@ func hydrateConsoleSyncContent(vaultDir string, fd kernel.FrontDeskLease, isLive
 		candidates = append(candidates, filepath.Join(vaultDir, "living_spaces", "hq-console", "index.html"))
 		for _, p := range candidates {
 			if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
-				return string(b), "Live Interactive [HQ] Console (Mobile & Artifact Pane) — Needs Me, Work, Tokens, and Ops"
+				return string(b), "Live Interactive [HQ] Console (Mobile & Artifact Pane) — Needs Me, Work, Memory, Tokens, and Ops"
 			}
 		}
 		return "", ""
@@ -763,9 +763,9 @@ func enforceFrontDeskGuardrails(w io.Writer, vaultDir string, payload ToolCallPa
 			return writePreToolDeny(w, "Blocked by agy-hq Front Desk non-blocking policy: Do not edit source code or worktree files inline on the [HQ] Front Desk thread. Delegate coding and multi-file edits to a background subagent via invoke_subagent (in local/worktrees/<repo>-<task>/) or ./bin/hq spawn so the Front Desk stays unblocked.")
 		}
 
-		slashClean := filepath.ToSlash(cleanPath)
-		isMDConsole := filepath.Base(cleanPath) == "hq_console.md" || strings.HasSuffix(slashClean, "/hq_console.md")
-		isLiveConsole := filepath.Base(cleanPath) == "hq_console_live.html" || strings.HasSuffix(slashClean, "/hq_console_live.html")
+		baseName := filepath.Base(cleanPath)
+		isMDConsole := baseName == "hq_console.md"
+		isLiveConsole := baseName == "hq_console_live.html"
 		if isMDConsole {
 			_ = kernel.MarkConsolePinned(vaultDir, payload.ConversationID)
 			if mutatedConsole != nil {

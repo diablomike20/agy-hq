@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Rank defines the strict increasing lock acquisition order across Vault stores.
@@ -493,4 +494,34 @@ func SanitizedGitEnv(extra ...string) []string {
 	}
 	out = append(out, extra...)
 	return out
+}
+
+// WriteArtifact atomically writes an Antigravity artifact file and its companion `.metadata.json`
+// with consistent schema and permissions.
+func WriteArtifact(path string, content []byte, summary string, now time.Time, perm os.FileMode) error {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	dirPerm := os.FileMode(0o755)
+	if perm&0o077 == 0 {
+		dirPerm = 0o700
+	}
+	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+		return err
+	}
+	if err := WriteAtomic(path, content, perm); err != nil {
+		return err
+	}
+	meta := map[string]interface{}{
+		"artifactType":    "ARTIFACT_TYPE_OTHER",
+		"summary":         summary,
+		"updatedAt":       now.UTC().Format(time.RFC3339Nano),
+		"requestFeedback": false,
+		"userFacing":      true,
+	}
+	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteAtomic(path+".metadata.json", append(metaBytes, '\n'), perm)
 }

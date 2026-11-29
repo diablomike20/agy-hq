@@ -1,7 +1,6 @@
 package webui
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +21,14 @@ func stripConsoleTimestampHeader(s string) string {
 		return s[idx+1:]
 	}
 	return s
+}
+
+func mdCell(s string, maxRunes int) string {
+	cleaned := strings.ReplaceAll(strings.Join(strings.Fields(s), " "), "|", "\\|")
+	if maxRunes > 0 {
+		return store.TruncateRunes(cleaned, maxRunes)
+	}
+	return cleaned
 }
 
 // SyncMarkdownConsole deterministically regenerates `local/CONSOLE.md` and (if present)
@@ -84,15 +91,7 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 				expBadge = fmt.Sprintf(" · `expires:%s`", p.ExpiresAt)
 			}
 			fmt.Fprintf(&b, "> - **`%s`** (`%s` · `sha256:%s`%s%s): %s — `%s`\n", p.ID, p.ActionType, short, expBadge, piiBadge, p.Summary, p.Command)
-			payload := ""
-			if p.Metadata != nil {
-				if dp := p.Metadata["draftPayload"]; dp != "" {
-					payload = dp
-				} else if bp := p.Metadata["bodyPreview"]; bp != "" {
-					payload = bp
-				}
-			}
-			if payload != "" {
+			if payload := proposalDraftPayload(p); payload != "" {
 				previewText := store.TruncateRunes(payload, 600)
 				b.WriteString(">   > **Message Preview:**\n")
 				for _, line := range strings.Split(strings.TrimSpace(previewText), "\n") {
@@ -194,7 +193,7 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 			b.WriteString("| Status | Task Conversation | Slug | Latest Progress |\n| :--- | :--- | :--- | :--- |\n")
 			for _, t := range sel.VisibleRows {
 				cleanTitle := kernel.SanitizeTaskTitle(t.Title, t.TaskSlug)
-				oneLine := store.TruncateRunes(strings.ReplaceAll(strings.Join(strings.Fields(t.LastSummary), " "), "|", "\\|"), 130)
+				oneLine := mdCell(t.LastSummary, 130)
 				eff := t.EffectiveStatus(now)
 				badge := "🟢 `active`"
 				switch eff {
@@ -317,8 +316,8 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 			obs.FormatTokensCompact(state.Observability.TodayUncachedTokens),
 			obs.FormatTokensCompact(state.Observability.TodayGrossTokens),
 			state.Observability.TodayCacheHitRatio*100.0,
-			FormatUSD(state.Observability.TodayEstCostUSD),
-			FormatUSD(state.Observability.TodayCacheSavedUSD),
+			obs.FormatUSD(state.Observability.TodayEstCostUSD),
+			obs.FormatUSD(state.Observability.TodayCacheSavedUSD),
 			obs.FormatTokensCompact(state.Observability.TodayDeepUncachedTokens),
 		)
 	} else {
@@ -328,8 +327,8 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 			state.Observability.DailyBudgetPct,
 			obs.FormatTokensCompact(state.Observability.TodayGrossTokens),
 			state.Observability.TodayCacheHitRatio*100.0,
-			FormatUSD(state.Observability.TodayEstCostUSD),
-			FormatUSD(state.Observability.TodayCacheSavedUSD),
+			obs.FormatUSD(state.Observability.TodayEstCostUSD),
+			obs.FormatUSD(state.Observability.TodayCacheSavedUSD),
 			obs.FormatTokensCompact(state.Observability.TodayDeepUncachedTokens),
 			obs.FormatTokensCompact(state.Observability.Budget.DailyDeepUncachedBudget),
 		)
@@ -374,8 +373,7 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 			}
 			nameCell := fmt.Sprintf("%s **`%s`**", stateIcon, sc.ID)
 			if sc.Summary != "" {
-				sumClean := store.TruncateRunes(strings.ReplaceAll(strings.Join(strings.Fields(sc.Summary), " "), "|", "\\|"), 70)
-				nameCell += " — " + sumClean
+				nameCell += " — " + mdCell(sc.Summary, 70)
 			}
 			var actParts []string
 			if sc.LastTriggeredAt != "" {
@@ -394,32 +392,28 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 				actParts = append(actParts, fmt.Sprintf("[`%s`](conversation://%s)", shortID, sc.LatestConvID))
 			}
 			if sc.Stale {
-				staleClean := strings.ReplaceAll(strings.Join(strings.Fields(sc.StaleReason), " "), "|", "\\|")
-				if staleClean != "" {
+				if staleClean := mdCell(sc.StaleReason, 0); staleClean != "" {
 					actParts = append(actParts, "⚠️ stale ("+staleClean+")")
 				} else {
 					actParts = append(actParts, "⚠️ stale")
 				}
 			}
 			if sc.LastError != "" {
-				errClean := strings.ReplaceAll(strings.Join(strings.Fields(sc.LastError), " "), "|", "\\|")
-				actParts = append(actParts, "⚠️ "+errClean)
+				actParts = append(actParts, "⚠️ "+mdCell(sc.LastError, 0))
 			} else if sc.LastStatus != "" && sc.LastStatus != "ok" {
-				stClean := strings.ReplaceAll(strings.Join(strings.Fields(sc.LastStatus), " "), "|", "\\|")
-				actParts = append(actParts, "⏸️ "+stClean)
+				actParts = append(actParts, "⏸️ "+mdCell(sc.LastStatus, 0))
 			}
 			actCell := "—"
 			if len(actParts) > 0 {
 				actCell = strings.Join(actParts, " · ")
 			}
-			cronClean := strings.ReplaceAll(sc.Cron, "|", "\\|")
+			cronClean := mdCell(sc.Cron, 0)
 			if sc.NextRunHuman != "" {
 				cronClean = sc.NextRunHuman + " · `" + cronClean + "`"
 			} else {
 				cronClean = "`" + cronClean + "`"
 			}
-			runnerClean := strings.ReplaceAll(sc.Runner, "|", "\\|")
-			fmt.Fprintf(&b, "| %s | `%s` | %s | %s |\n", nameCell, runnerClean, cronClean, actCell)
+			fmt.Fprintf(&b, "| %s | `%s` | %s | %s |\n", nameCell, mdCell(sc.Runner, 0), cronClean, actCell)
 		}
 		b.WriteString("\n---\n\n")
 	}
@@ -507,22 +501,16 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 	if state.hasFrontDesk && strings.TrimSpace(state.frontDesk.ArtifactDir) != "" {
 		artDir := strings.TrimSpace(state.frontDesk.ArtifactDir)
 		artConsole := filepath.Join(artDir, "hq_console.md")
-		artMeta := filepath.Join(artDir, "hq_console.md.metadata.json")
 		_, errArt := os.Stat(artConsole)
-		_, errMeta := os.Stat(artMeta)
+		_, errMeta := os.Stat(artConsole + ".metadata.json")
 		if !unchangedBody || errArt != nil || errMeta != nil {
-			_ = os.MkdirAll(artDir, 0o755)
-			meta := map[string]interface{}{
-				"summary":         "Live [HQ] Front Desk Console — Pending Approvals, Task Board, Active Worktrees & Workspaces, Recent Turn Activity, and System Health.",
-				"updatedAt":       time.Now().UTC().Format(time.RFC3339Nano),
-				"requestFeedback": false,
-				"userFacing":      true,
-			}
-			metaBytes, _ := json.MarshalIndent(meta, "", "  ")
-			_ = os.Remove(filepath.Join(artDir, "hq_console_mobile.md"))
-			_ = os.Remove(filepath.Join(artDir, "hq_console_mobile.md.metadata.json"))
-			_ = store.WriteAtomic(artConsole, content, 0o644)
-			_ = store.WriteAtomic(artMeta, metaBytes, 0o644)
+			_ = store.WriteArtifact(
+				artConsole,
+				content,
+				"Live [HQ] Front Desk Console — Pending Approvals, Task Board, Active Worktrees & Workspaces, Recent Turn Activity, and System Health.",
+				time.Now(),
+				0o644,
+			)
 		}
 	}
 	_ = SyncConsoleLiveArtifact(vaultDir, state, unchangedBody)

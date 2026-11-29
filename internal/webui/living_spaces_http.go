@@ -1,7 +1,6 @@
 package webui
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
@@ -157,107 +156,26 @@ func registerProactiveV3Routes(mux *http.ServeMux, vaultDir, csrfToken string) {
 		_, _ = w.Write([]byte(shell))
 	})
 
-	mux.HandleFunc("/api/outbox/act", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isAllowedSameOriginRequest(r) {
-			http.Error(w, "forbidden cross-origin request", http.StatusForbidden)
-			return
-		}
-		var req struct {
-			ID        string `json:"id"`
-			Option    string `json:"option"`
-			CSRFToken string `json:"csrf_token"`
-		}
-		if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
-			_ = json.NewDecoder(r.Body).Decode(&req)
-		} else {
-			_ = r.ParseForm()
-			req.ID = r.FormValue("id")
-			req.Option = r.FormValue("option")
-			req.CSRFToken = r.FormValue("csrf_token")
-		}
-		if hdr := strings.TrimSpace(r.Header.Get("X-HQ-CSRF-Token")); hdr != "" {
-			req.CSRFToken = hdr
-		}
-		if !validCSRFToken(csrfToken, req.CSRFToken) {
-			http.Error(w, "forbidden: missing or invalid CSRF token", http.StatusForbidden)
-			return
-		}
-		res, err := pulse.ExecuteDecision(vaultDir, req.ID, req.Option, time.Now())
-		invalidateStateCache(vaultDir)
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/outbox/act", true, func(p postActionPayload) csrfPostResult {
+		res, err := pulse.ExecuteDecision(vaultDir, p.ID, p.Option, time.Now())
 		if err != nil {
-			if wantsJSONResponse(r) {
-				writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
-				return
-			}
-			state := loadState(vaultDir, "Decision failed: "+err.Error())
-			state.CSRFToken = csrfToken
-			renderHTML(w, state)
-			return
+			return csrfPostResult{OK: false, StatusCode: http.StatusBadRequest, Message: "Decision failed: " + err.Error(), ErrMsg: err.Error()}
 		}
-		_ = SyncMarkdownConsole(vaultDir)
-		if wantsJSONResponse(r) {
-			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "result": res})
-			return
-		}
-		state := loadState(vaultDir, res.Summary)
-		state.CSRFToken = csrfToken
-		renderHTML(w, state)
+		return csrfPostResult{OK: true, Message: res.Summary, Extra: map[string]interface{}{"result": res}}
 	})
 
-	mux.HandleFunc("/api/approvals/restage", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := decodeCSRFPostAction(w, r, csrfToken)
-		if !ok {
-			return
-		}
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/approvals/restage", true, func(p postActionPayload) csrfPostResult {
 		fresh, err := approvals.RestageExpiredProposal(vaultDir, p.ID, time.Now())
-		invalidateStateCache(vaultDir)
 		if err != nil {
-			if wantsJSONResponse(r) {
-				writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
-				return
-			}
-			state := loadState(vaultDir, "Restage failed: "+err.Error())
-			state.CSRFToken = csrfToken
-			renderHTML(w, state)
-			return
+			return csrfPostResult{OK: false, StatusCode: http.StatusBadRequest, Message: "Restage failed: " + err.Error(), ErrMsg: err.Error()}
 		}
-		_ = SyncMarkdownConsole(vaultDir)
-		if wantsJSONResponse(r) {
-			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "proposal": fresh})
-			return
-		}
-		state := loadState(vaultDir, fmt.Sprintf("Restaged %s as %s", p.ID, fresh.ID))
-		state.CSRFToken = csrfToken
-		renderHTML(w, state)
+		return csrfPostResult{OK: true, Message: fmt.Sprintf("Restaged %s as %s", p.ID, fresh.ID), Extra: map[string]interface{}{"proposal": fresh}}
 	})
 
-	mux.HandleFunc("/api/approvals/dismiss-expired", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := decodeCSRFPostAction(w, r, csrfToken)
-		if !ok {
-			return
-		}
+	registerCSRFPost(mux, vaultDir, csrfToken, "/api/approvals/dismiss-expired", true, func(p postActionPayload) csrfPostResult {
 		if err := approvals.DismissExpiredProposal(vaultDir, p.ID, p.Reason, time.Now()); err != nil {
-			if wantsJSONResponse(r) {
-				writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
-				return
-			}
-			state := loadState(vaultDir, "Dismiss expired failed: "+err.Error())
-			state.CSRFToken = csrfToken
-			renderHTML(w, state)
-			return
+			return csrfPostResult{OK: false, StatusCode: http.StatusBadRequest, Message: "Dismiss expired failed: " + err.Error(), ErrMsg: err.Error()}
 		}
-		invalidateStateCache(vaultDir)
-		_ = SyncMarkdownConsole(vaultDir)
-		if wantsJSONResponse(r) {
-			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "id": p.ID})
-			return
-		}
-		state := loadState(vaultDir, fmt.Sprintf("Dismissed expired proposal %s", p.ID))
-		state.CSRFToken = csrfToken
-		renderHTML(w, state)
+		return csrfPostResult{OK: true, Message: fmt.Sprintf("Dismissed expired proposal %s", p.ID), Extra: map[string]interface{}{"id": p.ID}}
 	})
 }
