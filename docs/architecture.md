@@ -285,7 +285,7 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Root Git
 ├── docs/                              # Documentation Hub (product/, design/, decisions/, guides/, research/)
 ├── .agents/
 │   ├── skills.json                    # Registers private <vault>/skills/ (local/skills) for Antigravity discovery
-│   └── plugins/agy-hq/                # Official plugin bundle (v0.3.1-dev):
+│   └── plugins/agy-hq/                # Official plugin bundle (v0.4.0):
 │       ├── plugin.json                # Plugin manifest & SemVer parity target
 │       ├── hooks.json                 # Single-source Antigravity lifecycle hooks -> $PLUGIN_ROOT / PATH `hq`
 │       ├── README.md & assets/        # Plugin README & icon assets
