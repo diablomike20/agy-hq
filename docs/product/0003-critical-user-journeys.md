@@ -1,6 +1,6 @@
 # Product Spec 0003: Critical User Journeys (CUJs) & E2E Acceptance Criteria
 
-> **Status:** Active (`internal/e2e/cuj*_test.go` — 50 `TestCUJ*` functions across CUJs 1–48)
+> **Status:** Active (`internal/e2e/cuj*_test.go` — 56 `TestCUJ*` functions across CUJs 1–54)
 > **Goal:** Define the crisp, deterministic expected behaviors across every core `agy-hq` user journey and enforce them via automated black-box End-to-End (E2E) tests against the compiled `bin/hq` binary.
 
 ---
@@ -57,12 +57,13 @@
 | **CUJ-45** | 0-Token Pulse Look-Ahead (`D1`–`D10`), 3-State Goal Readiness & 3m Outbox Burst Coalescing | `hq goals checklist|park`, `hq pulse precheck`, `hq outbox add|eval` | `TestCUJ45_PulseAnticipationReadinessAndBurstCoalescing` |
 | **CUJ-46** | 1-Tap `DecisionOption` Cards, Ring-0 Taint Safety, Proposal Restage, `hq cancel` & Noisy-Interrupt RSI | `hq outbox act`, `hq approvals expired|restage`, `hq cancel`, `hq rsi mine` | `TestCUJ46_DecisionOptionCardsTaintSafetyAndProposalRestage` |
 | **CUJ-47** | Composable Living Spaces, Locale-Neutral vs. Vault i18n, 0-Token `dataSources` & CSP Sandbox | `hq space create|refresh|sync-goal|export-artifact`, `:4242/living-spaces/<slug>` | `TestCUJ47_ComposableLivingSpacesI18nDataSourcesAndCSPSandbox` |
-| **CUJ-48** | 4-Tab Console UX, Per-Turn Multi-Model Token Calibration, Disjoint Tree Attribution, `512k` Ceiling & Dual-Artifact Front Desk Lifecycle | `hq obs tokens|top|anomalies`, `hq console`, `hq hook session-start|pre-tool`, `hq claim-desk`, `:4242/` | `TestCUJ48_ConsoleUXTokenCalibrationAndDualArtifactSync` |
+| **CUJ-48** | 5-Tab Console UX (Needs Me, Work, Memory, Tokens, Ops), Per-Turn Multi-Model Token Calibration, Disjoint Tree Attribution, `512k` Ceiling & Dual-Artifact Front Desk Lifecycle | `hq obs tokens|top|anomalies`, `hq console`, `hq hook session-start|pre-tool`, `hq claim-desk`, `:4242/` | `TestCUJ48_ConsoleUXTokenCalibrationAndDualArtifactSync` |
 | **CUJ-49** | RSI v2 Impact-Weighted Trace Eval, Risk-Tiered Behavioral Probes, Shared Memory/RSI Spine & Safe Nightly Staging | `hq rsi record-correction|context|hypothesize --from-json|probes|record-probe|stage-nightly|eval|compact`, `hq memory dream-plan`, `hq reject`, `hq doctor` | `TestCUJ49_RSIV2ImpactWeightedEvalAndSafeGating` |
 | **CUJ-50** | Active Timezone Resolution, Travel-Aware Watchers/Quiet Hours & Living Space Goal Linkage | `hq tz status|set|clear`, `hq space create --window-start/--window-end/--tz`, `kernel.ResolveActiveTimezone`, `outbox.InQuietHoursForVault` | `TestCUJ50_ActiveTimezoneResolutionAndQuietHours` |
 | **CUJ-51** | Ephemeral Goal-Bound Live Monitors, Multi-Source Freshness, SSRF/Taint Guards & Baseline-After-Delivery | `hq monitor add|list|check|pause|resume|remove`, `hq goals watch`, `internal/monitors`, `hq_builtin: monitors` | `TestCUJ51_EphemeralGoalBoundLiveMonitors` |
 | **CUJ-52** | Mode B Verify-Before-Interrupt Connector Corroboration & Late-Arrival Auto-Reconciliation | `hq outbox add`, `outbox.DispatchPendingInterrupts`, `outbox.ReconcileLateArrivalUnlocked` | `TestCUJ52_VerifyBeforeInterruptCorroborationAndLateReconcile` |
 | **CUJ-53** | Zero-Infra Family Intake (`hq goals update-leg`, `hq space note`), ICS Monitor & RSI v2 Synergy | `hq goals update-leg`, `hq space note`, `monitors.FetchICSFeed`, `rsi.ListAdvisories` | `TestCUJ53_ZeroInfraFamilyIntakeICSAndRSISynergy` |
+| **CUJ-54** | Model-Agnostic Routing, `hq models`, Zero-Hook `/swarm` Lineage, `--model=inherit` & `80%/60%` Guards | `hq models`, `hq spawn --tier=heavy`, `hq subagent --model=inherit`, `hq obs reconcile|inspect`, `hq hook pre-tool|stop` | `TestCUJ54_ModelAgnosticOrchestratorSwarmLineageAndRollout` |
 
 ---
 
@@ -227,7 +228,7 @@
 ## CUJ-19: End-to-End Token & Context Observability, Subagent DAG Attribution & Budget Circuit Breaker
 1. **Transcript Telemetry Ingestion & DAG Attribution (`hq obs` / `hq hook stop`):** Extracts per-turn `input_tokens`, `cache_read_tokens`, `output_tokens`, `uncached_tokens`, `gross_tokens`, `cache_hit_ratio`, `peak_context_tokens`, `current_context_tokens`, `compaction_count`, and 3-part latency (`LLMLatencyMs`, `ToolLatencyMs`, `HumanWaitMs`) from `transcript.jsonl`, and reconciles parent-child `invoke_subagent` edges in `local/memory/tasks.json` while deduplicating dual-hook invocations (`B1`–`B3`).
 2. **CLI & Console Observability (`hq obs tokens|top|inspect|anomalies|budget|reconcile`):** Ranks conversations/tasks by **Self** vs. **Tree (`--tree`)** uncached token burn, Quota Burn Units (`QBU`), gross tokens, context watermark, or latency; renders live token burn and Front Desk context watermark in `local/CONSOLE.md`, `hq_console.md`, and the Web UI (`/api/obs`).
-3. **Context & Daily Budget Guards (`A1–A5`):** Injects a 1-line `/compact` nudge in `SessionStart` when Front Desk context exceeds `160k` tokens (`A1`), flags cold-cache thrash (`A2`), runaway turns (`A3`), and deep-tier subagent misrouting (`A4`), and trips the `QuotaState` circuit breaker for `kind: auto` background triggers when daily uncached/deep token burn reaches `100%` (`A5`) until midnight or `hq obs budget --reset-circuit`.
+3. **Context & Daily Budget Guards (`A1–A5`):** Injects a 1-line `/compact` nudge in `SessionStart` when Front Desk context exceeds `160k` tokens (`A1`, against the `512k` host ceiling, plus `60%` coordinator watermark nudges on long task sessions), flags cold-cache thrash (`A2`), runaway turns (`A3`), and deep-tier subagent misrouting (`A4`), and trips the `QuotaState` circuit breaker for `kind: auto` background triggers when daily uncached/deep token burn reaches `100%` (`A5`) until midnight or `hq obs budget --reset-circuit`.
 
 ---
 
@@ -244,7 +245,7 @@
 
 ## CUJ-21: Zero-Token Cursor Gatekeepers, 4-Tier Attention Outbox & RSI Proactive Noise Mining ([RFC-0014](../design/0014-proactive-engine-and-living-context.md))
 1. **Cursor-Deduplicated Pre-Checks (`hq heartbeat --force-gatekeepers`):** Evaluates `daemon_gatekeeper` schedules (`precheck_cmd`) against `local/memory/trigger_cursors.json`. New `stdout_sha256` output dispatches an isolated `flash` worker; identical `stdout_sha256` output on subsequent runs skips execution in **0 LLM tokens** (`gatekeeperSkips=1`).
-2. **Morning Brief Outbox Rollup (`hq outbox add`, `hq brief collect --lease` / `hq brief commit`):** Background runs emit `brief_rollup` items (`hq outbox add --tier=brief_rollup`), which `/morning-brief` leases and atomically commits once synthesized into `<vault>/notes/briefs/`.
+2. **Morning Brief Outbox Rollup (`hq outbox add`, `hq brief collect --lease` / `hq brief commit`):** Background runs emit `brief_rollup` items (`hq outbox add --tier=brief_rollup`), which `/morning-brief` leases and atomically commits once synthesized into `<vault>/notes/general/` (or `<vault>/notes/briefs/`).
 3. **Proactive Noise Feedback Loop (`hq ideas dismiss` $\rightarrow$ `hq rsi mine`):** When a skill emits $\ge 5$ resolved `ideas_feed` suggestions with a $> 70\%$ user dismissal rate, `hq rsi mine` deterministically emits a `proactive_noise` friction event to tighten that skill's threshold.
 
 ---
@@ -404,9 +405,9 @@
 
 ---
 
-## CUJ-48: 4-Tab Console UX, Per-Turn Multi-Model Token Calibration, Disjoint Tree Attribution, `512k` Ceiling & Dual-Artifact Front Desk Lifecycle ([RFC-0030](../design/0030-console-ux-token-audit.md))
+## CUJ-48: 5-Tab Console UX, Per-Turn Multi-Model Token Calibration, Disjoint Tree Attribution, `512k` Ceiling & Dual-Artifact Front Desk Lifecycle ([RFC-0030](../design/0030-console-ux-token-audit.md))
 1. **Per-Turn Model Pricing, `512k` Ceiling & `24h` Calibrated Anomalies (`hq obs tokens|top|anomalies`):** Sorts turn journals numerically (`-2.json` vs `-10.json`), attributes multi-model conversations per turn (`claude-opus-5-5-high` vs `gemini-4-neon-medium`), ranks disjoint root trees without child subagent double-counting, reports a `512k` host compaction ceiling alongside Front Desk `120k`/`160k`/`180k` cold-cache wakeup thresholds, and scopes live `A2`/`A3`/`A4` anomalies to `24h` (`ColdStartInputTokens`, `PlannerSteps`).
-2. **Single-Template 4-Tab Console (Live Sidecar + Mobile Artifact Pane) & `0`-Read `{{HQ_SYNC}}` Lifecycle (`:4242/`, `hq_console_live.html`, `/living-spaces/hq-console/raw`, `hq hook session-start|pre-tool`, `hq claim-desk`):** Renders `console.html` in Live Mode on `:4242` / Sidecar and Static Snapshot Mode (`data-static-mode="1"`, zero external fetches, 1-tap `Copy` CLI actions, strict `default-src 'none'` CSP) into `hq_console_live.html` and `living_spaces/hq-console/index.html`, hydrates Turn-1 `write_file(..., Content="{{HQ_SYNC}}")` for both `hq_console.md` and `hq_console_live.html` in `0` `read_file` calls, and retires all 4 files cleanly on Front Desk rotation.
+2. **Single-Template 5-Tab Console (Live Sidecar + Mobile Artifact Pane) & `0`-Read `{{HQ_SYNC}}` Lifecycle (`:4242/`, `hq_console_live.html`, `/living-spaces/hq-console/raw`, `hq hook session-start|pre-tool`, `hq claim-desk`):** Renders `console.html` (**Needs Me, Work, Memory, Tokens, Ops**) in Live Mode on `:4242` / Sidecar and Static Snapshot Mode (`data-static-mode="1"`, zero external fetches, 1-tap `Copy` CLI actions, strict `default-src 'none'` CSP) into `hq_console_live.html` and `living_spaces/hq-console/index.html`, hydrates Turn-1 `write_file(..., Content="{{HQ_SYNC}}")` for both `hq_console.md` and `hq_console_live.html` in `0` `read_file` calls, and retires all 4 files cleanly on Front Desk rotation.
 
 ---
 

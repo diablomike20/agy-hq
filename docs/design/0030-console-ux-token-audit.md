@@ -1,6 +1,6 @@
-# RFC-0030: Token Observability Calibration, Unified 4-Tab Console UX & Dual-Artifact Lifecycle Sync
+# RFC-0030: Token Observability Calibration, Unified 5-Tab Console UX & Dual-Artifact Lifecycle Sync
 
-- **Status:** Implemented (Verified via `CUJ-48`)
+- **Status:** Implemented (Merged to `main`; expanded with Memory tab + verified via `CUJ-48`)
 - **Created:** 2026-11-25
 - **Builds On:** [RFC-0007 (Front Desk Init Hardening)](./0007-front-desk-initialization-hardening.md), [RFC-0009 (Scalable Task Board)](./0009-task-board-redesign.md), [RFC-0012 (Token Observability)](./0012-token-observability.md), [RFC-0027 (Living Spaces & Calm Console)](./0027-muse-proactive-actions.md)
 - **Research:** [25 — Forensic Audit of Token Math, Console UX & Artifact Lifecycle](../research/25_console_ux_and_token_observability_audit.md)

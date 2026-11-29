@@ -214,7 +214,7 @@ func renderAuthzTaintedSessionBanner(pol authz.SessionPolicy, existingZone2 []st
 			parts = append([]string{
 				"## 🔒 Quarantined Triage Worker (TAINTED)\n" +
 					"- **Mode:** Deny-by-default quarantined reader (private Vault memory omitted).\n" +
-					"- **Allowed:** `hq watch read|query|ack`, `hq offer stage`, `hq outbox add`, `hq timers set`, `hq goals mark-replied`, `hq memory lookup`, `hq brief format-quarantined`, `hq gmail|gchat read-quarantined|triage-result`.",
+					"- **Allowed:** `hq watch read|query|ack`, `hq offer stage`, `hq outbox add`, `hq timers set`, `hq goals mark-replied`, `hq memory lookup`, `hq brief format-quarantined`, `hq gchat read-quarantined|triage-result`.",
 			}, parts...)
 		}
 		return capSessionEnvelope("[agy-hq Session Context Loaded]\n\n"+strings.Join(parts, "\n\n"), vault.MaxSessionTaintBytes), vault.MaxSessionTaintBytes

@@ -14,7 +14,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/vault"
 )
 
-// CUJ-54: Model-Agnostic Orchestrator Mode — `hq models`, Pinnable `orchestrator` Tier,
+// CUJ-54: Model-Agnostic Orchestrator Mode — `hq models`, Pinnable `heavy` Tier (`orchestrator` alias),
 // Zero-Hook `/swarm` Lineage, `--model=inherit`, & `80%/60%` Budget/Context Guards (RFC-0032).
 func TestCUJ54_ModelAgnosticOrchestratorSwarmLineageAndRollout(t *testing.T) {
 	env := setupHQEnv(t)
@@ -167,7 +167,7 @@ func TestCUJ54_ModelAgnosticOrchestratorSwarmLineageAndRollout(t *testing.T) {
 	}
 
 	// 4. Verify 60% (`>= 307.2k / 512k`) Coordinator Context Watermark nudge + Stop-hook auto `hq progress` refresh,
-	//    plus 80% daily deep-budget soft StepDown (`deep -> orchestrator` unless `--force` or `--tier=deep`).
+	//    plus 80% daily deep-budget soft StepDown (`deep -> heavy` unless `--force` or `--tier=deep`).
 	pre60Payload := fmt.Sprintf(`{"conversationId":%q,"transcriptPath":%q,"toolCall":{"name":"run_command","args":{"CommandLine":"go version"}}}`, coordConv, coordTrPath)
 	pre60Out, err := env.run(pre60Payload, "hook", "pre-tool")
 	if err != nil || !strings.Contains(pre60Out, "Coordinator 60% Context Watermark") {

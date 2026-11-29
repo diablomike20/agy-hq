@@ -34,10 +34,11 @@ By piggybacking on Antigravity's built-in **Remote Control (`antigravity.google`
 ### Touchpoint 2: At Your Desk (`Antigravity App` + Right-Hand `HQ Console`)
 - **Left Conversation Sidebar:** Every scheduled and event-triggered run appears in your normal Antigravity history. Always pin your `[HQ] Front Desk` conversation to the sidebar so it stays anchored at the very top.
 - **Center Chat Canvas:** `hq hook session-start` automatically injects your `local/USER.md` profile, `local/MEMORY.md` Roadmap Index, and Topic Wiki pointers; `hq hook stop` captures a 0-token turn log when you finish.
-- **Right Auxiliary Side Pane (`[Open HQ Console](sidecar://agy-hq-console/)`):** A single-page local web panel inside Antigravity's side pane (and standalone at `http://127.0.0.1:4242` via `./bin/hq webui`) showing:
-  - **Pending Approvals Queue** (exact diffs/payloads with 1-click `[Approve]` / `[Reject]`).
-  - **Live Task Board & Worktrees** (tiered active tasks, model tiers, and parallel git worktrees).
-  - **Active Watchers & Daily Quota Meter** (daily spawn counts, circuit-breaker status, and daemon health).
+- **Right Auxiliary Side Pane (`[Open HQ Console](sidecar://agy-hq-console/)`) & Mobile Artifact (`hq_console_live.html`):** A unified 5-tab local web panel inside Antigravity's side pane (standalone at `http://127.0.0.1:4242` via `hq webui`, and offline snapshot in the Artifact Pane on mobile) covering:
+  - **Needs Me:** Pending SHA-256 approvals (1-click `[Approve]` / `[Reject]`), 1-tap Decision Cards, expired proposals, and proactive Ideas.
+  - **Work:** Live Task Board, parallel git worktrees / provider workspaces, Goals, and interactive Living Spaces.
+  - **Memory:** Privacy-safe 4-layer Memory inspector (`MEMORY.md` budget, verified facts with TTL pruning, Topic Wiki playbooks, and entity dossiers).
+  - **Tokens & Ops:** Per-turn model/cost/cache-hit observability, Front Desk context watermark, active watchers/monitors, daily quota meter, and `hq doctor` health.
 
 ### Touchpoint 3: Zero-Prompt Drop Folder (`local/inbox/`)
 Drag any bank CSV, PDF receipt, W-2, 10-K, or notes file into `local/inbox/`:

@@ -54,6 +54,6 @@ if [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
   echo ""
   echo "==> Active Antigravity Conversation Detected ($ANTIGRAVITY_CONVERSATION_ID)"
   echo "    Auto-claimed [HQ] Front Desk intake lease!"
-  echo "    Action required: Pin $ART_DIR/hq_console.md via write_file"
-  echo "    (Overwrite=true, ArtifactMetadata={UserFacing: true, RequestFeedback: false, Summary: \"Live [HQ] Front Desk Console & Task Board\"})"
+  echo "    Action required: Pin $ART_DIR/hq_console.md and $ART_DIR/hq_console_live.html via write_file"
+  echo "    (Content=\"{{HQ_SYNC}}\", Overwrite=true — PreToolUse hydrates exact bytes in 0 LLM tokens)"
 fi

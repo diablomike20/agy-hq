@@ -89,9 +89,9 @@ Installs `~/.local/bin/hq` on `PATH` and syncs the validated `agy-hq` v0.3.1-dev
 agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked Root Git Repo)
 ├── AGENTS.md                          # Contributor, RFC & CI engineering rules for agy-hq
 ├── cmd/hq/                            # Single static Go CLI entrypoint (zero external dependencies)
-├── internal/                          # Pure-stdlib Go microkernel (approvals, authz, brief, channels, ci, connector, delegates, events, extension, gchat, gmail, hooks, kernel, living, obs, offer, outbox, plugin, pulse, rsi, sandbox, store, taint, timers, vault, version, watcher, webui, workspace, worktree, etc.)
+├── internal/                          # Pure-stdlib Go microkernel (approvals, authz, brief, channels, ci, connector, delegates, events, extension, gchat, hooks, kernel, living, monitors, obs, offer, outbox, plugin, pulse, redact, routing, rsi, sandbox, store, taint, timers, transcript, vault, version, watcher, webui, workspace, worktree, yamlmini, etc.)
 ├── templates/                         # Embedded (//go:embed) starter blueprints, 6 opt-in skill templates (skills/), connectors & sidecar
-├── docs/                              # PRDs (0001–0003), technical RFCs (0001–0027), ADRs (0001–0006) & research archive (01–22)
+├── docs/                              # PRDs (0001–0003), technical RFCs (0001–0032), ADRs (0001–0006), operator guides (`guides/`) & research archive (01–27)
 ├── assets/branding/                   # Official Asymmetric Wing Cradle icon pack & social preview
 ├── .agents/
 │   ├── skills.json                    # Registers private <vault>/skills/ (local/skills) for Antigravity discovery
@@ -105,8 +105,9 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
     ├── inbox/                         # Zero-prompt drop folder (CSVs, PDFs, filings, receipts)
     ├── notes/                         # Personal notes, research, drafts & investment theses
     ├── worktrees/                     # Isolated parallel git worktrees (<repo>-<task>/)
+    ├── living_spaces/                 # Persistent interactive Living Spaces (`<slug>/space.json` + compiled `index.html`)
     ├── private/                       # High-PII records (ledger/, taxes/, profile.md) & isolated credentials/taint/bridges
-    └── memory/                        # topics/*.md, entities/*.md, goals.json, tasks.json, events/, timers/, outbox/, facts.jsonl, journal/, pending/, progress/, living-spaces/, obs/, rsi/
+    └── memory/                        # topics/*.md, entities/*.md, goals.json, tasks.json, events/, timers/, monitors/, outbox/, facts.jsonl, journal/, pending/, progress/, obs/, rsi/, models_catalog.json
 ```
 
 ---
@@ -155,7 +156,7 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 | `./bin/hq ci pre-push` | Run full local verification gate (`P1–P6` PII, `H1–H5F` contracts/anti-slop, unit & CUJ E2E tests) |
 
 <details>
-<summary><b>Expand Full CLI Subcommand Reference (Task Lifecycle, Approvals, Extensions, Channels, Delegates, Daemon, Observability, Gmail, GChat, Memory & RSI)</b></summary>
+<summary><b>Expand Full CLI Subcommand Reference (Task Lifecycle, Approvals, Extensions, Channels, Delegates, Monitors, Daemon, Observability, Models, GChat, Memory & RSI)</b></summary>
 
 <br />
 
@@ -193,12 +194,14 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 | **Proactive Engine, Goals & Spaces** | `./bin/hq outbox <add\|list\|act\|eval>` | Route background insights (`interrupt`, `brief_rollup`, `ideas_feed`, `silent_ledger`), act on cards, and eval SNR |
 | | `./bin/hq pulse <precheck\|status>` | Run or inspect 0-token proactive look-ahead checks (`RFC-0027`) |
 | | `./bin/hq ideas <list\|promote\|snooze\|dismiss>` | Manage proactive `ideas_feed` queue (dismissals feed `hq rsi mine`) |
-| | `./bin/hq goals <list\|add\|milestone\|check-off\|checklist\|park\|unpark\|wait-on\|mark-replied\|due\|complete>` | Manage multi-day Goals, 3-state checklists, and counterparty `WaitingOn` SLAs |
+| | `./bin/hq goals <list\|add\|milestone\|check-off\|checklist\|park\|unpark\|wait-on\|mark-replied\|due\|complete\|watch\|update-leg>` | Manage multi-day Goals, 3-state checklists, live watches, leg updates, and counterparty `WaitingOn` SLAs |
+| | `./bin/hq tz <status\|set\|clear>` | Inspect or override active travel/location timezone (`CRON_TZ=ACTIVE`, `RFC-0031`) |
+| | `./bin/hq monitor <list\|status\|add\|check\|pause\|resume\|remove>` | Manage deterministic 0-token live-state monitors & corroboration (`RFC-0031`) |
 | | `./bin/hq spaces <list\|active\|pin\|hide\|auto>` | Inspect or override schedule-aware Console Spaces |
-| | `./bin/hq space <list\|create\|show\|build\|refresh\|sync-goal\|export-artifact\|export>` | Manage composable Living Spaces (`RFC-0027`) |
+| | `./bin/hq space <list\|create\|show\|build\|refresh\|sync-goal\|note\|export-artifact\|export>` | Manage composable Living Spaces (`RFC-0027`, `RFC-0031`) |
 | **Events, Timers & Triggers** | `./bin/hq events <enqueue\|list\|inspect\|retry\|drop\|dispatch\|token>` | Manage durable crash-safe Event Inbox and webhook tokens |
 | | `./bin/hq timers <set\|list\|cancel>` | Manage durable one-shot Follow-Up and recurring Schedule timers |
-| | `./bin/hq triggers <list\|pause\|resume\|fire>` | Inspect, pause, resume, or fire declarative gatekeeper schedules |
+| | `./bin/hq triggers <list\|pause\|resume\|fire\|remove>` | Inspect, pause, resume, fire, or remove declarative gatekeeper schedules and chat crons |
 | **Connectors, Extensions, Channels & Delegates** | `./bin/hq extension <list\|lint\|enable\|refresh\|disable\|trust\|apply-trust\|doctor>` | Manage companion `hq-extension.json` packs and SHA-256 trust hashes |
 | | `./bin/hq dispatch resolve [<skill>] [--trigger=<fqid>] [--json]` | Resolve active Core OS skill, Vault skill, or RSI overlay rules |
 | | `./bin/hq connector <list\|lint\|migrate\|doctor\|test\|apply-offer>` | Manage modular JSON-RPC/CLI connectors (`RFC-0017a`) |
@@ -208,13 +211,14 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 | | `./bin/hq channel <list\|status\|test\|pause\|resume\|audit\|configure>` | Manage Front Desk `hq-channel-bridge/v1` bridges & SHA-256 audit log (`RFC-0023`) |
 | | `./bin/hq delegate <list\|show\|validate\|configure\|trust-command\|test\|bind-target\|ack-nudge\|audit>` | Manage declarative scoped peer delegates (`RFC-0026`) |
 | **Daemon, Web UI, Sidecar & Heartbeat** | `./bin/hq daemon [install\|uninstall\|status\|run] [--addr=127.0.0.1:4242]` | Run or manage `launchd` (macOS) / `systemd` (Linux) background daemon service |
-| | `./bin/hq webui [--addr=127.0.0.1:4242]` | Start interactive Web UI Console & Antigravity Sidecar server |
+| | `./bin/hq webui [--addr=127.0.0.1:4242] [--no-heartbeat] [--read-only]` | Start interactive 5-tab Web UI Console & Antigravity Sidecar server |
 | | `./bin/hq sidecar console [--listen=...] [--supervise]` | Run native Go stdio JSON-RPC console sidecar |
 | | `./bin/hq heartbeat [--dry-run] [--force-gatekeepers]` | Run 0-token cursor pre-checks, `WaitingOn` SLA sweep, Dead-Man's Switch, and inbox router |
-| **Token & Cost Observability** | `./bin/hq obs tokens [--days=7]` | Daily uncached input, cache read, output tokens, `CHR %`, and latency breakdown |
-| | `./bin/hq obs top [--tree]` | Rank conversations by self or full parent-child tree uncached token burn |
+| **Token, Cost & Model Routing** | `./bin/hq obs tokens [--since=7d] [--by=day\|hour\|model\|tier\|kind\|scope]` | Uncached input, cache read, output tokens, `CHR %`, API-equiv cost, and latency breakdown |
+| | `./bin/hq obs top [--tree] [--all-nodes] [--turns]` | Rank conversations or turns by self or disjoint root-tree uncached token burn |
 | | `./bin/hq obs inspect <conv-or-slug>` | Per-turn context growth, prefix-cache hits, and compaction telemetry |
 | | `./bin/hq obs anomalies / budget / reconcile` | Detect cold-cache thrash or runaway turns, check daily budgets, and reconcile DAGs |
+| | `./bin/hq models [list\|pin\|unpin] [--json]` | Inspect live Antigravity models, 7d cache hit rates, and Vault tier pins (`RFC-0032`) |
 | **Google Chat Primitives** | `./bin/hq gchat init / add-account / accounts / status` | Configure Google Chat accounts and inspect CDP / OAuth / bridge status |
 | | `./bin/hq gchat propose --to=... --body=...` | 1-step stage Google Chat draft & proposal (spaces, DMs, emails, handles) |
 | | `./bin/hq gchat spaces / search [--query="..."]` | List spaces/DMs or search Chat messages without LLM exposure |
@@ -226,8 +230,8 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 | | `./bin/hq memory forget "<query>" [--block-pii]` | Cascading 4-layer surgical scrub across facts, `MEMORY.md`, topics, entities, and notes |
 | | `./bin/hq memory dream-plan / eval / verify-transcript / commit` | Dreaming precheck, `F1`–`F4` memory eval, transcript verification, and Vault commit |
 | | `./bin/hq memory add-fact / prune-fact / compact` | Record, soft-prune, or compact scoped bi-temporal facts with provenance |
-| | `./bin/hq rsi mine [--since=24h]` | Mine 0-token ground-truth friction events from journals |
-| | `./bin/hq rsi hypothesize / verify / propose / apply / ablate / export / migrate-overlays / status` | Synthesize, 4-gate verify, stage, apply, ablate, and export two-tier RSI patches |
+| | `./bin/hq rsi mine / record-correction / context` | Mine 0-token friction events, record user corrections, and inspect scrubbed RSI evidence packets |
+| | `./bin/hq rsi hypothesize / verify / probes / record-probe / propose / apply / stage-nightly / eval / ablate / compact / export / migrate-overlays / status` | Synthesize, 4-gate verify, safety-probe, stage, apply, held-out eval, ablate, and export RSI v2 patches (`RFC-0029`) |
 | **CI/CD & Harness Contracts** | `./bin/hq ci pre-push / pre-commit` | Run full local CI gate or fast pre-commit PII/format/link check |
 | | `./bin/hq ci check-pii [--staged\|--history]` | Mathematical PII & Vault boundary scanner (`Invariants P1–P6`) |
 | | `./bin/hq ci denylist-add / scrub-history --replacements=...` | Manage local PII denylist or preview/apply (`--apply`) git history sanitization |
@@ -242,9 +246,9 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 
 Explore the **[Documentation Hub (`docs/README.md`)](docs/README.md)** for guided reading paths across:
 - **[System Architecture Overview](docs/architecture.md)** & **[Implementation Roadmap](docs/roadmap.md)**
-- **Product Specs (`PRD-0001` – `PRD-0003`):** Day-in-the-life UX, open-ended skills, and all 49 E2E Critical User Journey tests (`CUJs 1–47`)
-- **Technical RFCs (`RFC-0001` – `RFC-0027`):** Two-Layer Vault, 4-layer memory v2 & dreaming, SHA-256 approval policy, Gmail & Google Chat quarantine transports, bounded two-tier RSI, token observability, CI/anti-slop gates, global plugin packaging, sidebar archive sync, modular connectors/taint/brief/extensions, durable runtime hardening, channel bridges, pluggable workspaces, scoped delegates, and Muse proactive actions/Living Spaces
-- **Architecture Decision Records (`ADR-0001` – `ADR-0006`)** & **Research Archive (`01` – `22`)**
+- **Product Specs (`PRD-0001` – `PRD-0003`):** Day-in-the-life UX, open-ended skills, and all 56 E2E Critical User Journey tests (`CUJs 1–54`)
+- **Technical RFCs (`RFC-0001` – `RFC-0032`):** Two-Layer Vault, 4-layer memory v2 & dreaming, SHA-256 approval policy, Google Chat & modular connector quarantine transports, bounded RSI v2 & held-out ratchet, token observability & 5-tab Console UX, CI/anti-slop gates, global plugin packaging, sidebar archive sync, taint/brief/extensions, durable runtime hardening, channel bridges, pluggable workspaces, scoped delegates, Muse proactive actions/Living Spaces, active TZ/live monitors/corroboration, and model-agnostic multi-agent routing
+- **Architecture Decision Records (`ADR-0001` – `ADR-0006`)**, **Operator Guides (`docs/guides/`)**, & **Research Archive (`01` – `27`)**
 
 ---
 

@@ -23,4 +23,4 @@ Welcome to the **`agy-hq` (Headquarter)** engine and plugin source repository.
      2. Pre-commit checks (`./bin/hq ci pre-commit`) pass cleanly.
      3. Feature branches are cleanly rebased onto `origin/main` before merging.
    - Every subagent and task conversation modifying `agy-hq` must ensure `git status -s` is completely clean and pushed to `origin` before ending a turn.
-   - After merging plugin or kernel changes into `main`, run `hq upgrade` (or `./bin/hq plugin install`) to keep `~/.local/bin/hq` and `~/.gemini/config/plugins/agy-hq/` synchronized across workspaces.
+   - After merging plugin or kernel changes into `main`, run `hq upgrade` (or `./bin/hq plugin install --global`) to keep `~/.local/bin/hq` and `~/.gemini/config/plugins/agy-hq/` synchronized across workspaces.

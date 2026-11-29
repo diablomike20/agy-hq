@@ -24,6 +24,7 @@ attention:
     start: "22:00"
     end: "07:00"
     tz: "America/Los_Angeles"
+    follow_active_tz: true
     allow_critical_breach: true
   cooldown_per_topic: "4h"
   coalesce_window: "3m"
@@ -45,7 +46,10 @@ pulse:
 living_spaces:
   # Locale-neutral framework default. Override in your private <vault>/config.yaml (e.g. ["en", "zh"]).
   default_locales: ["en"]
-  default_surfaces: ["webui", "artifact"]
+
+# Optional SSRF-firewalled live monitor settings (RFC-0031):
+# monitors:
+#   allowed_hosts: [] # Additional hostnames permitted for unattended_auto monitor registration
 
 spaces:
   - id: morning-ops

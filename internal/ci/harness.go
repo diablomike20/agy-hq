@@ -295,7 +295,7 @@ var (
 		"claim-desk": true, "release-desk": true, "adopt": true,
 		"complete": true, "archive": true, "reopen": true,
 		"spawn": true, "subagent": true,
-		"gmail": true, "gchat": true,
+		"gchat":  true,
 		"daemon": true, "webui": true, "memory": true,
 		"tasks": true, "outbox": true, "ideas": true, "goals": true,
 		"events": true, "timers": true, "progress": true, "exec-sandboxed": true,
@@ -802,6 +802,8 @@ func checkGateH3RoutingAndTriggers(rootDir string) (bool, string) {
 		{"Morning brief and multi-source summary", "", "", "", "gemini-4-hydrogen-medium", "standard", "flash"},
 		{"Fix unit test in parser", "", "", "", "gemini-4-neon-medium", "standard", "flash"},
 		{"Exhaustive multi-file refactor sweep", "", "", "", "gemini-4-neon-high", "standard", "flash"},
+		{"Explicit heavy tier", "", "", "heavy", "gemini-4-neon-high", "standard", "flash"},
+		{"Compat orchestrator alias", "", "", "orchestrator", "gemini-4-neon-high", "standard", "flash"},
 		{"Nightly sleep consolidation and deep research memo", "", "", "", "gemini-4-neon-high", "deep", "pro"},
 		{"Architecture design and security audit", "", "", "", "gemini-4-carbon-high", "deep", "pro"},
 		{"Use opus to review concurrency bug", "", "", "", "claude-opus-5-5-high", "standard", "pro"},
@@ -1033,7 +1035,7 @@ func checkGateH4BMarkdownAndDocsIntegrity(rootDir string) (bool, string) {
 			return false, "missing docs/README.md index file"
 		}
 		docsReadme := string(docsReadmeBytes)
-		for _, sub := range []string{"design", "product", "decisions", "research"} {
+		for _, sub := range []string{"design", "product", "decisions", "research", "guides"} {
 			subDir := filepath.Join(docsDir, sub)
 			entries, err := os.ReadDir(subDir)
 			if err != nil {

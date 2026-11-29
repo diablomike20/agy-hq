@@ -101,7 +101,7 @@ func TestCUJ51_EphemeralGoalBoundLiveMonitors(t *testing.T) {
 		t.Fatal(err)
 	}
 	outTainted, err := env.runWithEnv("", []string{"ANTIGRAVITY_CONVERSATION_ID=" + taintedConv}, "monitor", "add", "--id=tainted-mon", "--title=Blocked", "--url=https://status.example.com/api.json")
-	if err == nil || !strings.Contains(outTainted, "tainted sessions cannot create") {
+	if err == nil || !strings.Contains(outTainted, "quarantined") {
 		t.Fatalf("expected tainted monitor add denial, got err=%v out=%s", err, outTainted)
 	}
 

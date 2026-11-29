@@ -23,7 +23,7 @@ Every pull request is verified mechanically by `./bin/hq ci pre-push` and GitHub
    - Non-trivial subsystems require a technical RFC in `docs/design/NNNN-<slug>.md` (and optional research note in `docs/research/`) indexed in [`docs/README.md`](docs/README.md).
    - All Markdown files must have balanced fenced code blocks and valid relative links pointing to git-tracked files.
 5. **Ring 0 Trusted Computing Base (`internal/rsi/tcb.go`):**
-   - Changes touching `internal/approvals/`, `internal/ci/`, `internal/events/`, `internal/plugin/`, `internal/rsi/{tcb,verifier,proposer}.go`, `internal/sandbox/`, `internal/timers/`, `internal/version/`, `internal/webui/`, `internal/vault/vault.go`, `.agents/plugins/agy-hq/{plugin.json,hooks.json,rules/,sidecars/}`, `.gemini/`, `.github/`, `.gitignore`, `.git/hooks/`, `LICENSE`, `SECURITY.md`, `local/.gitignore`, `scripts/bootstrap.sh`, or `templates/{embed.go,gitignore.tmpl,sidecars/}` are protected from automated self-modification and undergo extra maintainer review.
+   - Changes touching `internal/approvals/`, `internal/ci/`, `internal/events/`, `internal/plugin/`, `internal/rsi/{tcb,verifier,proposer,drawbacks,probes,eval}.go`, `internal/sandbox/`, `internal/timers/`, `internal/version/`, `internal/webui/`, `internal/vault/vault.go`, `.agents/plugins/agy-hq/{plugin.json,hooks.json,rules/,sidecars/}`, `.gemini/`, `.github/`, `.gitignore`, `.git/hooks/`, `LICENSE`, `SECURITY.md`, `local/.gitignore`, `scripts/bootstrap.sh`, or `templates/{embed.go,gitignore.tmpl,sidecars/}` are protected from automated self-modification and undergo extra maintainer review.
 
 ---
 
@@ -53,7 +53,7 @@ go build -o ./bin/hq ./cmd/hq
 What `./bin/hq ci pre-push` verifies in ~2 seconds:
 - **Step 1:** Mathematical PII & Vault boundary audit (`Invariants P1–P6`) across all tracked files.
 - **Step 2:** Harness contract gates (`H1` Skills `<= 150` lines & Core OS / `templates/skills/` boundary, `H2-A`/`H2-B`/`H2-C` Hook parity, `PreToolUse` security matrix, & SemVer/bundle parity, `H3` Model routing, inbox classifier & trigger integrity, `H4-A` `gofmt -s` + zero external `go.mod` deps, `H4-B` Markdown links & `docs/README.md` index completeness, `H5-A`–`H5-F` anti-slop, sidecar parity, CUJ doc parity & monolith LOC ceilings).
-- **Step 3:** `go vet ./...` and the full unit + CUJ E2E suite (`CUJs 1–47`, `49` `TestCUJ*` tests via `go test ./...`).
+- **Step 3:** `go vet ./...` and the full unit + CUJ E2E suite (`CUJs 1–54`, `56` `TestCUJ*` tests via `go test ./...`).
 
 ### 4. Commit Message Convention
 Follow Conventional Commits:

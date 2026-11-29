@@ -1,6 +1,6 @@
 # RFC-0031: Live External Monitors, Active Timezone Resolution, Verify-Before-Interrupt Corroboration & Safe External-Channel Boundaries
 
-- **Status:** Implemented (Phase 2A–2D complete + `CUJ-50`–`CUJ-53` verified on `hq/proactive-live-monitors`)
+- **Status:** Implemented (Merged to `main`; Phase 2A–2D complete + `CUJ-50`–`CUJ-53` verified)
 - **Authors:** `agy-hq` Architecture
 - **Related Research:** [Research 26 — Live Monitors, Timezone Resolution, Corroboration & Family Channel Audit](../research/26_live_monitors_timezone_corroboration_and_family_channels_audit.md)
 - **Builds On:** [RFC-0014](0014-proactive-engine-and-living-context.md), [RFC-0017a](0017a-connector-protocol-and-watcher-engine.md), [RFC-0023](0023-front-desk-channel-bridge.md), [RFC-0026](0026-declarative-scoped-delegates.md), [RFC-0027](0027-muse-proactive-actions.md), [RFC-0029](0029-rsi-v2-trace-eval-and-heldout-ratchet.md)

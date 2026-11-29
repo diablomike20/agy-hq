@@ -100,7 +100,6 @@ func VerifyDraftSendPreconditions(channel, activeEmail, draftFrom, draftContentH
 type AccountWatermark struct {
 	Account             string          `json:"account"`
 	LastCheckedAt       string          `json:"lastCheckedAt"`
-	LastHistoryID       string          `json:"lastHistoryId,omitempty"`
 	SeenMessageIDs      map[string]bool `json:"seenMessageIds"`
 	LastError           string          `json:"lastError,omitempty"`
 	LastErrorAt         string          `json:"lastErrorAt,omitempty"`

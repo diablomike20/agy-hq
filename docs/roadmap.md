@@ -73,10 +73,8 @@ This file is the **single source of truth** for tracking what is done, what is i
   - Full task state machine (`active` → `completed` → `archived` / `reopen`) managed via `tasks.json` and CLI (`hq complete`, `hq archive`, `hq reopen`).
   - Track native `invoke_subagent` calls, quota increments, task board registration, and completion/cancellation via `PreToolUse` and `Stop` hooks.
   - Mechanical non-blocking Front Desk guardrails blocking direct source/worktree edits and heavy test suites, with a 3-lookup per-turn cap.
-- [x] **M2.6 (Decoupled Native Gmail Integration — RFC-0005):**
-  - Layer 1 primitives: Multi-account registry (`hq gmail init` / `accounts`), search (`hq gmail list`), sandboxed text reader (`hq gmail read`), and draft management (`hq gmail draft`).
-  - Safe staged execution: Live sending strictly gated behind approval proposals (`hq propose --type=gmail_send` → `hq gmail send`).
-  - Pure-Go unread sidecar precheck (`hq gmail triage`), batch triage results recording, and quarantined attachment handling.
+- [x] **M2.6 (Decoupled Gmail Integration — RFC-0005, superseded by RFC-0017a Gmail connector):**
+  - Historical native Gmail primitives (`hq gmail`) later consolidated onto the `gmail` plugin & modular CLI connector (`templates/connectors/gmail/`, `hq watch`, `hq offer stage`) under RFC-0017a.
 - [x] **M2.7 (Four-Layer Memory Engine & Dreaming Falsification — RFC-0006):**
   - 4-layer stack: Roadmap Index (`MEMORY.md` < 2,500 tokens, *later tightened to `<= 40 lines / 2,200 bytes` in RFC-0024*), Knowledge Wiki (`local/memory/topics/*.md`), bi-temporal facts (`local/memory/facts.jsonl`), and raw transcripts.
   - CLI fact management (`hq memory add-fact`, `prune-fact`, `compact`, `topics`).
@@ -88,7 +86,7 @@ This file is the **single source of truth** for tracking what is done, what is i
 
 ### M3: Production Integrations, Platform Extensibility, Security Lattice & Proactive v3
 *Goal: Scale `agy-hq` with hybrid Google Chat transport, tiered task board management, embedded sidecar console, recursive self-improvement, CI defense-in-depth, global plugin packaging, modular connectors/bridges/workspaces, Memory v2, unified `authz` & scoped delegates, and Muse proactive actions.*
-- **Specs:** [RFC-0008](design/0008-gchat-integration.md)–[RFC-0027](design/0027-muse-proactive-actions.md) (`RFC-0020` superseded by `RFC-0027`)
+- **Specs:** [RFC-0008](design/0008-gchat-integration.md)–[RFC-0032](design/0032-neon-orchestrator-mode.md) (`RFC-0020` superseded by `RFC-0027`)
 
 - [x] **M3.1 (Decoupled Google Chat Integration — RFC-0008):**
   - Hybrid transport in `internal/gchat/`: Workspace OAuth REST API v1 + personal `@gmail.com` `--headless=new` Chrome CDP WebSocket transport (`127.0.0.1:9222`) with network jail and isolated profile in `local/private/gchat/chrome-profile`.
@@ -112,7 +110,7 @@ This file is the **single source of truth** for tracking what is done, what is i
 - [x] **M3.6 (Automated CI/CD Pipeline & Regression Harness — RFC-0011):**
   - Two-tier defense-in-depth: local pre-commit/pre-push hooks (`hq ci install-hooks`) and GitHub Actions workflow (`.github/workflows/ci.yml`).
   - Mathematical 6-invariant PII scanner (`hq ci check-pii [--history]`) and Harness contract verifier (`hq ci check-harness`).
-  - Accelerated CUJ E2E suite (`internal/e2e/cuj*_test.go`, sharing a `sync.Once` binary build across all `49` `TestCUJ*` tests for CUJs 1–47).
+  - Accelerated CUJ E2E suite (`internal/e2e/cuj*_test.go`, sharing a `sync.Once` binary build across all `56` `TestCUJ*` tests for CUJs 1–54).
 - [x] **M3.7 (End-to-End Token & Context Observability — RFC-0012):**
   - Stat-cached transcript token/latency ingestion, ground-truth parent-child subagent DAG reconciliation, and `./bin/hq obs` CLI (`tokens`, `top`, `inspect`, `anomalies`, `budget`, `reconcile`).
   - Automated `SessionStart` 160k Front Desk `/compact` nudge and daily uncached/deep token budget circuit breakers.
@@ -148,6 +146,14 @@ This file is the **single source of truth** for tracking what is done, what is i
   - 0-token `internal/pulse` look-ahead (`hq pulse`, `D1`–`D10`), 1-tap `DecisionOption` cards (`hq outbox act`, `hq cancel`, `hq approvals restage`), 3-state Goal checklists, and composable Living Spaces (`internal/living`, `hq space`).
 - [x] **M3.21 (Harness Anti-Slop Gates & Round-3 Compaction):**
   - Static CI gates `H5-A`–`H5-F`, `CUJs 1–47` (`49` `TestCUJ*` E2E tests), and CLI/template/doc compaction.
+- [x] **M3.22 (RSI Engine v2 — RFC-0029, `CUJ-49`):**
+  - Shared `internal/transcript` spine, impact-weighted multi-signal mining, Critic 1–2 safety gating, risk-tiered 6-case behavioral probes, held-out ratchet (`hq rsi eval`), `stage-nightly`, tombstones, and `hq rsi compact`.
+- [x] **M3.23 (Token Observability Calibration & Unified 5-Tab Console UX — RFC-0030, `CUJ-48`):**
+  - Per-turn multi-model attribution & USD cost formatting, `512k` context ceiling calibration, unified 5-tab `console.html` (Needs Me, Work, Memory, Tokens, Ops) in Live & Static Artifact (`hq_console_live.html`) modes, and `0`-read `{{HQ_SYNC}}` dual-artifact lifecycle sync.
+- [x] **M3.24 (Active Timezone, Ephemeral Live Monitors, Corroboration & Family Intake — RFC-0031, `CUJ-50`–`CUJ-53`):**
+  - Travel-aware `hq tz` (`CRON_TZ=ACTIVE` + `quiet_hours.follow_active_tz`), SSRF-firewalled `internal/monitors/` (`hq monitor`, `hq goals watch`), Phase B `Verify-Before-Interrupt` connector corroboration & late-arrival auto-reconciliation, and 1-step `hq goals update-leg` / `hq space note` family intake.
+- [x] **M3.25 (Model-Agnostic Multi-Agent Routing & Round-4 Compaction — RFC-0032, `CUJ-54`):**
+  - Unified `routing.ParseModelID`, `hq models [list|pin|unpin]`, streamlined `heavy` coordinator tier, `0`-hook `/swarm` lineage, `--model=inherit`, `80%/95%` `StepDown` + `60%` context watermark guards, and Round-4 codebase compaction across `56` `TestCUJ*` tests (`CUJs 1–54`).
 
 ---
 
