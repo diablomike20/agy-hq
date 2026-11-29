@@ -113,19 +113,10 @@ func accountKey(connID, acct string) string {
 }
 
 func loadStateUnlocked(vaultDir string) (State, error) {
-	p := statePath(vaultDir)
-	raw, err := os.ReadFile(p)
+	st, err := store.ReadJSONOrDefault(statePath(vaultDir), func() State {
+		return State{SchemaVersion: StateSchemaVersion, Accounts: map[string]AccountWatchState{}}
+	})
 	if err != nil {
-		if os.IsNotExist(err) {
-			return State{SchemaVersion: StateSchemaVersion, Accounts: map[string]AccountWatchState{}}, nil
-		}
-		return State{}, err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return State{SchemaVersion: StateSchemaVersion, Accounts: map[string]AccountWatchState{}}, nil
-	}
-	var st State
-	if err := json.Unmarshal(raw, &st); err != nil {
 		return State{}, fmt.Errorf("watcher: corrupt state.json: %w", err)
 	}
 	if st.Accounts == nil {
@@ -140,11 +131,7 @@ func saveStateUnlocked(vaultDir string, st State) error {
 	if st.Accounts == nil {
 		st.Accounts = map[string]AccountWatchState{}
 	}
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	return store.WriteAtomic(statePath(vaultDir), append(data, '\n'), 0o600)
+	return store.WriteJSONAtomic(statePath(vaultDir), st, 0o600)
 }
 
 // LoadState returns a snapshot of `<vault>/memory/watcher/state.json` under `store.RankWatcher`.
@@ -400,47 +387,10 @@ func loadPriorityPatterns(vaultDir string) []string {
 	if err != nil {
 		return nil
 	}
-	var patterns []string
-	inAttention := false
-	inPriority := false
-	for _, rawLine := range yamlmini.Lines(string(raw)) {
-		clean := yamlmini.StripComment(rawLine)
-		if clean == "" {
-			continue
-		}
-		indent := yamlmini.LeadingIndent(rawLine)
-		if indent == 0 {
-			k, _, ok := yamlmini.SplitKV(clean)
-			inAttention = ok && k == "attention"
-			inPriority = false
-			continue
-		}
-		if !inAttention {
-			continue
-		}
-		if indent == 2 {
-			k, v, ok := yamlmini.SplitKV(clean)
-			inPriority = ok && k == "priority_rules"
-			if inPriority && v != "" {
-				if items, isList := yamlmini.ParseInlineList(v); isList {
-					for _, item := range items {
-						if item != "" {
-							patterns = append(patterns, strings.ToLower(item))
-						}
-					}
-					inPriority = false
-				}
-			}
-			continue
-		}
-		if inPriority && indent >= 4 {
-			if rest, ok := yamlmini.TrimListItem(clean); ok {
-				val := yamlmini.UnquoteScalar(rest)
-				if val != "" {
-					patterns = append(patterns, strings.ToLower(val))
-				}
-			}
-		}
+	items := yamlmini.ExtractSectionStringList(string(raw), "attention", "priority_rules")
+	patterns := make([]string, 0, len(items))
+	for _, item := range items {
+		patterns = append(patterns, strings.ToLower(item))
 	}
 	return patterns
 }

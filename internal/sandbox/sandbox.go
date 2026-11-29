@@ -49,20 +49,7 @@ func LoadConfig(vaultDir string) Config {
 	if err != nil {
 		return cfg
 	}
-	inSandbox := false
-	for _, line := range yamlmini.Lines(string(raw)) {
-		clean := yamlmini.StripComment(line)
-		if clean == "" {
-			continue
-		}
-		indent := yamlmini.LeadingIndent(line)
-		if indent == 0 {
-			inSandbox = strings.HasPrefix(clean, "sandbox:")
-			continue
-		}
-		if !inSandbox {
-			continue
-		}
+	yamlmini.ScanSection(string(raw), "sandbox", func(_ int, clean string) {
 		if key, rawVal, ok := yamlmini.SplitKV(clean); ok && key == "mode" {
 			val := strings.ToLower(yamlmini.UnquoteScalar(rawVal))
 			switch val {
@@ -70,7 +57,7 @@ func LoadConfig(vaultDir string) Config {
 				cfg.Mode = val
 			}
 		}
-	}
+	})
 	return cfg
 }
 

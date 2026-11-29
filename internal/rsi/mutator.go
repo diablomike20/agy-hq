@@ -143,33 +143,20 @@ func HypothesesDir(vaultDir string) string {
 // SaveHypothesis atomically writes an RSIHypothesis to local/memory/rsi/hypotheses/<id>.json
 // under store.RankMemory with 0600 permissions.
 func SaveHypothesis(vaultDir string, h *RSIHypothesis) error {
-	dir := HypothesesDir(vaultDir)
 	if h.DiffSHA256 == "" && h.ProposedDiff != "" {
 		sum := sha256.Sum256([]byte(h.ProposedDiff))
 		h.DiffSHA256 = hex.EncodeToString(sum[:])
 	}
-	b, err := json.MarshalIndent(h, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
 	return withRSILock(vaultDir, func() error {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-		return store.WriteAtomic(filepath.Join(dir, h.ID+".json"), b, 0o600)
+		return store.WriteJSONAtomic(filepath.Join(HypothesesDir(vaultDir), h.ID+".json"), h, 0o600)
 	})
 }
 
 // LoadHypothesis loads a single RSIHypothesis by ID from local/memory/rsi/hypotheses/<id>.json.
 func LoadHypothesis(vaultDir, id string) (*RSIHypothesis, error) {
 	id = strings.TrimSuffix(strings.TrimSpace(id), ".json")
-	b, err := os.ReadFile(filepath.Join(HypothesesDir(vaultDir), id+".json"))
+	h, err := store.ReadJSONFile[RSIHypothesis](filepath.Join(HypothesesDir(vaultDir), id+".json"))
 	if err != nil {
-		return nil, err
-	}
-	var h RSIHypothesis
-	if err := json.Unmarshal(b, &h); err != nil {
 		return nil, err
 	}
 	return &h, nil
@@ -991,9 +978,7 @@ func BuildObservationContext(rootDir, vaultDir, obsID string) (*ObservationConte
 		if b, rErr := os.ReadFile(abs); rErr == nil {
 			content := string(b)
 			ctx.ActiveRuleCount = len(ParseRSIRules(rel, content))
-			if len(content) > 4000 {
-				content = content[:4000] + "\n... (truncated)"
-			}
+			content = store.TruncateRunesWithSuffix(content, 4017, "\n... (truncated)")
 			ctx.CurrentTargetText = redact.ScrubForUntrustedOutput(vaultDir, content)
 		}
 	}

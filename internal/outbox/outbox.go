@@ -917,10 +917,7 @@ func Add(vaultDir string, item OutboxItem, now time.Time) (OutboxItem, bool, err
 		return OutboxItem{}, false, fmt.Errorf("outbox item requires --title or --summary")
 	}
 	if strings.TrimSpace(item.Title) == "" {
-		item.Title = item.Summary
-		if runes := []rune(item.Title); len(runes) > 72 {
-			item.Title = string(runes[:69]) + "..."
-		}
+		item.Title = store.TruncateRunesWithSuffix(item.Summary, 72, "...")
 	}
 	if strings.TrimSpace(item.SourceSkill) == "" {
 		item.SourceSkill = "general"

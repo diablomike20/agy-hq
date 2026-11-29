@@ -34,23 +34,13 @@ func DefaultConfig() Config {
 // ParseConfig parses the top-level `pulse:` block from config.yaml content.
 func ParseConfig(content string) Config {
 	cfg := DefaultConfig()
-	inPulse := false
-	for _, rawLine := range yamlmini.Lines(content) {
-		clean := yamlmini.StripComment(rawLine)
-		if clean == "" {
-			continue
-		}
-		indent := yamlmini.LeadingIndent(rawLine)
-		if indent == 0 {
-			inPulse = strings.HasPrefix(clean, "pulse:")
-			continue
-		}
-		if !inPulse || indent < 2 {
-			continue
+	yamlmini.ScanSection(content, "pulse", func(indent int, clean string) {
+		if indent < 2 {
+			return
 		}
 		key, rawVal, ok := yamlmini.SplitKV(clean)
 		if !ok {
-			continue
+			return
 		}
 		val := yamlmini.UnquoteScalar(rawVal)
 		switch key {
@@ -92,7 +82,7 @@ func ParseConfig(content string) Config {
 				cfg.CountdownHorizons = hs
 			}
 		}
-	}
+	})
 	return cfg
 }
 

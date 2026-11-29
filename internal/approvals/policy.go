@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/yamlmini"
 )
 
@@ -820,22 +821,7 @@ func ParseOwnerRepoFromRemoteURL(rawURL string) string {
 }
 
 func sanitizedApprovalGitEnv() []string {
-	raw := os.Environ()
-	out := make([]string, 0, len(raw)+1)
-	for _, kv := range raw {
-		if strings.HasPrefix(kv, "GIT_DIR=") ||
-			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(kv, "GIT_INDEX_FILE=") ||
-			strings.HasPrefix(kv, "GIT_OBJECT_DIRECTORY=") ||
-			strings.HasPrefix(kv, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") ||
-			strings.HasPrefix(kv, "GIT_COMMON_DIR=") ||
-			strings.HasPrefix(kv, "GIT_PREFIX=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	out = append(out, "GIT_TERMINAL_PROMPT=0")
-	return out
+	return store.SanitizedGitEnv("GIT_TERMINAL_PROMPT=0")
 }
 
 func runApprovalGitCmd(dir string, timeout time.Duration, args ...string) (string, error) {

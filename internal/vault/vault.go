@@ -166,21 +166,7 @@ func listSortedRegularFiles(dir, ext string) ([]string, error) {
 // SanitizedGitEnv returns os.Environ() with parent git hook environment variables stripped
 // so subprocess git commands never bleed into an outer repository when invoked inside git hooks.
 func SanitizedGitEnv() []string {
-	raw := os.Environ()
-	out := make([]string, 0, len(raw))
-	for _, kv := range raw {
-		if strings.HasPrefix(kv, "GIT_DIR=") ||
-			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(kv, "GIT_INDEX_FILE=") ||
-			strings.HasPrefix(kv, "GIT_OBJECT_DIRECTORY=") ||
-			strings.HasPrefix(kv, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") ||
-			strings.HasPrefix(kv, "GIT_COMMON_DIR=") ||
-			strings.HasPrefix(kv, "GIT_PREFIX=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
+	return store.SanitizedGitEnv()
 }
 
 // SanitizedGitCommand constructs an exec.Cmd for git with SanitizedGitEnv() and optional working directory.

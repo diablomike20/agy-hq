@@ -51,13 +51,7 @@ func saveModelsCatalogSnapshot(vaultDir string, configs []lsModelConfig) {
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 		Models:    entries,
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return
-	}
-	p := modelsCatalogFilePath(vaultDir)
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
-	_ = store.WriteAtomic(p, append(data, '\n'), 0o600)
+	_ = store.WriteJSONAtomic(modelsCatalogFilePath(vaultDir), snap, 0o600)
 }
 
 func toCatalogEntries(configs []lsModelConfig) []CatalogModelEntry {
@@ -96,12 +90,8 @@ func loadModelsCatalogSnapshot(vaultDir string) (ModelCatalogSnapshot, bool) {
 	if strings.TrimSpace(vaultDir) == "" {
 		return ModelCatalogSnapshot{}, false
 	}
-	raw, err := os.ReadFile(modelsCatalogFilePath(vaultDir))
-	if err != nil {
-		return ModelCatalogSnapshot{}, false
-	}
-	var snap ModelCatalogSnapshot
-	if json.Unmarshal(raw, &snap) != nil || len(snap.Models) == 0 {
+	snap, err := store.ReadJSONFile[ModelCatalogSnapshot](modelsCatalogFilePath(vaultDir))
+	if err != nil || len(snap.Models) == 0 {
 		return ModelCatalogSnapshot{}, false
 	}
 	return snap, true
@@ -372,10 +362,7 @@ func QueuePendingSwarmAdd(vaultDir, coordConvID string, names []string, brief st
 	briefPref := store.TruncateRunes(strings.Join(strings.Fields(strings.TrimSpace(brief)), " "), 120)
 	now := time.Now().UTC()
 	return withSubagentQueueLock(vaultDir, func() error {
-		var existing []PendingSwarmMember
-		if b, err := os.ReadFile(pendingSwarmFilePath(vaultDir)); err == nil {
-			_ = json.Unmarshal(b, &existing)
-		}
+		existing, _ := store.ReadJSONOrDefault[[]PendingSwarmMember](pendingSwarmFilePath(vaultDir), nil)
 		cutoff := now.Add(-12 * time.Hour)
 		kept := make([]PendingSwarmMember, 0, len(existing)+len(names))
 		for _, it := range existing {
@@ -395,11 +382,7 @@ func QueuePendingSwarmAdd(vaultDir, coordConvID string, names []string, brief st
 				CreatedAt:         now,
 			})
 		}
-		data, err := json.MarshalIndent(kept, "", "  ")
-		if err != nil {
-			return err
-		}
-		return store.WriteAtomic(pendingSwarmFilePath(vaultDir), append(data, '\n'), 0o644)
+		return store.WriteJSONAtomic(pendingSwarmFilePath(vaultDir), kept, 0o644)
 	})
 }
 
@@ -410,12 +393,12 @@ func MatchPendingSwarmMember(vaultDir, memberName string, startedAt time.Time) (
 	if strings.TrimSpace(vaultDir) == "" || cleanName == "" {
 		return "", false
 	}
-	b, err := os.ReadFile(pendingSwarmFilePath(vaultDir))
-	if err != nil {
-		return "", false
-	}
 	var items []PendingSwarmMember
-	if json.Unmarshal(b, &items) != nil || len(items) == 0 {
+	_ = withSubagentQueueLock(vaultDir, func() error {
+		items, _ = store.ReadJSONOrDefault[[]PendingSwarmMember](pendingSwarmFilePath(vaultDir), nil)
+		return nil
+	})
+	if len(items) == 0 {
 		return "", false
 	}
 	bestIdx := -1

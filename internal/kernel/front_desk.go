@@ -1,7 +1,6 @@
 package kernel
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/timers"
+	"github.com/zjshen14/agy-hq/internal/transcript"
 )
 
 // ArmedTrigger tracks a proactive schedule from local/triggers.yaml that has been armed
@@ -652,11 +652,9 @@ func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 	if hasPrev && prevStamp == curStamp {
 		return false
 	}
-	f, err := os.Open(transcriptPath)
-	if err != nil {
+	if _, err := os.Stat(transcriptPath); err != nil {
 		return false
 	}
-	defer f.Close()
 
 	schedules := loadAllKnownSchedules(vaultDir)
 	knownSched := make(map[string]bool, len(schedules)*2)
@@ -685,23 +683,7 @@ func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 	var fallbackCalls []transcriptCronItem
 
 	changed := false
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 2*1024*1024)
-
-	for scanner.Scan() {
-		var step struct {
-			Type      string `json:"type"`
-			CreatedAt string `json:"created_at"`
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				Name string                 `json:"name"`
-				Args map[string]interface{} `json:"args"`
-			} `json:"tool_calls"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &step) != nil {
-			continue
-		}
+	if err := transcript.ScanRawSteps(transcriptPath, 2*1024*1024, func(_ int, step transcript.RawStep) bool {
 		for _, tc := range step.ToolCalls {
 			switch tc.Name {
 			case "write_file", "edit_file":
@@ -756,6 +738,9 @@ func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 			})
 			launchedKeys[normalizeFiveFieldCronExpr(cExpr)+"\x00"+pText] = true
 		}
+		return true
+	}); err != nil {
+		return false
 	}
 
 	if fd.ArmedTriggers == nil {

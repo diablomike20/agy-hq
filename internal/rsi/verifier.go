@@ -13,6 +13,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/redact"
 	"github.com/zjshen14/agy-hq/internal/vault"
+	"github.com/zjshen14/agy-hq/internal/yamlmini"
 )
 
 const (
@@ -156,7 +157,9 @@ func runGate2Counterfactual(rootDir, vaultDir string, h *RSIHypothesis, observat
 			return false, fmt.Sprintf("Gate 2B violation: ApplyACEDelta failed on %s: %v", tf, err), ""
 		}
 		if strings.HasSuffix(tf, "SKILL.md") {
-			if !strings.HasPrefix(strings.TrimSpace(after), "---") || !strings.Contains(after, "name:") || !strings.Contains(after, "description:") {
+			fm, _, ok := yamlmini.ExtractFrontmatter(strings.TrimSpace(after))
+			scalars := yamlmini.ParseFrontmatterScalars(fm)
+			if !ok || strings.TrimSpace(scalars["name"]) == "" || strings.TrimSpace(scalars["description"]) == "" {
 				return false, fmt.Sprintf("Gate 2B violation: resulting %s has invalid YAML frontmatter", tf), ""
 			}
 		}

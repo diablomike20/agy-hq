@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -47,18 +46,10 @@ func withMonitorsLock(vaultDir string, fn func() error) error {
 }
 
 func loadStateUnlocked(vaultDir string) (State, error) {
-	raw, err := os.ReadFile(statePath(vaultDir))
+	st, err := store.ReadJSONOrDefault(statePath(vaultDir), func() State {
+		return State{SchemaVersion: StateSchemaVersion, Monitors: []Monitor{}}
+	})
 	if err != nil {
-		if os.IsNotExist(err) {
-			return State{SchemaVersion: StateSchemaVersion, Monitors: []Monitor{}}, nil
-		}
-		return State{}, err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return State{SchemaVersion: StateSchemaVersion, Monitors: []Monitor{}}, nil
-	}
-	var st State
-	if err := json.Unmarshal(raw, &st); err != nil {
 		return State{}, fmt.Errorf("monitors: corrupt state.json: %w", err)
 	}
 	if st.Monitors == nil {
@@ -73,11 +64,7 @@ func saveStateUnlocked(vaultDir string, st State) error {
 	if st.Monitors == nil {
 		st.Monitors = []Monitor{}
 	}
-	b, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	return store.WriteAtomic(statePath(vaultDir), append(b, '\n'), 0o600)
+	return store.WriteJSONAtomic(statePath(vaultDir), st, 0o600)
 }
 
 // LoadState returns a snapshot of <vault>/memory/monitors/state.json under RankMonitors = 31.

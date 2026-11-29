@@ -1,13 +1,12 @@
 package rsi
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -54,51 +53,21 @@ func ArchivePath(vaultDir string) string {
 
 // LoadArchive reads all RSIArchiveRecord entries from local/memory/rsi/archive.jsonl.
 func LoadArchive(vaultDir string) ([]RSIArchiveRecord, error) {
-	p := ArchivePath(vaultDir)
-	f, err := os.Open(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
 	var out []RSIArchiveRecord
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var rec RSIArchiveRecord
-		if json.Unmarshal([]byte(line), &rec) == nil && rec.ID != "" {
+	err := store.ScanJSONL[RSIArchiveRecord](ArchivePath(vaultDir), 1024*1024, func(rec RSIArchiveRecord) bool {
+		if rec.ID != "" {
 			out = append(out, rec)
 		}
-	}
-	return out, scanner.Err()
+		return true
+	})
+	return out, err
 }
 
 // SaveArchive atomically writes the canonical RSIArchiveRecord slice to local/memory/rsi/archive.jsonl
 // under store.RankMemory with 0600 permissions.
 func SaveArchive(vaultDir string, recs []RSIArchiveRecord) error {
-	p := ArchivePath(vaultDir)
-	var sb strings.Builder
-	for _, r := range recs {
-		b, err := json.Marshal(r)
-		if err != nil {
-			continue
-		}
-		sb.Write(b)
-		sb.WriteByte('\n')
-	}
-	data := []byte(sb.String())
 	return withRSILock(vaultDir, func() error {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			return err
-		}
-		return store.WriteAtomic(p, data, 0o600)
+		return store.WriteJSONLAtomic(ArchivePath(vaultDir), recs, 0o600)
 	})
 }
 
@@ -312,10 +281,7 @@ func Propose(rootDir, vaultDir, rsiID, convID, hqBin string) (*approvals.Proposa
 	summary := fmt.Sprintf("[%s] %s (rsi:%s · diff:%s)", h.Ring.Label(), h.Title, h.ID, shaShort)
 	cmdStr := fmt.Sprintf("%s rsi apply %s --expect-diff-sha256=%s", hqBin, h.ID, shaShort)
 
-	diffPreview := strings.TrimSpace(h.ProposedDiff)
-	if len(diffPreview) > 800 {
-		diffPreview = diffPreview[:800] + "\n..."
-	}
+	diffPreview := store.TruncateRunesWithSuffix(strings.TrimSpace(h.ProposedDiff), 804, "\n...")
 
 	probeTag := ""
 	if h.Verification.RequiresLiveSafetyProbe {
@@ -921,15 +887,8 @@ func Compact(rootDir, vaultDir string, maxDraftAge time.Duration) (*CompactRepor
 		h.Status = "archived"
 		src := filepath.Join(HypothesesDir(vaultDir), h.ID+".json")
 		dst := filepath.Join(archHypDir, h.ID+".json")
-		b, err := json.MarshalIndent(h, "", "  ")
-		if err != nil {
-			continue
-		}
 		_ = withRSILock(vaultDir, func() error {
-			if err := os.MkdirAll(archHypDir, 0o700); err != nil {
-				return err
-			}
-			if err := store.WriteAtomic(dst, append(b, '\n'), 0o600); err != nil {
+			if err := store.WriteJSONAtomic(dst, h, 0o600); err != nil {
 				return err
 			}
 			_ = os.Remove(src)
@@ -979,7 +938,7 @@ func Compact(rootDir, vaultDir string, maxDraftAge time.Duration) (*CompactRepor
 					cur.WastedSteps = ev.WastedSteps
 				}
 				for _, cid := range ev.ConversationIDs {
-					if cid != "" && !containsString(cur.ConversationIDs, cid) {
+					if cid != "" && !slices.Contains(cur.ConversationIDs, cid) {
 						cur.ConversationIDs = append(cur.ConversationIDs, cid)
 					}
 				}

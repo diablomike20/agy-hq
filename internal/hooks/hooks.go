@@ -10,6 +10,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/taint"
 )
 
@@ -345,15 +346,7 @@ func writePreToolDeny(w io.Writer, reason string) error {
 }
 
 func trimInlineRunes(s string, maxRunes int) string {
-	clean := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
-	runes := []rune(clean)
-	if len(runes) <= maxRunes {
-		return clean
-	}
-	if maxRunes <= 1 {
-		return string(runes[:maxRunes])
-	}
-	return string(runes[:maxRunes-1]) + "…"
+	return store.TruncateRunesWithSuffix(strings.Join(strings.Fields(strings.TrimSpace(s)), " "), maxRunes, "…")
 }
 
 func trimBytesPreservingLines(s string, maxBytes int) string {

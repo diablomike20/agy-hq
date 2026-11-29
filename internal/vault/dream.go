@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -90,13 +89,8 @@ func AdvanceDreamCursor(vaultDir, convID string, now time.Time) error {
 		LastCommittedAt: now.UTC().Format(time.RFC3339),
 		LastRunConvID:   strings.TrimSpace(convID),
 	}
-	b, err := json.MarshalIndent(cur, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
 	return withMemoryLock(vaultDir, func() error {
-		return store.WriteAtomic(dreamCursorPath(vaultDir), b, 0o600)
+		return store.WriteJSONAtomic(dreamCursorPath(vaultDir), cur, 0o600)
 	})
 }
 
@@ -115,10 +109,7 @@ func (p *DreamPlan) PrecheckLine() string {
 		p.PendingRSICount,
 		p.MemoryOverBudget,
 	)
-	if len(line) > 190 {
-		line = line[:187] + "..."
-	}
-	return line
+	return store.TruncateRunesWithSuffix(line, 190, "...")
 }
 
 type interventionLite struct {
@@ -275,8 +266,7 @@ func BuildDreamPlan(vaultDir string, opts DreamPlanOptions) (*DreamPlan, error) 
 	}
 
 	pendingArchiveDays := countHotJournalDaysOlderThan(vaultDir, now.AddDate(0, 0, -DefaultHotArchiveDays))
-	negConstraints := loadRecentRejectedConstraints(vaultDir, now.AddDate(0, 0, -30), 10)
-	pendingRSI := countPendingRSIWork(vaultDir, now)
+	negConstraints, pendingRSI := collectDreamConstraintsAndRSI(vaultDir, now.AddDate(0, 0, -30), now, 10)
 
 	hasDelta := len(salient) > 0 ||
 		audit.OverdueTTLFactCount > 0 ||
@@ -338,31 +328,18 @@ func scanInterventionsSince(vaultDir string, since time.Time, fn func(interventi
 	if !isRegularNonSymlinkFile(p) {
 		return
 	}
-	f, err := os.Open(p)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var rec interventionLite
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
-		}
+	_ = store.ScanJSONL[interventionLite](p, 1024*1024, func(rec interventionLite) bool {
 		if ts, ok := parseAnyTimestamp(rec.Timestamp); ok && ts.Before(since) {
-			continue
+			return true
 		}
 		fn(rec)
-	}
+		return true
+	})
 }
 
-func loadRecentRejectedConstraints(vaultDir string, since time.Time, maxItems int) []string {
+// collectDreamConstraintsAndRSI gathers recent rejected-proposal / RSI tombstones and counts
+// actionable pending RSI work in a single pass over archive.jsonl (lock-free).
+func collectDreamConstraintsAndRSI(vaultDir string, since, now time.Time, maxItems int) ([]string, int) {
 	var items []string
 	seen := make(map[string]bool)
 	scanInterventionsSince(vaultDir, since, func(rec interventionLite) {
@@ -383,92 +360,61 @@ func loadRecentRejectedConstraints(vaultDir string, since time.Time, maxItems in
 			items = append(items, entry)
 		}
 	})
-	// Also append recent RSI rejection/revert tombstones from memory/rsi/archive.jsonl (lock-free).
-	archivePath := filepath.Join(vaultDir, "memory", "rsi", "archive.jsonl")
-	if isRegularNonSymlinkFile(archivePath) {
-		if f, err := os.Open(archivePath); err == nil {
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-			for scanner.Scan() {
-				var rec struct {
-					Status          string `json:"status"`
-					Title           string `json:"title"`
-					AppliedAt       string `json:"appliedAt"`
-					RejectionReason string `json:"rejectionReason"`
-				}
-				if json.Unmarshal(scanner.Bytes(), &rec) != nil {
-					continue
-				}
-				st := strings.ToLower(strings.TrimSpace(rec.Status))
-				if st != "rejected" && st != "reverted" {
-					continue
-				}
-				if ts, ok := parseAnyTimestamp(rec.AppliedAt); ok && ts.Before(since) {
-					continue
-				}
-				title := strings.TrimSpace(rec.Title)
-				if title == "" {
-					continue
-				}
-				reasonSuffix := ""
-				if r := strings.TrimSpace(rec.RejectionReason); r != "" {
-					reasonSuffix = " (" + store.TruncateRunesWithSuffix(r, 60, "…") + ")"
-				}
-				entry := fmt.Sprintf("[rsi:%s] %s%s", st, store.TruncateRunesWithSuffix(title, 120, "…"), reasonSuffix)
-				key := strings.ToLower(entry)
-				if !seen[key] {
-					seen[key] = true
-					items = append(items, entry)
-				}
-			}
-			_ = f.Close()
+
+	pendingCount := 0
+	archPath := filepath.Join(vaultDir, "memory", "rsi", "archive.jsonl")
+	if isRegularNonSymlinkFile(archPath) {
+		type archiveRow struct {
+			Status          string `json:"status"`
+			Title           string `json:"title"`
+			AppliedAt       string `json:"appliedAt"`
+			RejectionReason string `json:"rejectionReason"`
+			HarmfulCount    int    `json:"harmfulCount"`
 		}
+		_ = store.ScanJSONL[archiveRow](archPath, 1024*1024, func(rec archiveRow) bool {
+			st := strings.ToLower(strings.TrimSpace(rec.Status))
+			if st == "canary" && rec.HarmfulCount >= 2 {
+				pendingCount++
+			}
+			if st != "rejected" && st != "reverted" {
+				return true
+			}
+			if ts, ok := parseAnyTimestamp(rec.AppliedAt); ok && ts.Before(since) {
+				return true
+			}
+			title := strings.TrimSpace(rec.Title)
+			if title == "" {
+				return true
+			}
+			reasonSuffix := ""
+			if r := strings.TrimSpace(rec.RejectionReason); r != "" {
+				reasonSuffix = " (" + store.TruncateRunesWithSuffix(r, 60, "…") + ")"
+			}
+			entry := fmt.Sprintf("[rsi:%s] %s%s", st, store.TruncateRunesWithSuffix(title, 120, "…"), reasonSuffix)
+			key := strings.ToLower(entry)
+			if !seen[key] {
+				seen[key] = true
+				items = append(items, entry)
+			}
+			return true
+		})
 	}
 	if len(items) > maxItems {
 		items = items[len(items)-maxItems:]
 	}
-	return items
-}
 
-// countPendingRSIWork scans memory/rsi/ lock-free for actionable RSI work that should wake
-// nightly sleep-consolidate even when there are no new journal turns:
-// (1) open user_correction observations, (2) canary regressions (harmfulCount >= 2),
-// (3) stale orphaned drafts (>7d old).
-func countPendingRSIWork(vaultDir string, now time.Time) int {
-	count := 0
 	obsPath := filepath.Join(vaultDir, "memory", "rsi", "observations.jsonl")
 	if isRegularNonSymlinkFile(obsPath) {
-		if f, err := os.Open(obsPath); err == nil {
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-			for scanner.Scan() {
-				var ev struct {
-					Status string `json:"status"`
-					Origin string `json:"origin"`
-				}
-				if json.Unmarshal(scanner.Bytes(), &ev) == nil && ev.Status == "open" && ev.Origin == "user_correction" {
-					count++
-				}
-			}
-			_ = f.Close()
+		type obsRow struct {
+			Status string `json:"status"`
+			Origin string `json:"origin"`
 		}
-	}
-	archPath := filepath.Join(vaultDir, "memory", "rsi", "archive.jsonl")
-	if isRegularNonSymlinkFile(archPath) {
-		if f, err := os.Open(archPath); err == nil {
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-			for scanner.Scan() {
-				var rec struct {
-					Status       string `json:"status"`
-					HarmfulCount int    `json:"harmfulCount"`
-				}
-				if json.Unmarshal(scanner.Bytes(), &rec) == nil && rec.Status == "canary" && rec.HarmfulCount >= 2 {
-					count++
-				}
+		_ = store.ScanJSONL[obsRow](obsPath, 1024*1024, func(ev obsRow) bool {
+			if ev.Status == "open" && ev.Origin == "user_correction" {
+				pendingCount++
 			}
-			_ = f.Close()
-		}
+			return true
+		})
 	}
 	hypDir := filepath.Join(vaultDir, "memory", "rsi", "hypotheses")
 	if entries, err := os.ReadDir(hypDir); err == nil {
@@ -487,10 +433,10 @@ func countPendingRSIWork(vaultDir string, now time.Time) int {
 			}
 			if json.Unmarshal(b, &h) == nil && h.Status == "draft" {
 				if ts, ok := parseAnyTimestamp(h.CreatedAt); ok && ts.Before(staleCutoff) {
-					count++
+					pendingCount++
 				}
 			}
 		}
 	}
-	return count
+	return items, pendingCount
 }

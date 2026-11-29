@@ -19,6 +19,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/version"
 	"github.com/zjshen14/agy-hq/internal/workspace"
+	"github.com/zjshen14/agy-hq/internal/yamlmini"
 )
 
 // HarnessCheckResult captures the pass/fail result of a single harness contract gate.
@@ -116,22 +117,17 @@ func checkGateH1Skills(rootDir string) (bool, string) {
 			return false, fmt.Sprintf("read %s: %v", rel, err)
 		}
 		content := string(rawBytes)
-		trimmed := strings.TrimSpace(content)
-		if !strings.HasPrefix(trimmed, "---\n") && !strings.HasPrefix(trimmed, "---\r\n") {
-			return false, fmt.Sprintf("%s is missing opening YAML frontmatter delimiter '---'", rel)
+		fm, _, hasFM := yamlmini.ExtractFrontmatter(strings.TrimSpace(content))
+		if !hasFM {
+			return false, fmt.Sprintf("%s is missing valid YAML frontmatter delimiters '---'", rel)
 		}
-		rest := trimmed[4:]
-		endIdx := strings.Index(rest, "\n---")
-		if endIdx < 0 {
-			return false, fmt.Sprintf("%s is missing closing YAML frontmatter delimiter '---'", rel)
-		}
-		fm := rest[:endIdx]
 		totalFrontmatterChars += len(fm)
+		scalars := yamlmini.ParseFrontmatterScalars(fm)
 
-		if !strings.Contains(fm, "name: "+expectedSlug) && !strings.Contains(fm, "name: \""+expectedSlug+"\"") {
+		if scalars["name"] != expectedSlug {
 			return false, fmt.Sprintf("%s frontmatter must declare `name: %s` matching its folder name", rel, expectedSlug)
 		}
-		if !strings.Contains(fm, "description:") {
+		if strings.TrimSpace(scalars["description"]) == "" {
 			return false, fmt.Sprintf("%s frontmatter is missing `description:`", rel)
 		}
 

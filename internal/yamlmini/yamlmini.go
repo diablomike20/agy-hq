@@ -304,3 +304,109 @@ func SplitTopLevelBlocks(content string) []Block {
 	flush()
 	return blocks
 }
+
+// ScanSection invokes fn for every non-empty, comment-stripped indented line inside the top-level `section:` block.
+func ScanSection(content, section string, fn func(indent int, clean string)) {
+	inSection := false
+	for _, rawLine := range Lines(content) {
+		clean := StripComment(rawLine)
+		if clean == "" {
+			continue
+		}
+		indent := LeadingIndent(rawLine)
+		if indent == 0 {
+			k, _, ok := SplitKV(clean)
+			inSection = ok && k == section
+			continue
+		}
+		if inSection {
+			fn(indent, clean)
+		}
+	}
+}
+
+// ExtractSectionStringList parses an inline (`key: [a, b]`) or indented block (`- a`) string list
+// under top-level `section:` -> `key:` (at indent == 2).
+func ExtractSectionStringList(content, section, key string) []string {
+	var out []string
+	inList := false
+	ScanSection(content, section, func(indent int, clean string) {
+		if indent == 2 {
+			k, v, ok := SplitKV(clean)
+			inList = ok && k == key
+			if inList && v != "" {
+				if items, isList := ParseInlineList(v); isList {
+					for _, item := range items {
+						if trimmed := strings.TrimSpace(item); trimmed != "" {
+							out = append(out, trimmed)
+						}
+					}
+					inList = false
+				}
+			}
+			return
+		}
+		if inList && indent >= 4 {
+			if rest, ok := TrimListItem(clean); ok {
+				if val := strings.TrimSpace(UnquoteScalar(rest)); val != "" {
+					out = append(out, val)
+				}
+			}
+		}
+	})
+	return out
+}
+
+// ExtractFrontmatter extracts a leading YAML `--- ... ---` frontmatter block and remaining body from Markdown.
+func ExtractFrontmatter(content string) (fm, body string, ok bool) {
+	lines := Lines(content)
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return "", content, false
+	}
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			return strings.Join(lines[1:i], "\n"), strings.Join(lines[i+1:], "\n"), true
+		}
+	}
+	return "", content, false
+}
+
+// ParseFrontmatterScalars parses top-level key/value scalars (including folded `>`/`>-` and literal `|`/`|-` block scalars)
+// from extracted YAML frontmatter text.
+func ParseFrontmatterScalars(fm string) map[string]string {
+	out := make(map[string]string)
+	lines := Lines(fm)
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
+		clean := StripComment(raw)
+		if clean == "" || LeadingIndent(raw) > 0 {
+			continue
+		}
+		k, rawVal, ok := SplitKV(clean)
+		if !ok {
+			continue
+		}
+		val := strings.TrimSpace(rawVal)
+		if val == ">" || val == ">-" || val == ">+" || val == "|" || val == "|-" || val == "|+" {
+			sep := " "
+			if strings.HasPrefix(val, "|") {
+				sep = "\n"
+			}
+			var parts []string
+			for j := i + 1; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == "" {
+					continue
+				}
+				if LeadingIndent(lines[j]) == 0 {
+					break
+				}
+				parts = append(parts, strings.TrimSpace(lines[j]))
+				i = j
+			}
+			out[k] = strings.TrimSpace(strings.Join(parts, sep))
+			continue
+		}
+		out[k] = UnquoteScalar(val)
+	}
+	return out
+}

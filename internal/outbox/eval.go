@@ -240,6 +240,7 @@ func LoadEvalFixturesFromFile(path string) ([]EvalFixture, error) {
 	defer f.Close()
 	var out []EvalFixture
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {

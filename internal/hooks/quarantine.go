@@ -19,6 +19,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/events"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/taint"
+	"github.com/zjshen14/agy-hq/internal/transcript"
 )
 
 var (
@@ -74,7 +75,7 @@ func readFirstUserInputContent(transcriptPath string) string {
 			continue
 		}
 		if step.Type == "USER_INPUT" && strings.TrimSpace(step.Content) != "" {
-			return cleanUserPrompt(step.Content)
+			return transcript.CleanUserPrompt(step.Content)
 		}
 	}
 	return ""

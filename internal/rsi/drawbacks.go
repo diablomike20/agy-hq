@@ -3,6 +3,7 @@ package rsi
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/zjshen14/agy-hq/internal/extension"
@@ -122,7 +123,7 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 					continue
 				}
 				for _, hfp := range h.SourceFingerprints {
-					if hfp != "" && containsString(rec.SourceFingerprints, hfp) {
+					if hfp != "" && slices.Contains(rec.SourceFingerprints, hfp) {
 						return false, fmt.Sprintf("Critic-1 drawback: source fingerprint %s matches rejected/reverted tombstone %s", hfp, rec.ID)
 					}
 				}

@@ -126,20 +126,12 @@ func initStateMaps(st *State) {
 }
 
 func loadStateUnlocked(vaultDir string) (State, error) {
-	var st State
-	initStateMaps(&st)
-	p := delegatesStatePath(vaultDir)
-	raw, err := os.ReadFile(p)
+	st, err := store.ReadJSONOrDefault(delegatesStatePath(vaultDir), func() State {
+		var s State
+		initStateMaps(&s)
+		return s
+	})
 	if err != nil {
-		if os.IsNotExist(err) {
-			return st, nil
-		}
-		return st, err
-	}
-	if strings.TrimSpace(string(raw)) == "" {
-		return st, nil
-	}
-	if err := json.Unmarshal(raw, &st); err != nil {
 		return st, fmt.Errorf("corrupt delegates_state.json: %w", err)
 	}
 	initStateMaps(&st)
@@ -152,15 +144,7 @@ func saveStateUnlocked(vaultDir string, st State, now time.Time) error {
 	}
 	st.SchemaVersion = StateSchemaVersion
 	st.UpdatedAt = now.UTC().Format(time.RFC3339)
-	p := delegatesStatePath(vaultDir)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
-	out, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	return store.WriteAtomic(p, append(out, '\n'), 0o600)
+	return store.WriteJSONAtomic(delegatesStatePath(vaultDir), st, 0o600)
 }
 
 // LoadState reads delegates_state.json safely (read-only snapshot).

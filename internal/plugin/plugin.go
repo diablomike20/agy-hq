@@ -445,14 +445,6 @@ func isHQPluginsEntryPath(rawPath, cleanSharedSlash string) bool {
 	return cleanSharedSlash != "" && filepath.ToSlash(filepath.Clean(rawPath)) == cleanSharedSlash
 }
 
-func writeJSONManifestAtomic(manifestPath string, v interface{}) error {
-	outBytes, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return store.WriteAtomic(manifestPath, append(outBytes, '\n'), 0o644)
-}
-
 // AttachProjectPlugin writes or updates `<projectDir>/.agents/plugins.json` so Antigravity loads
 // `agy-hq` strictly inside `projectDir` without installing globally into `~/.gemini/config/plugins/`.
 // If `<projectDir>/.agents/plugins/agy-hq/plugin.json` already exists (e.g., inside the `agy-hq` source checkout),
@@ -517,7 +509,7 @@ func AttachProjectPlugin(projectDir, sharedPluginsParent string) (string, error)
 			IncludeOnly: []string{PluginSlug},
 		})
 	}
-	if err := writeJSONManifestAtomic(manifestPath, cfg); err != nil {
+	if err := store.WriteJSONAtomic(manifestPath, cfg, 0o644); err != nil {
 		return "", err
 	}
 	return manifestPath, nil
@@ -562,7 +554,7 @@ func AttachProjectVaultSkills(projectDir, vaultDir string) (string, error) {
 	}
 
 	cfg.Entries = append(cfg.Entries, pluginsManifestEntry{Path: entryPath})
-	if err := writeJSONManifestAtomic(manifestPath, cfg); err != nil {
+	if err := store.WriteJSONAtomic(manifestPath, cfg, 0o644); err != nil {
 		return "", err
 	}
 	return manifestPath, nil
@@ -625,7 +617,7 @@ func DetachProjectPlugin(projectDir string) (bool, error) {
 		return true, nil
 	}
 	cfg.Entries = kept
-	if err := writeJSONManifestAtomic(manifestPath, cfg); err != nil {
+	if err := store.WriteJSONAtomic(manifestPath, cfg, 0o644); err != nil {
 		return false, err
 	}
 	return true, nil

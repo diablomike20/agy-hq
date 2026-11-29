@@ -6,12 +6,99 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/zjshen14/agy-hq/internal/store"
 )
 
 var (
 	reQuarantinedReadCmd = regexp.MustCompile(`^\s*(?:(?:\S+/)?hq)\s+(?:(?:gmail|gchat)\s+read-quarantined|watch\s+read|brief\s+format-quarantined)\b`)
 	reCreatedAtPrefix    = regexp.MustCompile(`^(?:Created At:\s*\S+\s*)?(?:Completed At:\s*\S+\s*)?`)
 )
+
+// TokenUsage captures nested token_usage fields emitted by some Antigravity transcript formats.
+type TokenUsage struct {
+	InputTokens     int64 `json:"input_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+	OutputTokens    int64 `json:"output_tokens"`
+}
+
+// RawToolCall captures one JSONL tool_calls entry from transcript.jsonl.
+type RawToolCall struct {
+	ID            string                 `json:"id"`
+	Name          string                 `json:"name"`
+	Args          map[string]interface{} `json:"args"`
+	ArgumentsJSON string                 `json:"arguments_json"`
+}
+
+// RawStep captures one decoded JSONL line from transcript.jsonl.
+type RawStep struct {
+	StepIndex       int           `json:"step_index"`
+	Type            string        `json:"type"`
+	Source          string        `json:"source"`
+	Status          string        `json:"status"`
+	CreatedAt       string        `json:"created_at"`
+	InputTokens     int64         `json:"input_tokens"`
+	CacheReadTokens int64         `json:"cache_read_tokens"`
+	OutputTokens    int64         `json:"output_tokens"`
+	TokenUsage      *TokenUsage   `json:"token_usage,omitempty"`
+	Content         string        `json:"content"`
+	ToolCalls       []RawToolCall `json:"tool_calls"`
+}
+
+// ParseStepTime parses RFC3339Nano / RFC3339 timestamps recorded on transcript steps.
+func ParseStepTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+// CleanUserPrompt strips Antigravity <USER_REQUEST> and <ADDITIONAL_METADATA> wrappers.
+func CleanUserPrompt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "<ADDITIONAL_METADATA>"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	s = strings.ReplaceAll(s, "<USER_REQUEST>", "")
+	s = strings.ReplaceAll(s, "</USER_REQUEST>", "")
+	return strings.TrimSpace(s)
+}
+
+// ScanRawSteps streams decoded RawStep records from transcriptPath.
+// Malformed JSON lines are skipped; returning false from fn stops scanning early.
+func ScanRawSteps(transcriptPath string, maxLineBytes int, fn func(lineIdx int, step RawStep) bool) error {
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if maxLineBytes <= 0 {
+		maxLineBytes = 4 * 1024 * 1024
+	}
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	lineIdx := 0
+	for scanner.Scan() {
+		var raw RawStep
+		if json.Unmarshal(scanner.Bytes(), &raw) != nil {
+			continue
+		}
+		if !fn(lineIdx, raw) {
+			break
+		}
+		lineIdx++
+	}
+	return scanner.Err()
+}
 
 // ToolCall represents a single tool invocation recorded on a PLANNER_RESPONSE transcript step.
 type ToolCall struct {
@@ -140,8 +227,8 @@ func FirstLineExcerpt(s string, maxLen int) string {
 	}
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " ")
 	s = strings.Join(strings.Fields(s), " ")
-	if runes := []rune(s); len(runes) > maxLen {
-		return string(runes[:maxLen]) + "..."
+	if maxLen > 0 && len([]rune(s)) > maxLen {
+		return store.TruncateRunesWithSuffix(s, maxLen+3, "...")
 	}
 	return s
 }
@@ -150,33 +237,11 @@ func FirstLineExcerpt(s string, maxLen int) string {
 // tool-result step 1:1 with its originating ToolCall from parallel PLANNER_RESPONSE batches,
 // and reporting whether any step invoked a quarantined reader.
 func ParseSteps(transcriptPath string, minStepIdx int) ([]Step, bool, error) {
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return nil, false, err
-	}
-	defer f.Close()
-
 	var steps []Step
 	var pendingCalls []ToolCall
 	tainted := false
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		var raw struct {
-			StepIndex int    `json:"step_index"`
-			Type      string `json:"type"`
-			Status    string `json:"status"`
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				Name string                 `json:"name"`
-				Args map[string]interface{} `json:"args"`
-			} `json:"tool_calls"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &raw) != nil {
-			continue
-		}
-
+	err := ScanRawSteps(transcriptPath, 2*1024*1024, func(_ int, raw RawStep) bool {
 		// Always detect quarantine commands across the full transcript so session taint is accurate
 		// even when minStepIdx > 0.
 		var calls []ToolCall
@@ -203,7 +268,7 @@ func ParseSteps(transcriptPath string, minStepIdx int) ([]Step, bool, error) {
 			if raw.Type != "PLANNER_RESPONSE" && raw.Type != "USER_INPUT" && len(pendingCalls) > 0 {
 				pendingCalls = pendingCalls[1:]
 			}
-			continue
+			return true
 		}
 
 		toolName := ""
@@ -255,6 +320,7 @@ func ParseSteps(transcriptPath string, minStepIdx int) ([]Step, bool, error) {
 			Transient: isTransient,
 			IsDenial:  isDenial,
 		})
-	}
-	return steps, tainted, scanner.Err()
+		return true
+	})
+	return steps, tainted, err
 }

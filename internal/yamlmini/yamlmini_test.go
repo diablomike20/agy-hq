@@ -2,6 +2,7 @@ package yamlmini
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -132,5 +133,32 @@ func TestSplitTopLevelBlocks(t *testing.T) {
 	}
 	if blocks[1].Key != "second" || blocks[1].Content != "second:\n  b: 2" {
 		t.Fatalf("block[1] = %#v", blocks[1])
+	}
+}
+
+func TestSectionListAndFrontmatterHelpers(t *testing.T) {
+	cfg := `
+monitors:
+  allowed_hosts:
+    - "api.example.com"
+    - 'status.example.org'
+attention:
+  priority_rules: ["urgent", "boss@example.com"]
+`
+	if got := ExtractSectionStringList(cfg, "monitors", "allowed_hosts"); !reflect.DeepEqual(got, []string{"api.example.com", "status.example.org"}) {
+		t.Fatalf("monitors list = %#v", got)
+	}
+	if got := ExtractSectionStringList(cfg, "attention", "priority_rules"); !reflect.DeepEqual(got, []string{"urgent", "boss@example.com"}) {
+		t.Fatalf("attention list = %#v", got)
+	}
+
+	md := "---\nname: demo-skill\ndescription: >-\n  First line\n  second line.\n---\n# Body\n"
+	fm, body, ok := ExtractFrontmatter(md)
+	if !ok || strings.TrimSpace(body) != "# Body" {
+		t.Fatalf("ExtractFrontmatter failed: ok=%v body=%q", ok, body)
+	}
+	scalars := ParseFrontmatterScalars(fm)
+	if scalars["name"] != "demo-skill" || scalars["description"] != "First line second line." {
+		t.Fatalf("ParseFrontmatterScalars = %#v", scalars)
 	}
 }

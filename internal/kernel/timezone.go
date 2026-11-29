@@ -2,7 +2,6 @@ package kernel
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -56,27 +55,12 @@ func LoadActiveTimezoneOverride(vaultDir string) (TimezoneOverride, bool, error)
 		return TimezoneOverride{}, false, nil
 	}
 	var ov TimezoneOverride
-	var found bool
 	err := store.With(context.Background(), store.RankTriggerCur, tzOverrideLockPath(vaultDir), func(_ context.Context) error {
-		raw, rErr := os.ReadFile(tzOverridePath(vaultDir))
-		if rErr != nil {
-			if os.IsNotExist(rErr) {
-				return nil
-			}
-			return rErr
-		}
-		if len(strings.TrimSpace(string(raw))) == 0 {
-			return nil
-		}
-		if uErr := json.Unmarshal(raw, &ov); uErr != nil {
-			return uErr
-		}
-		if strings.TrimSpace(ov.Timezone) != "" {
-			found = true
-		}
-		return nil
+		var rErr error
+		ov, rErr = store.ReadJSONOrDefault[TimezoneOverride](tzOverridePath(vaultDir), nil)
+		return rErr
 	})
-	return ov, found, err
+	return ov, strings.TrimSpace(ov.Timezone) != "", err
 }
 
 // SetActiveTimezoneOverride validates an IANA timezone (and optional until timestamp) and persists it atomically.
@@ -106,11 +90,7 @@ func SetActiveTimezoneOverride(vaultDir, tz, until, note string, now time.Time) 
 		SetByNote: strings.TrimSpace(note),
 	}
 	err := store.With(context.Background(), store.RankTriggerCur, tzOverrideLockPath(vaultDir), func(_ context.Context) error {
-		b, mErr := json.MarshalIndent(ov, "", "  ")
-		if mErr != nil {
-			return mErr
-		}
-		return store.WriteAtomic(tzOverridePath(vaultDir), append(b, '\n'), 0o600)
+		return store.WriteJSONAtomic(tzOverridePath(vaultDir), ov, 0o600)
 	})
 	return ov, err
 }

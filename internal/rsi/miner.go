@@ -1,7 +1,6 @@
 package rsi
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -89,52 +89,21 @@ func ObservationsPath(vaultDir string) string {
 
 // LoadObservations reads all FrictionEvent records from local/memory/rsi/observations.jsonl.
 func LoadObservations(vaultDir string) ([]FrictionEvent, error) {
-	p := ObservationsPath(vaultDir)
-	f, err := os.Open(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
 	var out []FrictionEvent
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var ev FrictionEvent
-		if err := json.Unmarshal([]byte(line), &ev); err == nil && ev.ID != "" {
+	err := store.ScanJSONL[FrictionEvent](ObservationsPath(vaultDir), 1024*1024, func(ev FrictionEvent) bool {
+		if ev.ID != "" {
 			out = append(out, ev)
 		}
-	}
-	return out, scanner.Err()
+		return true
+	})
+	return out, err
 }
 
 // SaveObservations atomically writes the canonical FrictionEvent slice to local/memory/rsi/observations.jsonl
 // under store.RankMemory with 0600 permissions.
 func SaveObservations(vaultDir string, events []FrictionEvent) error {
-	p := ObservationsPath(vaultDir)
-	var sb strings.Builder
-	for _, ev := range events {
-		b, err := json.Marshal(ev)
-		if err != nil {
-			continue
-		}
-		sb.Write(b)
-		sb.WriteByte('\n')
-	}
-	data := []byte(sb.String())
 	return withRSILock(vaultDir, func() error {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			return err
-		}
-		return store.WriteAtomic(p, data, 0o600)
+		return store.WriteJSONLAtomic(ObservationsPath(vaultDir), events, 0o600)
 	})
 }
 
@@ -163,8 +132,8 @@ func NormalizeForFingerprint(s string) string {
 	s = reNormTmpPath.ReplaceAllString(s, "<tmp>")
 	s = reNormLineNum.ReplaceAllString(s, ":<n>")
 	s = reNormMultiSpc.ReplaceAllString(strings.TrimSpace(s), " ")
-	if len(s) > 120 {
-		s = s[:120]
+	if runes := []rune(s); len(runes) > 120 {
+		s = string(runes[:120])
 	}
 	return strings.ToLower(s)
 }
@@ -454,7 +423,7 @@ func RecordCorrection(vaultDir, skillSlug, convID, summary, diagnosis string) (F
 			existing[i].Origin = "user_correction"
 			existing[i].TargetSubstrate = "ring2_skill_or_overlay"
 			existing[i].FailureClass = "content"
-			if convID != "" && !containsString(existing[i].ConversationIDs, convID) {
+			if convID != "" && !slices.Contains(existing[i].ConversationIDs, convID) {
 				existing[i].ConversationIDs = append(existing[i].ConversationIDs, convID)
 			}
 			if existing[i].Status == "ignored" {
@@ -548,7 +517,7 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 		toks := convTokens(convID)
 
 		if cur, ok := byFP[fp]; ok {
-			alreadyHasConv := convID != "" && containsString(cur.ConversationIDs, convID)
+			alreadyHasConv := convID != "" && slices.Contains(cur.ConversationIDs, convID)
 			if !alreadyHasConv && convID != "" {
 				cur.ConversationIDs = append(cur.ConversationIDs, convID)
 				cur.OccurrenceCount++
@@ -698,103 +667,91 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 	})
 
 	// 2. Scan local/memory/interventions.jsonl for explicit user feedback & substantive proposal rejections
-	interventionsFile := filepath.Join(vaultDir, "memory", "interventions.jsonl")
-	if f, err := os.Open(interventionsFile); err == nil {
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			var item struct {
-				Timestamp  string `json:"timestamp"`
-				Type       string `json:"type"`
-				Category   string `json:"category"`
-				Lesson     string `json:"lesson"`
-				Decision   string `json:"decision"`
-				Dismissed  bool   `json:"dismissed"`
-				ProposalID string `json:"proposalId"`
-				ActionType string `json:"actionType"`
-				Summary    string `json:"summary"`
-				Command    string `json:"command"`
-				Reason     string `json:"reason"`
-				Proposal   struct {
-					ID         string `json:"id"`
-					ActionType string `json:"actionType"`
-					Summary    string `json:"summary"`
-					Command    string `json:"command"`
-				} `json:"proposal"`
-			}
-			if json.Unmarshal([]byte(line), &item) != nil {
-				continue
-			}
-			if !cutoff.IsZero() && item.Timestamp != "" {
-				if ts, tErr := time.Parse(time.RFC3339, item.Timestamp); tErr == nil && ts.Before(cutoff) {
-					continue
-				}
-			}
-			if item.Type == "user_feedback" && (item.Summary != "" || item.Lesson != "") {
-				skill := inferSkillOrPkg(item.Category+" "+item.Summary+" "+item.Lesson, nil, vaultSkills)
-				upsert(
-					FrictionUserIntervention,
-					FaultWorkerACIOrSkill,
-					skill,
-					"user_feedback",
-					item.Category,
-					item.Summary,
-					item.Lesson,
-					"user_correction",
-					2,
-					"feedback-"+item.Timestamp,
-					"",
-					"",
-					item.Timestamp,
-					false,
-				)
-				continue
-			}
-			if item.Dismissed {
-				continue
-			}
-			propID := item.ProposalID
-			actType := item.ActionType
-			summary := item.Summary
-			cmd := item.Command
-			if propID == "" && item.Proposal.ID != "" {
-				propID = item.Proposal.ID
-				actType = item.Proposal.ActionType
-				summary = item.Proposal.Summary
-				cmd = item.Proposal.Command
-			}
-			reasonTrim := strings.TrimSpace(item.Reason)
-			lowerReason := strings.ToLower(reasonTrim)
-			if lowerReason == "" || strings.Contains(lowerReason, "dismiss") || strings.Contains(lowerReason, "expired") || strings.Contains(lowerReason, "cleanup") {
-				// Skip housekeeping/empty-reason rejections so stale queue cleanup does not pollute RSI observations.
-				continue
-			}
-			if propID != "" && item.Decision == "rejected" {
-				skill := inferSkillOrPkg(actType+" "+cmd+" "+summary, nil, vaultSkills)
-				upsert(
-					FrictionUserIntervention,
-					FaultWorkerACIOrSkill,
-					skill,
-					"hq_propose",
-					cmd,
-					fmt.Sprintf("Rejected proposal (%s): %s", actType, reasonTrim),
-					fmt.Sprintf("Honor user rejection feedback: %s", reasonTrim),
-					"auto_mined",
-					2,
-					propID,
-					"",
-					"",
-					item.Timestamp,
-					false,
-				)
+	type interventionItem struct {
+		Timestamp  string `json:"timestamp"`
+		Type       string `json:"type"`
+		Category   string `json:"category"`
+		Lesson     string `json:"lesson"`
+		Decision   string `json:"decision"`
+		Dismissed  bool   `json:"dismissed"`
+		ProposalID string `json:"proposalId"`
+		ActionType string `json:"actionType"`
+		Summary    string `json:"summary"`
+		Command    string `json:"command"`
+		Reason     string `json:"reason"`
+		Proposal   struct {
+			ID         string `json:"id"`
+			ActionType string `json:"actionType"`
+			Summary    string `json:"summary"`
+			Command    string `json:"command"`
+		} `json:"proposal"`
+	}
+	_ = store.ScanJSONL[interventionItem](filepath.Join(vaultDir, "memory", "interventions.jsonl"), 1024*1024, func(item interventionItem) bool {
+		if !cutoff.IsZero() && item.Timestamp != "" {
+			if ts, tErr := time.Parse(time.RFC3339, item.Timestamp); tErr == nil && ts.Before(cutoff) {
+				return true
 			}
 		}
-		_ = f.Close()
-	}
+		if item.Type == "user_feedback" && (item.Summary != "" || item.Lesson != "") {
+			skill := inferSkillOrPkg(item.Category+" "+item.Summary+" "+item.Lesson, nil, vaultSkills)
+			upsert(
+				FrictionUserIntervention,
+				FaultWorkerACIOrSkill,
+				skill,
+				"user_feedback",
+				item.Category,
+				item.Summary,
+				item.Lesson,
+				"user_correction",
+				2,
+				"feedback-"+item.Timestamp,
+				"",
+				"",
+				item.Timestamp,
+				false,
+			)
+			return true
+		}
+		if item.Dismissed {
+			return true
+		}
+		propID := item.ProposalID
+		actType := item.ActionType
+		summary := item.Summary
+		cmd := item.Command
+		if propID == "" && item.Proposal.ID != "" {
+			propID = item.Proposal.ID
+			actType = item.Proposal.ActionType
+			summary = item.Proposal.Summary
+			cmd = item.Proposal.Command
+		}
+		reasonTrim := strings.TrimSpace(item.Reason)
+		lowerReason := strings.ToLower(reasonTrim)
+		if lowerReason == "" || strings.Contains(lowerReason, "dismiss") || strings.Contains(lowerReason, "expired") || strings.Contains(lowerReason, "cleanup") {
+			// Skip housekeeping/empty-reason rejections so stale queue cleanup does not pollute RSI observations.
+			return true
+		}
+		if propID != "" && item.Decision == "rejected" {
+			skill := inferSkillOrPkg(actType+" "+cmd+" "+summary, nil, vaultSkills)
+			upsert(
+				FrictionUserIntervention,
+				FaultWorkerACIOrSkill,
+				skill,
+				"hq_propose",
+				cmd,
+				fmt.Sprintf("Rejected proposal (%s): %s", actType, reasonTrim),
+				fmt.Sprintf("Honor user rejection feedback: %s", reasonTrim),
+				"auto_mined",
+				2,
+				propID,
+				"",
+				"",
+				item.Timestamp,
+				false,
+			)
+		}
+		return true
+	})
 
 	// 3. Scan local/private/{gmail,gchat}/drafts/*.json for PRELUDE implicit draft edits
 	for _, channel := range []string{"gmail", "gchat"} {
@@ -986,15 +943,6 @@ func (s *skillWindowStats) meanTokens() float64 {
 		return 0
 	}
 	return float64(s.TotalTokens) / float64(s.TokenSamples)
-}
-
-func containsString(list []string, target string) bool {
-	for _, item := range list {
-		if item == target {
-			return true
-		}
-	}
-	return false
 }
 
 func summarizeDraftEditDiff(before, after string) string {

@@ -2,7 +2,6 @@ package extension
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -144,23 +143,13 @@ func emptyVaultState() VaultState {
 }
 
 func loadStateUnlocked(vaultDir string) (VaultState, error) {
-	st := emptyVaultState()
 	if strings.TrimSpace(vaultDir) == "" {
-		return st, nil
+		return emptyVaultState(), nil
 	}
 	p := stateFilePath(vaultDir)
-	data, err := os.ReadFile(p)
+	st, err := store.ReadJSONOrDefault(p, emptyVaultState)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return st, nil
-		}
-		return st, err
-	}
-	if strings.TrimSpace(string(data)) == "" {
-		return st, nil
-	}
-	if err := json.Unmarshal(data, &st); err != nil {
-		return st, fmt.Errorf("parse %s: %w", p, err)
+		return emptyVaultState(), fmt.Errorf("parse %s: %w", p, err)
 	}
 	if st.SchemaVersion == 0 {
 		st.SchemaVersion = VaultExtensionsSchemaVersion
@@ -206,11 +195,7 @@ func UpdateVaultState(ctx context.Context, vaultDir string, fn func(*VaultState)
 		}
 		st.SchemaVersion = VaultExtensionsSchemaVersion
 		st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		out, err := json.MarshalIndent(st, "", "  ")
-		if err != nil {
-			return err
-		}
-		return store.WriteAtomic(stateFilePath(vaultDir), append(out, '\n'), 0o600)
+		return store.WriteJSONAtomic(stateFilePath(vaultDir), st, 0o600)
 	})
 }
 

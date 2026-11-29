@@ -853,10 +853,7 @@ func printTaskBoardLine(t kernel.ActiveTask, now time.Time) {
 	if convShort == "" {
 		convShort = "pending "
 	}
-	summary := strings.Join(strings.Fields(t.LastSummary), " ")
-	if len(summary) > 90 {
-		summary = summary[:87] + "..."
-	}
+	summary := truncateDisplay(strings.Join(strings.Fields(t.LastSummary), " "), 90)
 	fmt.Printf("  %s  %-6s  %-28s  (%s · %-8s)%s\n", badge, age, t.TaskSlug, t.EffectiveKind(), convShort, pinMark)
 	fmt.Printf("                Title:   %s\n", cleanTitle)
 	if summary != "" {

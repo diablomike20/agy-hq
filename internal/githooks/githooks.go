@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/zjshen14/agy-hq/internal/store"
 )
 
 const preCommitScript = `#!/bin/sh
@@ -70,21 +72,7 @@ fi
 `
 
 func sanitizedGitEnv() []string {
-	raw := os.Environ()
-	out := make([]string, 0, len(raw))
-	for _, kv := range raw {
-		if strings.HasPrefix(kv, "GIT_DIR=") ||
-			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(kv, "GIT_INDEX_FILE=") ||
-			strings.HasPrefix(kv, "GIT_OBJECT_DIRECTORY=") ||
-			strings.HasPrefix(kv, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") ||
-			strings.HasPrefix(kv, "GIT_COMMON_DIR=") ||
-			strings.HasPrefix(kv, "GIT_PREFIX=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
+	return store.SanitizedGitEnv()
 }
 
 func resolveGitHooksDir(rootDir string) string {

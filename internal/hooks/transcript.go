@@ -1,7 +1,6 @@
 package hooks
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/transcript"
 	"github.com/zjshen14/agy-hq/internal/vault"
 )
@@ -32,20 +32,6 @@ type scheduleTimerCall struct {
 type pendingTimerMeta struct {
 	condition string
 	deadline  time.Time
-}
-
-func parseTranscriptStepTime(raw string) time.Time {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return time.Time{}
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return ts
-	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
-		return ts
-	}
-	return time.Time{}
 }
 
 func parseScheduleDurationSeconds(raw interface{}) time.Duration {
@@ -100,22 +86,6 @@ func parseTimerDescriptionDuration(raw string) time.Duration {
 	return 0
 }
 
-func isReadOnlyFileViewerOutput(content string, lastPlannerHadTools bool, lastPlannerHadRunCommand bool) bool {
-	return transcript.IsReadOnlyFileViewerOutput(content, lastPlannerHadTools, lastPlannerHadRunCommand)
-}
-
-func isPreToolDenialStep(status, content string) bool {
-	return transcript.IsPreToolDenialStep(status, content)
-}
-
-func isTranscriptStepErrorWithContext(status, content string, lastPlannerHadTools bool, lastPlannerHadRunCommand bool) bool {
-	return transcript.IsStepError(status, content, lastPlannerHadTools, lastPlannerHadRunCommand)
-}
-
-func isTransientExternalError(content string) bool {
-	return transcript.IsTransientExternalError(content)
-}
-
 type transcriptTurnMetrics struct {
 	ToolsUsed                 []string
 	FilesModified             []string
@@ -140,11 +110,6 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 	if transcriptPath == "" {
 		return tm, obs.TurnMetrics{}
 	}
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return tm, obs.TurnMetrics{}
-	}
-	defer f.Close()
 
 	toolSet := make(map[string]bool)
 	fileSet := make(map[string]bool)
@@ -154,10 +119,6 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 	var queuedScheduleTimers []scheduleTimerCall
 	var maxStepTime time.Time
 
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
-
 	obsAcc := obs.NewTurnSliceScanner(stepStartIdx)
 	lastPlannerHadTools := false
 	lastPlannerHadRunCommand := false
@@ -165,27 +126,12 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 	lastPlannerHadManageTaskList := false
 	lastPlannerHadManageTaskStatus := false
 
-	for scanner.Scan() {
-		rawLine := scanner.Bytes()
-		obsAcc.ObserveLine(rawLine)
-		var step struct {
-			Type      string `json:"type"`
-			Source    string `json:"source"`
-			Status    string `json:"status"`
-			Content   string `json:"content"`
-			CreatedAt string `json:"created_at"`
-			ToolCalls []struct {
-				Name string                 `json:"name"`
-				Args map[string]interface{} `json:"args"`
-			} `json:"tool_calls"`
-		}
-		if err := json.Unmarshal(rawLine, &step); err != nil {
-			continue
-		}
+	if err := transcript.ScanRawSteps(transcriptPath, 4*1024*1024, func(_ int, step transcript.RawStep) bool {
+		obsAcc.ObserveStep(step)
 		curIdx := tm.StepCount
 		tm.StepCount++
 		inCurrentTurn := curIdx >= stepStartIdx
-		stepTime := parseTranscriptStepTime(step.CreatedAt)
+		stepTime := transcript.ParseStepTime(step.CreatedAt)
 		if !stepTime.IsZero() && stepTime.After(maxStepTime) {
 			maxStepTime = stepTime
 		}
@@ -193,16 +139,16 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 			tm.CurrentTurnStartedAt = stepTime
 		}
 
-		if isTranscriptStepErrorWithContext(step.Status, step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) {
+		if transcript.IsStepError(step.Status, step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) {
 			tm.ToolErrorCount++
 			if inCurrentTurn {
 				tm.TurnErrorCount++
-				if isTransientExternalError(step.Content) {
+				if transcript.IsTransientExternalError(step.Content) {
 					tm.TransientErrors++
 				}
 			}
 		}
-		if inCurrentTurn && !isReadOnlyFileViewerOutput(step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) && isPreToolDenialStep(step.Status, step.Content) {
+		if inCurrentTurn && !transcript.IsReadOnlyFileViewerOutput(step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) && transcript.IsPreToolDenialStep(step.Status, step.Content) {
 			tm.PreToolDenials++
 		}
 		if step.Type == "GENERIC" {
@@ -226,7 +172,7 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 				}
 			}
 			if !isTerminalGeneric &&
-				!isReadOnlyFileViewerOutput(step.Content, lastPlannerHadTools, lastPlannerHadRunCommand || lastPlannerHadSchedule) &&
+				!transcript.IsReadOnlyFileViewerOutput(step.Content, lastPlannerHadTools, lastPlannerHadRunCommand || lastPlannerHadSchedule) &&
 				!strings.HasPrefix(step.Content, "Command output:") &&
 				!strings.Contains(step.Content, "\nCommand output:\n") &&
 				!strings.Contains(step.Content, "\nTask Description: Cron:") {
@@ -287,7 +233,7 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 		}
 		if step.Type == "USER_INPUT" && strings.TrimSpace(step.Content) != "" {
 			if tm.FirstUserPromptRaw == "" {
-				if firstCleaned := cleanUserPrompt(step.Content); firstCleaned != "" {
+				if firstCleaned := transcript.CleanUserPrompt(step.Content); firstCleaned != "" {
 					tm.FirstUserPromptRaw = firstCleaned
 				}
 			}
@@ -302,16 +248,9 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 			if strings.TrimSpace(step.Content) != "" {
 				full := strings.TrimSpace(step.Content)
 				if inCurrentTurn {
-					if runes := []rune(full); len(runes) > 8000 {
-						tm.CurrentTurnFullResponse = string(runes[:7997]) + "..."
-					} else {
-						tm.CurrentTurnFullResponse = full
-					}
+					tm.CurrentTurnFullResponse = store.TruncateRunesWithSuffix(full, 8000, "...")
 				}
-				tm.LastResponse = full
-				if runes := []rune(tm.LastResponse); len(runes) > 500 {
-					tm.LastResponse = string(runes[:500]) + "..."
-				}
+				tm.LastResponse = store.TruncateRunesWithSuffix(full, 503, "...")
 			}
 			lastPlannerHadTools = len(step.ToolCalls) > 0
 			lastPlannerHadRunCommand = false
@@ -384,15 +323,15 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 					msg := strings.Trim(strings.TrimSpace(rawMsg), "\"")
 					if msg != "" {
 						if strings.TrimSpace(tm.LastResponse) == "" || len(tm.LastResponse) < 20 {
-							tm.LastResponse = msg
-							if runes := []rune(tm.LastResponse); len(runes) > 500 {
-								tm.LastResponse = string(runes[:500]) + "..."
-							}
+							tm.LastResponse = store.TruncateRunesWithSuffix(msg, 503, "...")
 						}
 					}
 				}
 			}
 		}
+		return true
+	}); err != nil {
+		return tm, obs.TurnMetrics{}
 	}
 
 	// One-shot schedule timers whose deadline has already elapsed well before the latest recorded
@@ -420,16 +359,6 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 	}
 	sort.Strings(tm.TurnFilesModified)
 	return tm, obsAcc.Finish()
-}
-
-func cleanUserPrompt(raw string) string {
-	s := strings.TrimSpace(raw)
-	if idx := strings.Index(s, "<ADDITIONAL_METADATA>"); idx >= 0 {
-		s = strings.TrimSpace(s[:idx])
-	}
-	s = strings.TrimPrefix(s, "<USER_REQUEST>")
-	s = strings.TrimSuffix(s, "</USER_REQUEST>")
-	return strings.TrimSpace(s)
 }
 
 // VerifyTranscript resolves a conversation ID, journal JSON file path, or raw transcript.jsonl path
@@ -514,12 +443,6 @@ func VerifyTranscript(target string, vaultDir string) (*TranscriptVerificationDi
 		return nil, fmt.Errorf("could not resolve transcriptPath for %q", target)
 	}
 
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return nil, fmt.Errorf("open transcript %s: %w", transcriptPath, err)
-	}
-	defer f.Close()
-
 	digest := &TranscriptVerificationDigest{
 		ConversationID: convID,
 		TranscriptPath: transcriptPath,
@@ -530,49 +453,25 @@ func VerifyTranscript(target string, vaultDir string) (*TranscriptVerificationDi
 	var fileOrder []string
 	fileSeen := make(map[string]bool)
 
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
-
 	lastPlannerHadTools := false
 	lastPlannerHadRunCommand := false
 
-	for scanner.Scan() {
-		var step struct {
-			StepIndex int    `json:"step_index"`
-			Type      string `json:"type"`
-			Status    string `json:"status"`
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				Name string                 `json:"name"`
-				Args map[string]interface{} `json:"args"`
-			} `json:"tool_calls"`
-		}
-		if err := json.Unmarshal(scanner.Bytes(), &step); err != nil {
-			continue
-		}
+	if err := transcript.ScanRawSteps(transcriptPath, 4*1024*1024, func(_ int, step transcript.RawStep) bool {
 		digest.TotalSteps++
 
 		if step.Type == "USER_INPUT" && strings.TrimSpace(step.Content) != "" {
-			cleaned := cleanUserPrompt(step.Content)
-			if runes := []rune(cleaned); len(runes) > 300 {
-				cleaned = string(runes[:300]) + "..."
-			}
-			if cleaned != "" {
+			if cleaned := store.TruncateRunesWithSuffix(transcript.CleanUserPrompt(step.Content), 303, "..."); cleaned != "" {
 				digest.UserInputs = append(digest.UserInputs, cleaned)
 			}
 		}
 
-		if isTranscriptStepErrorWithContext(step.Status, step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) {
+		if transcript.IsStepError(step.Status, step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) {
 			digest.ToolErrorCount++
 			errSummary := strings.TrimSpace(step.Content)
 			if idx := strings.Index(errSummary, "Command exited with code "); idx >= 0 {
 				errSummary = strings.TrimSpace(errSummary[idx:])
 			}
-			errSummary = strings.ReplaceAll(errSummary, "\n", " ")
-			if runes := []rune(errSummary); len(runes) > 240 {
-				errSummary = string(runes[:240]) + "..."
-			}
+			errSummary = store.TruncateRunesWithSuffix(strings.ReplaceAll(errSummary, "\n", " "), 243, "...")
 			digest.Errors = append(digest.Errors, TranscriptStepError{
 				StepIndex: step.StepIndex,
 				Type:      step.Type,
@@ -581,12 +480,8 @@ func VerifyTranscript(target string, vaultDir string) (*TranscriptVerificationDi
 		}
 
 		if step.Type == "PLANNER_RESPONSE" {
-			if strings.TrimSpace(step.Content) != "" {
-				resp := strings.TrimSpace(step.Content)
-				if runes := []rune(resp); len(runes) > 600 {
-					resp = string(runes[:600]) + "..."
-				}
-				digest.FinalResponse = resp
+			if resp := strings.TrimSpace(step.Content); resp != "" {
+				digest.FinalResponse = store.TruncateRunesWithSuffix(resp, 603, "...")
 			}
 			lastPlannerHadTools = len(step.ToolCalls) > 0
 			lastPlannerHadRunCommand = false
@@ -608,14 +503,13 @@ func VerifyTranscript(target string, vaultDir string) (*TranscriptVerificationDi
 			}
 			if tc.Name == "run_command" {
 				if cmdStr, ok := tc.Args["CommandLine"].(string); ok && strings.TrimSpace(cmdStr) != "" {
-					c := strings.TrimSpace(cmdStr)
-					if runes := []rune(c); len(runes) > 160 {
-						c = string(runes[:160]) + "..."
-					}
-					digest.CommandsExecuted = append(digest.CommandsExecuted, c)
+					digest.CommandsExecuted = append(digest.CommandsExecuted, store.TruncateRunesWithSuffix(strings.TrimSpace(cmdStr), 163, "..."))
 				}
 			}
 		}
+		return true
+	}); err != nil {
+		return nil, fmt.Errorf("open transcript %s: %w", transcriptPath, err)
 	}
 
 	digest.ToolsUsed = toolOrder

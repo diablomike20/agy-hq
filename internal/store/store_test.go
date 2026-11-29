@@ -167,3 +167,61 @@ func TestWriteJSONAtomicAndReadJSONFile(t *testing.T) {
 		t.Fatal("expected error for corrupt JSON")
 	}
 }
+
+func TestReadJSONOrDefaultAndJSONLHelpers(t *testing.T) {
+	type rec struct {
+		ID   string   `json:"id"`
+		Tags []string `json:"tags,omitempty"`
+	}
+	dir := t.TempDir()
+	jPath := filepath.Join(dir, "state.json")
+
+	def := func() rec { return rec{ID: "default"} }
+	got, err := ReadJSONOrDefault(jPath, def)
+	if err != nil || got.ID != "default" {
+		t.Fatalf("missing file: got %+v, err=%v", got, err)
+	}
+	if err := os.WriteFile(jPath, []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ReadJSONOrDefault(jPath, def)
+	if err != nil || got.ID != "default" {
+		t.Fatalf("blank file: got %+v, err=%v", got, err)
+	}
+
+	jlPath := filepath.Join(dir, "items.jsonl")
+	items, err := ReadJSONL[rec](jlPath)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("missing jsonl: got %+v, err=%v", items, err)
+	}
+	want := []rec{{ID: "a"}, {ID: "b", Tags: []string{"x"}}}
+	if err := WriteJSONLAtomic(jlPath, want, 0o600); err != nil {
+		t.Fatalf("WriteJSONLAtomic: %v", err)
+	}
+	gotList, err := ReadJSONL[rec](jlPath)
+	if err != nil || len(gotList) != 2 || gotList[0].ID != "a" || gotList[1].ID != "b" {
+		t.Fatalf("ReadJSONL: got %+v, err=%v", gotList, err)
+	}
+	var firstOnly []rec
+	if err := ScanJSONL[rec](jlPath, 0, func(r rec) bool {
+		firstOnly = append(firstOnly, r)
+		return false
+	}); err != nil || len(firstOnly) != 1 {
+		t.Fatalf("ScanJSONL early stop: got %+v, err=%v", firstOnly, err)
+	}
+
+	t.Setenv("GIT_DIR", "/tmp/fake-git")
+	env := SanitizedGitEnv("GIT_TERMINAL_PROMPT=0")
+	hasPrompt := false
+	for _, kv := range env {
+		if kv == "GIT_DIR=/tmp/fake-git" {
+			t.Fatalf("expected GIT_DIR stripped from SanitizedGitEnv")
+		}
+		if kv == "GIT_TERMINAL_PROMPT=0" {
+			hasPrompt = true
+		}
+	}
+	if !hasPrompt {
+		t.Fatalf("expected extra env var preserved")
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/approvals"
 	"github.com/zjshen14/agy-hq/internal/extension"
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/vault"
 )
 
@@ -127,13 +128,11 @@ func MigrateOverlays(rootDir, vaultDir string) (*OverlayMigrationReport, error) 
 							ModelScope: r.ModelScope,
 						})
 						if aErr == nil {
-							if err := os.MkdirAll(filepath.Dir(absTgt), 0o755); err == nil {
-								if err := os.WriteFile(absTgt, []byte(afterTgt), 0o644); err == nil {
-									rep.ExtractedRules++
-									if !seenTargets[relTgt] {
-										seenTargets[relTgt] = true
-										rep.UpdatedTargets = append(rep.UpdatedTargets, relTgt)
-									}
+							if err := store.WriteAtomic(absTgt, []byte(afterTgt), 0o644); err == nil {
+								rep.ExtractedRules++
+								if !seenTargets[relTgt] {
+									seenTargets[relTgt] = true
+									rep.UpdatedTargets = append(rep.UpdatedTargets, relTgt)
 								}
 							}
 						}
@@ -156,7 +155,7 @@ func MigrateOverlays(rootDir, vaultDir string) (*OverlayMigrationReport, error) 
 				updatedContent = strings.ReplaceAll(updatedContent, "## Learned Operational Rules (RSI Managed)", "")
 			}
 			updatedContent = strings.TrimRight(updatedContent, " \t\n") + "\n"
-			if err := os.WriteFile(absSkill, []byte(updatedContent), 0o644); err == nil {
+			if err := store.WriteAtomic(absSkill, []byte(updatedContent), 0o644); err == nil {
 				rep.CleanedFiles = append(rep.CleanedFiles, relSkill)
 			}
 		}
@@ -316,7 +315,7 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 		afterContent += "\n" + cleanProse
 	}
 	afterContent += "\n"
-	if err := os.WriteFile(wtTarget, []byte(afterContent), 0o644); err != nil {
+	if err := store.WriteAtomic(wtTarget, []byte(afterContent), 0o644); err != nil {
 		return nil, nil, fmt.Errorf("write upstream worktree file %s: %w", wtTarget, err)
 	}
 
@@ -359,10 +358,7 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 	cmdStr := fmt.Sprintf("git push -u origin %s && gh pr create --title %q --body %q", branch, prTitle, prBody)
 	summary := fmt.Sprintf("[Tier 2 Upstream RSI] Push %s & open PR for %s (%s)", branch, relUpstream, ruleID)
 
-	diffPreview := strings.TrimSpace(diff)
-	if len(diffPreview) > 800 {
-		diffPreview = diffPreview[:800] + "\n..."
-	}
+	diffPreview := store.TruncateRunesWithSuffix(strings.TrimSpace(diff), 804, "\n...")
 	prop, err := approvals.CreateWithMetadata(vaultDir, "pr_create", summary, cmdStr, wtDir, convID, map[string]string{
 		"rsiId":                hyp.ID,
 		"tier":                 "upstream",

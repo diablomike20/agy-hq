@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -392,4 +393,104 @@ func ReadJSONFile[T any](path string) (T, error) {
 		return out, err
 	}
 	return out, nil
+}
+
+// ReadJSONOrDefault reads path into the value initialized by def (if non-nil).
+// Missing or whitespace-only files return def() with a nil error.
+func ReadJSONOrDefault[T any](path string, def func() T) (T, error) {
+	var out T
+	if def != nil {
+		out = def()
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return out, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// ScanJSONL streams a JSONL file line by line, skipping blank or malformed lines.
+// Missing files return nil. Returning false from fn stops scanning early.
+func ScanJSONL[T any](path string, maxLineBytes int, fn func(T) bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	if maxLineBytes <= 0 {
+		maxLineBytes = 1024 * 1024
+	}
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var item T
+		if json.Unmarshal(line, &item) != nil {
+			continue
+		}
+		if !fn(item) {
+			break
+		}
+	}
+	return scanner.Err()
+}
+
+// ReadJSONL loads all valid JSONL records from path (missing file returns nil, nil).
+func ReadJSONL[T any](path string) ([]T, error) {
+	var items []T
+	err := ScanJSONL[T](path, 1024*1024, func(item T) bool {
+		items = append(items, item)
+		return true
+	})
+	return items, err
+}
+
+// WriteJSONLAtomic encodes items as newline-delimited JSON and writes them atomically via WriteAtomic.
+func WriteJSONLAtomic[T any](path string, items []T, perm os.FileMode) error {
+	var buf bytes.Buffer
+	for _, item := range items {
+		b, err := json.Marshal(item)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	return WriteAtomic(path, buf.Bytes(), perm)
+}
+
+// SanitizedGitEnv returns os.Environ() with git repository override variables stripped
+// so subprocess git commands inside worktrees or hooks cannot inherit hook-injected GIT_DIR/GIT_INDEX_FILE.
+func SanitizedGitEnv(extra ...string) []string {
+	raw := os.Environ()
+	out := make([]string, 0, len(raw)+len(extra))
+	for _, kv := range raw {
+		if strings.HasPrefix(kv, "GIT_DIR=") ||
+			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
+			strings.HasPrefix(kv, "GIT_INDEX_FILE=") ||
+			strings.HasPrefix(kv, "GIT_OBJECT_DIRECTORY=") ||
+			strings.HasPrefix(kv, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") ||
+			strings.HasPrefix(kv, "GIT_COMMON_DIR=") ||
+			strings.HasPrefix(kv, "GIT_PREFIX=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, extra...)
+	return out
 }

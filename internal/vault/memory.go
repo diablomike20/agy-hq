@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -314,21 +315,7 @@ func LoadFactsStateAt(vaultDir string, now time.Time) (active []Fact, expired []
 // writeCanonicalFactsLocked atomically rewrites local/memory/facts.jsonl with 0600 permissions.
 // Caller must hold store.RankMemory.
 func writeCanonicalFactsLocked(vaultDir string, all []Fact) error {
-	memDir := filepath.Join(vaultDir, "memory")
-	if err := os.MkdirAll(memDir, 0o700); err != nil {
-		return err
-	}
-	factsPath := filepath.Join(memDir, "facts.jsonl")
-	var sb strings.Builder
-	for _, f := range all {
-		b, err := json.Marshal(f)
-		if err != nil {
-			continue
-		}
-		sb.Write(b)
-		sb.WriteByte('\n')
-	}
-	return store.WriteAtomic(factsPath, []byte(sb.String()), 0o600)
+	return store.WriteJSONLAtomic(filepath.Join(vaultDir, "memory", "facts.jsonl"), all, 0o600)
 }
 
 // CompactFacts deduplicates local/memory/facts.jsonl by Fact.ID and materializes ValidTo
@@ -456,11 +443,8 @@ func AddFactWithOptions(vaultDir string, opts AddFactOptions) (Fact, string, err
 		if explicitID == "" && len(supersedeSet) == 0 && !opts.Append {
 			var siblings []string
 			for _, f := range active {
-				if strings.EqualFold(strings.TrimSpace(f.Topic), topic) && sameStringSlice(EffectiveFactScopes(f), newEffectiveScopes) {
-					stmt := f.Statement
-					if runes := []rune(stmt); len(runes) > 64 {
-						stmt = string(runes[:61]) + "..."
-					}
+				if strings.EqualFold(strings.TrimSpace(f.Topic), topic) && slices.Equal(EffectiveFactScopes(f), newEffectiveScopes) {
+					stmt := store.TruncateRunesWithSuffix(f.Statement, 64, "...")
 					siblings = append(siblings, fmt.Sprintf("%s (%q)", f.ID, stmt))
 				}
 			}
@@ -515,18 +499,6 @@ func AddFactWithOptions(vaultDir string, opts AddFactOptions) (Fact, string, err
 		return nil
 	})
 	return created, strings.Join(warnings, "; "), err
-}
-
-func sameStringSlice(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // PruneFact soft-expires an active fact by setting valid_to = now (and optional superseded_by)
@@ -1026,14 +998,12 @@ func loadTopicIndexInternal(vaultDir string) ([]TopicPage, []map[string]bool, er
 				}
 			}
 		}
-		if runes := []rune(summary); len(runes) > 160 {
-			summary = string(runes[:160]) + "..."
-		}
+		summary = store.TruncateRunesWithSuffix(summary, 163, "...")
 
 		// Normalize Active Playbook slice (<= MaxPlaybookLines and <= MaxPlaybookBytes)
 		activePlaybook := strings.TrimSpace(strings.Join(playbookLines, "\n"))
 		if activePlaybook != "" {
-			activePlaybook = truncateTextLinesAndBytes(activePlaybook, MaxPlaybookLines, MaxPlaybookBytes)
+			activePlaybook, _ = TruncateMemoryIndex(activePlaybook, MaxPlaybookLines, MaxPlaybookBytes)
 			if playbookOwner != "" {
 				scopes = normalizeScopesList(append(scopes, playbookOwner))
 			}
@@ -1136,7 +1106,7 @@ func SelectScopedPlaybooks(topics []TopicPage, ctx SessionScopeContext, maxLines
 		}
 		trimmed := tp
 		if pBytes > maxBytes-usedBytes || pLines > maxLines-usedLines {
-			trimmed.ActivePlaybook = truncateTextLinesAndBytes(tp.ActivePlaybook, maxLines-usedLines, maxBytes-usedBytes)
+			trimmed.ActivePlaybook, _ = TruncateMemoryIndex(tp.ActivePlaybook, maxLines-usedLines, maxBytes-usedBytes)
 		}
 		out = append(out, trimmed)
 		usedBytes += len(trimmed.ActivePlaybook)
@@ -1282,25 +1252,13 @@ func TruncateMemoryIndex(content string, maxLines, maxBytes int) (string, bool) 
 			break
 		}
 		if len(kept) == 0 && len(line) > maxBytes {
-			line = string([]rune(line)[:minInt(len([]rune(line)), maxBytes/2)]) + "..."
+			line = string([]rune(line)[:min(len([]rune(line)), maxBytes/2)]) + "..."
 			add = len(line)
 		}
 		kept = append(kept, line)
 		usedBytes += add
 	}
 	return strings.TrimSpace(strings.Join(kept, "\n")), true
-}
-
-func truncateTextLinesAndBytes(s string, maxLines, maxBytes int) string {
-	out, _ := TruncateMemoryIndex(s, maxLines, maxBytes)
-	return out
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 type memoryAuditData struct {

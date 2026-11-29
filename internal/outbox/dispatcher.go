@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zjshen14/agy-hq/internal/store"
 )
 
 const MaxInterruptDeliveryAttempts = 5
@@ -40,13 +42,7 @@ func SanitizeAntiCue(s string, maxRunes int) string {
 	out = reCommandCue.ReplaceAllString(out, "[redacted-command-cue]")
 	out = reInjectionCue.ReplaceAllString(out, "[redacted-injection-cue]")
 	if maxRunes > 0 {
-		if runes := []rune(out); len(runes) > maxRunes {
-			if maxRunes <= 3 {
-				out = string(runes[:maxRunes])
-			} else {
-				out = string(runes[:maxRunes-3]) + "..."
-			}
-		}
+		out = store.TruncateRunesWithSuffix(out, maxRunes, "...")
 	}
 	return strings.TrimSpace(out)
 }

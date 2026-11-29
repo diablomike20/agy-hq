@@ -8,6 +8,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/transcript"
 )
 
 func rollupsApproxEqual(a, b TokenRollup) bool {
@@ -66,7 +67,7 @@ func resolveTurnModelFromSpans(t TurnMetrics, spans []JournalModelSpan, defaultM
 			if sp.Model == "" || sp.Timestamp == "" {
 				continue
 			}
-			spTS := parseTimestamp(sp.Timestamp)
+			spTS := transcript.ParseStepTime(sp.Timestamp)
 			if spTS.IsZero() {
 				continue
 			}
@@ -150,7 +151,7 @@ func collectWinningSpawnEdges(vaultDir string, idx *ObsIndex, taskByConv map[str
 		swarmParent := strings.ToLower(strings.TrimSpace(cm.SwarmParentConvID))
 		memberName := strings.TrimSpace(cm.SwarmMemberName)
 		if swarmParent == "" && memberName != "" {
-			if matchedP, ok := kernel.MatchPendingSwarmMember(vaultDir, memberName, parseTimestamp(cm.StartedAt)); ok {
+			if matchedP, ok := kernel.MatchPendingSwarmMember(vaultDir, memberName, transcript.ParseStepTime(cm.StartedAt)); ok {
 				swarmParent = matchedP
 			}
 		}

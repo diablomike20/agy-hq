@@ -1,7 +1,6 @@
 package hooks
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -647,31 +646,10 @@ func writeSessionStartMessage(w io.Writer, msg string) error {
 
 var reWorktreePathPrompt = regexp.MustCompile(`worktrees/([a-zA-Z0-9._-]+)`)
 
-// readFirstUserPromptFromTranscript performs a bounded <=16KB read of transcript.jsonl to recover Turn-1 user prompt
+// readFirstUserPromptFromTranscript performs a bounded read of transcript.jsonl to recover Turn-1 user prompt
 // when Antigravity SessionStart stdin omits lastUserInput.
 func readFirstUserPromptFromTranscript(transcriptPath string) string {
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-
-	lr := io.LimitReader(f, 16*1024)
-	scanner := bufio.NewScanner(lr)
-	scanner.Buffer(make([]byte, 0, 4096), 16*1024)
-	for scanner.Scan() {
-		var step struct {
-			Type    string `json:"type"`
-			Content string `json:"content"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &step) != nil {
-			continue
-		}
-		if step.Type == "USER_INPUT" && strings.TrimSpace(step.Content) != "" {
-			return trimInlineRunes(cleanUserPrompt(step.Content), 512)
-		}
-	}
-	return ""
+	return trimInlineRunes(readFirstUserInputContent(transcriptPath), 512)
 }
 
 // ResolveSessionScopes derives deterministic canonical scopes for SessionStart selection

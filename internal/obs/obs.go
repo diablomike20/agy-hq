@@ -16,6 +16,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/transcript"
 )
 
 const MaxDashboardAnomalies = 20
@@ -989,9 +990,9 @@ func parseSinceCutoff(since string, now time.Time) time.Time {
 }
 
 func turnEffectiveTime(t TurnMetrics) time.Time {
-	ts := parseTimestamp(t.EndedAt)
+	ts := transcript.ParseStepTime(t.EndedAt)
 	if ts.IsZero() {
-		ts = parseTimestamp(t.StartedAt)
+		ts = transcript.ParseStepTime(t.StartedAt)
 	}
 	return ts
 }

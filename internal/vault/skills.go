@@ -3,7 +3,6 @@ package vault
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/yamlmini"
 )
 
 // CoreOSSkillSlugs lists the 3 channel-agnostic OS lifecycle skills shipped in the core plugin bundle.
@@ -88,13 +88,10 @@ func baselinesFilePath(vaultDir string) string {
 }
 
 func loadSkillBaselines(vaultDir string) map[string]string {
-	out := make(map[string]string)
-	b, err := os.ReadFile(baselinesFilePath(vaultDir))
-	if err != nil {
-		return out
-	}
-	_ = json.Unmarshal(b, &out)
-	if out == nil {
+	out, err := store.ReadJSONOrDefault(baselinesFilePath(vaultDir), func() map[string]string {
+		return make(map[string]string)
+	})
+	if err != nil || out == nil {
 		return make(map[string]string)
 	}
 	return out
@@ -117,16 +114,8 @@ func IsInstalledSkill(vaultDir, slug string) bool {
 }
 
 func saveSkillBaselines(vaultDir string, baselines map[string]string) error {
-	path := baselinesFilePath(vaultDir)
-	b, err := json.MarshalIndent(baselines, "", "  ")
-	if err != nil {
-		return err
-	}
 	return withMemoryLock(vaultDir, func() error {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return err
-		}
-		return store.WriteAtomic(path, append(b, '\n'), 0o600)
+		return store.WriteJSONAtomic(baselinesFilePath(vaultDir), baselines, 0o600)
 	})
 }
 
@@ -210,7 +199,7 @@ func AddStarterSkill(vaultDir, templateDir, slug string, force bool) (changed bo
 			return false, dstPath, nil
 		}
 		out := combineBaseAndRSISection(tmplBase, curRSISec)
-		if err := os.WriteFile(dstPath, []byte(out), 0o644); err != nil {
+		if err := store.WriteAtomic(dstPath, []byte(out), 0o644); err != nil {
 			return false, "", err
 		}
 		baselines[slug] = tmplHash
@@ -218,10 +207,7 @@ func AddStarterSkill(vaultDir, templateDir, slug string, force bool) (changed bo
 		return true, dstPath, nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return false, "", err
-	}
-	if err := os.WriteFile(dstPath, tmplBytes, 0o644); err != nil {
+	if err := store.WriteAtomic(dstPath, tmplBytes, 0o644); err != nil {
 		return false, "", err
 	}
 	baselines[slug] = tmplHash
@@ -281,7 +267,7 @@ func SyncStarterSkills(vaultDir, templateDir string) (updated []string, preserve
 		recordedBaseHash := baselines[slug]
 		if recordedBaseHash != "" && curHash == recordedBaseHash {
 			out := combineBaseAndRSISection(tmplBase, curRSISec)
-			if wErr := os.WriteFile(dstPath, []byte(out), 0o644); wErr != nil {
+			if wErr := store.WriteAtomic(dstPath, []byte(out), 0o644); wErr != nil {
 				return updated, preservedEdited, wErr
 			}
 			baselines[slug] = tmplHash
@@ -438,32 +424,9 @@ func readSkillOverlayInfo(vaultDir, slug string) (int, string) {
 }
 
 func extractSkillDescription(content string) string {
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	if !strings.HasPrefix(norm, "---\n") {
+	fm, _, ok := yamlmini.ExtractFrontmatter(content)
+	if !ok {
 		return ""
 	}
-	end := strings.Index(norm[4:], "\n---")
-	if end < 0 {
-		return ""
-	}
-	fm := norm[4 : 4+end]
-	lines := strings.Split(fm, "\n")
-	for i := 0; i < len(lines); i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimmed, "description:") {
-			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "description:"))
-			if val == ">-" || val == ">" || val == "|" || val == "|-" {
-				var parts []string
-				for j := i + 1; j < len(lines); j++ {
-					if !strings.HasPrefix(lines[j], " ") && !strings.HasPrefix(lines[j], "\t") {
-						break
-					}
-					parts = append(parts, strings.TrimSpace(lines[j]))
-				}
-				return strings.Trim(strings.Join(parts, " "), `"'`)
-			}
-			return strings.Trim(val, `"'`)
-		}
-	}
-	return ""
+	return strings.Trim(yamlmini.ParseFrontmatterScalars(fm)["description"], `"'`)
 }

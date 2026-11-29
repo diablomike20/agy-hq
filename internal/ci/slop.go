@@ -28,10 +28,19 @@ var lockRankedVaultJSONFiles = []string{
 	"timers.json",
 	"goals.json",
 	"extensions.json",
+	"trust.json",
+	"trigger_cursors.json",
+	"tz_override.json",
+	"watcher/state.json",
+	"monitors/state.json",
+	"pulse/state.json",
+	"space.json",
 	"workspaces.json",
 	"delegates_state.json",
 	"pending_subagents.json",
 	"pending_nested_subagents.json",
+	"pending_swarm_members.json",
+	"active_spawners.json",
 	"nested_conversations.json",
 }
 
@@ -617,6 +626,21 @@ func findUnlockedStoreWrites(rootDir string, fset *token.FileSet, sp *slopPkg) [
 				return false
 			}
 			switch x := n.(type) {
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Join" {
+					var parts []string
+					for _, arg := range x.Args {
+						if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							parts = append(parts, strings.Trim(lit.Value, "`\""))
+						}
+					}
+					if len(parts) >= 2 {
+						if m := matchLockRankedJSONLiteral(strings.Join(parts, "/")); m != "" {
+							found = m
+							return false
+						}
+					}
+				}
 			case *ast.BasicLit:
 				if x.Kind == token.STRING {
 					if m := matchLockRankedJSONLiteral(strings.Trim(x.Value, "`\"")); m != "" {

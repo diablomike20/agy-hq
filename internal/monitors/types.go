@@ -59,47 +59,9 @@ func LoadConfig(vaultDir string) Config {
 // ParseConfig parses the top-level `monitors:` YAML section.
 func ParseConfig(content string) Config {
 	var cfg Config
-	inMonitors := false
-	inAllowedHosts := false
-	for _, rawLine := range yamlmini.Lines(content) {
-		clean := yamlmini.StripComment(rawLine)
-		if clean == "" {
-			continue
-		}
-		indent := yamlmini.LeadingIndent(rawLine)
-		if indent == 0 {
-			inMonitors = strings.HasPrefix(clean, "monitors:")
-			inAllowedHosts = false
-			continue
-		}
-		if !inMonitors {
-			continue
-		}
-		if indent == 2 {
-			inAllowedHosts = false
-			k, v, ok := yamlmini.SplitKV(clean)
-			if !ok {
-				continue
-			}
-			if k == "allowed_hosts" {
-				inAllowedHosts = true
-				if list, isList := yamlmini.ParseInlineList(v); isList {
-					for _, h := range list {
-						if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
-							cfg.AllowedHosts = append(cfg.AllowedHosts, trimmed)
-						}
-					}
-					inAllowedHosts = false
-				}
-			}
-			continue
-		}
-		if inAllowedHosts && indent >= 4 {
-			if rest, isItem := yamlmini.TrimListItem(clean); isItem {
-				if h := strings.ToLower(strings.TrimSpace(yamlmini.UnquoteScalar(rest))); h != "" {
-					cfg.AllowedHosts = append(cfg.AllowedHosts, h)
-				}
-			}
+	for _, h := range yamlmini.ExtractSectionStringList(content, "monitors", "allowed_hosts") {
+		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
+			cfg.AllowedHosts = append(cfg.AllowedHosts, trimmed)
 		}
 	}
 	return cfg

@@ -1,7 +1,6 @@
 package obs
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"os"
@@ -12,6 +11,8 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/transcript"
 )
 
 var (
@@ -250,31 +251,6 @@ func IsRawAgentAPINewConversationCommand(cmdLine string) bool {
 	return foundRawAgentAPI
 }
 
-type rawToolCall struct {
-	ID            string                 `json:"id"`
-	Name          string                 `json:"name"`
-	Args          map[string]interface{} `json:"args"`
-	ArgumentsJSON string                 `json:"arguments_json"`
-}
-
-type rawStep struct {
-	StepIndex       int    `json:"step_index"`
-	Type            string `json:"type"`
-	Source          string `json:"source"`
-	Status          string `json:"status"`
-	CreatedAt       string `json:"created_at"`
-	InputTokens     int64  `json:"input_tokens"`
-	CacheReadTokens int64  `json:"cache_read_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
-	TokenUsage      *struct {
-		InputTokens     int64 `json:"input_tokens"`
-		CacheReadTokens int64 `json:"cache_read_tokens"`
-		OutputTokens    int64 `json:"output_tokens"`
-	} `json:"token_usage,omitempty"`
-	Content   string        `json:"content"`
-	ToolCalls []rawToolCall `json:"tool_calls"`
-}
-
 type pendingSpawnCall struct {
 	stepIdx   int
 	createdAt string
@@ -365,26 +341,12 @@ func parseCommandLineFromArgs(args map[string]interface{}) string {
 	return ""
 }
 
-func parseTimestamp(s string) time.Time {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return time.Time{}
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return ts
-	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
-		return ts
-	}
-	return time.Time{}
-}
-
 func parseToolResultTiming(content string) (created, completed time.Time, ok bool) {
 	m1 := reCreatedAtLine.FindStringSubmatch(content)
 	m2 := reCompletedAtLine.FindStringSubmatch(content)
 	if len(m1) == 2 && len(m2) == 2 {
-		t1 := parseTimestamp(m1[1])
-		t2 := parseTimestamp(m2[1])
+		t1 := transcript.ParseStepTime(m1[1])
+		t2 := transcript.ParseStepTime(m2[1])
 		if !t1.IsZero() && !t2.IsZero() {
 			return t1, t2, true
 		}
@@ -393,18 +355,10 @@ func parseToolResultTiming(content string) (created, completed time.Time, ok boo
 }
 
 func cleanPromptPreview(raw string) string {
-	s := strings.TrimSpace(raw)
-	if idx := strings.Index(s, "<ADDITIONAL_METADATA>"); idx >= 0 {
-		s = strings.TrimSpace(s[:idx])
-	}
-	s = strings.ReplaceAll(s, "<USER_REQUEST>", "")
-	s = strings.ReplaceAll(s, "</USER_REQUEST>", "")
+	s := transcript.CleanUserPrompt(raw)
 	s = kernel.CleanSystemMessageEnvelope(s)
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
-	if runes := []rune(s); len(runes) > 160 {
-		s = string(runes[:157]) + "..."
-	}
-	return s
+	return store.TruncateRunesWithSuffix(s, 160, "...")
 }
 
 func extractSwarmStatusModel(content, memberName string) string {
@@ -442,31 +396,6 @@ func classifySystemTrigger(content string) string {
 		return "subagent_callback"
 	}
 	return "system_wakeup"
-}
-
-func isStepError(status, content string, lastPlannerHadTools, lastPlannerHadRunCmd bool) bool {
-	if strings.EqualFold(strings.TrimSpace(status), "ERROR") {
-		return true
-	}
-	if strings.HasPrefix(content, "Showing lines ") || strings.Contains(content, "\nShowing lines ") {
-		return false
-	}
-	if strings.Contains(content, "Encountered error in tool execution:") || strings.Contains(content, "Encountered error in step execution:") {
-		return true
-	}
-	if lastPlannerHadTools && !lastPlannerHadRunCmd {
-		return false
-	}
-	for _, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "Command exited with code ") {
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "Command exited with code "))
-			if len(rest) > 0 && rest[0] >= '1' && rest[0] <= '9' {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func accumulateLLMLatency(llmLatencyMs *int64, stTime, lastStepTime time.Time) {
@@ -534,12 +463,6 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 	}
 	cm.FileSize = info.Size()
 	cm.ModTimeNano = info.ModTime().UnixNano()
-
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return cm, err
-	}
-	defer f.Close()
 
 	var turns []TurnMetrics
 	var curTurn *TurnMetrics
@@ -615,16 +538,9 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 		curToolSet = make(map[string]bool)
 	}
 
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
 	stepCount := 0
 	prevCreatedAt := ""
-	for scanner.Scan() {
-		var st rawStep
-		if json.Unmarshal(scanner.Bytes(), &st) != nil {
-			continue
-		}
+	if scanErr := transcript.ScanRawSteps(transcriptPath, 4*1024*1024, func(_ int, st transcript.RawStep) bool {
 		normalizeRawStep(&st)
 		i := stepCount
 		stepCount++
@@ -681,7 +597,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			}
 		}
 
-		stTime := parseTimestamp(st.CreatedAt)
+		stTime := transcript.ParseStepTime(st.CreatedAt)
 
 		// Token metrics on PLANNER_RESPONSE and CHECKPOINT steps
 		if st.InputTokens > 0 || st.CacheReadTokens > 0 || st.OutputTokens > 0 {
@@ -909,10 +825,13 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			}
 		}
 
-		if isStepError(st.Status, st.Content, lastPlannerHadTools, lastPlannerHadRunCmd) {
+		if transcript.IsStepError(st.Status, st.Content, lastPlannerHadTools, lastPlannerHadRunCmd) {
 			curTurn.ToolErrorCount++
 		}
 		prevCreatedAt = st.CreatedAt
+		return true
+	}); scanErr != nil {
+		return cm, scanErr
 	}
 
 	if stepCount == 0 {
@@ -945,10 +864,15 @@ func NewTurnSliceScanner(stepStartIdx int) *TurnSliceScanner {
 
 // ObserveLine feeds one JSONL line from transcript.jsonl into the accumulator.
 func (s *TurnSliceScanner) ObserveLine(raw []byte) {
-	var st rawStep
+	var st transcript.RawStep
 	if json.Unmarshal(raw, &st) != nil {
 		return
 	}
+	s.ObserveStep(st)
+}
+
+// ObserveStep feeds an already-decoded RawStep into the accumulator (avoiding duplicate JSON unmarshal).
+func (s *TurnSliceScanner) ObserveStep(st transcript.RawStep) {
 	normalizeRawStep(&st)
 	curIdx := s.idx
 	s.idx++
@@ -972,7 +896,7 @@ func (s *TurnSliceScanner) ObserveLine(raw []byte) {
 	if st.CreatedAt != "" {
 		s.tm.EndedAt = st.CreatedAt
 	}
-	stTime := parseTimestamp(st.CreatedAt)
+	stTime := transcript.ParseStepTime(st.CreatedAt)
 
 	if st.InputTokens > 0 || st.CacheReadTokens > 0 || st.OutputTokens > 0 {
 		s.tm.InputTokens += st.InputTokens
@@ -1026,24 +950,15 @@ func ParseSingleTurnSlice(transcriptPath string, stepStartIdx int) TurnMetrics {
 	if transcriptPath == "" {
 		return TurnMetrics{}
 	}
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return TurnMetrics{}
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
-
 	acc := NewTurnSliceScanner(stepStartIdx)
-	for scanner.Scan() {
-		acc.ObserveLine(scanner.Bytes())
-	}
+	_ = transcript.ScanRawSteps(transcriptPath, 4*1024*1024, func(_ int, st transcript.RawStep) bool {
+		acc.ObserveStep(st)
+		return true
+	})
 	return acc.Finish()
 }
 
-func normalizeRawStep(st *rawStep) {
+func normalizeRawStep(st *transcript.RawStep) {
 	if st == nil {
 		return
 	}

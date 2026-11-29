@@ -3,7 +3,6 @@ package living
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/zjshen14/agy-hq/internal/yamlmini"
 )
@@ -35,27 +34,13 @@ func DefaultConfig() Config {
 // ParseConfig parses the top-level `living_spaces:` block from config.yaml content.
 func ParseConfig(content string) Config {
 	cfg := DefaultConfig()
-	inLiving := false
 	inLabels := false
-	for _, rawLine := range yamlmini.Lines(content) {
-		clean := yamlmini.StripComment(rawLine)
-		if clean == "" {
-			continue
-		}
-		indent := yamlmini.LeadingIndent(rawLine)
-		if indent == 0 {
-			inLiving = strings.HasPrefix(clean, "living_spaces:")
-			inLabels = false
-			continue
-		}
-		if !inLiving {
-			continue
-		}
+	yamlmini.ScanSection(content, "living_spaces", func(indent int, clean string) {
 		if indent == 2 {
 			inLabels = false
 			key, rawVal, ok := yamlmini.SplitKV(clean)
 			if !ok {
-				continue
+				return
 			}
 			switch key {
 			case "default_locales":
@@ -69,12 +54,12 @@ func ParseConfig(content string) Config {
 			case "locale_labels":
 				inLabels = true
 			}
-			continue
+			return
 		}
 		if inLabels && indent >= 4 {
 			rawKey, rawVal, ok := yamlmini.SplitKV(clean)
 			if !ok {
-				continue
+				return
 			}
 			k := yamlmini.UnquoteScalar(rawKey)
 			v := yamlmini.UnquoteScalar(rawVal)
@@ -82,7 +67,7 @@ func ParseConfig(content string) Config {
 				cfg.LocaleLabels[k] = v
 			}
 		}
-	}
+	})
 	return cfg
 }
 

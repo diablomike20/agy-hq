@@ -82,24 +82,18 @@ func stateLockPath(vaultDir string) string {
 
 // LoadState reads <vault>/memory/pulse/state.json under RankPulse.
 func LoadState(vaultDir string) (State, error) {
-	st := State{
-		SchemaVersion:       1,
-		FiredKeys:           make(map[string]string),
-		WorkspaceNeedsOwner: make(map[string]int),
-	}
+	var st State
 	err := store.With(context.Background(), store.RankPulse, stateLockPath(vaultDir), func(_ context.Context) error {
-		raw, rErr := os.ReadFile(statePath(vaultDir))
-		if rErr != nil {
-			if os.IsNotExist(rErr) {
-				return nil
+		var rErr error
+		st, rErr = store.ReadJSONOrDefault(statePath(vaultDir), func() State {
+			return State{
+				SchemaVersion:       1,
+				FiredKeys:           make(map[string]string),
+				WorkspaceNeedsOwner: make(map[string]int),
 			}
+		})
+		if rErr != nil {
 			return rErr
-		}
-		if len(raw) == 0 {
-			return nil
-		}
-		if err := json.Unmarshal(raw, &st); err != nil {
-			return err
 		}
 		if st.FiredKeys == nil {
 			st.FiredKeys = make(map[string]string)
@@ -117,11 +111,7 @@ func saveState(vaultDir string, st State) error {
 		st.SchemaVersion = 1
 	}
 	return store.With(context.Background(), store.RankPulse, stateLockPath(vaultDir), func(_ context.Context) error {
-		b, err := json.MarshalIndent(st, "", "  ")
-		if err != nil {
-			return err
-		}
-		return store.WriteAtomic(statePath(vaultDir), append(b, '\n'), 0o600)
+		return store.WriteJSONAtomic(statePath(vaultDir), st, 0o600)
 	})
 }
 
