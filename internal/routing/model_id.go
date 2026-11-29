@@ -325,8 +325,6 @@ func (p ParsedModel) SubagentAlias(logicalTier string) string {
 		return "flash_lite"
 	case logicalTier == "quick" || p.Family == "flash-lite":
 		return "flash_lite"
-	case logicalTier == "orchestrator":
-		return "inherit"
 	case logicalTier == "deep" || logicalTier == "deep_routine":
 		return "pro"
 	default:
@@ -353,8 +351,8 @@ func StepDown(vaultDir string, res Result, explicitPinned bool, dailyPct, deepPc
 		targetTier = "routine"
 		reason = fmt.Sprintf("daily token budget at %.0f%% (>=95%%); stepping %s (%s) down to routine", dailyPct*100, cur, res.ModelID)
 	case deepPct >= 0.80 && (cur == "deep" || cur == "deep_routine"):
-		targetTier = "orchestrator"
-		reason = fmt.Sprintf("daily deep budget at %.0f%% (>=80%%); stepping %s (%s) down to orchestrator", deepPct*100, cur, res.ModelID)
+		targetTier = "heavy"
+		reason = fmt.Sprintf("daily deep budget at %.0f%% (>=80%%); stepping %s (%s) down to heavy", deepPct*100, cur, res.ModelID)
 	case dailyPct >= 0.80 && cur == "heavy":
 		targetTier = "standard"
 		reason = fmt.Sprintf("daily token budget at %.0f%% (>=80%%); stepping heavy (%s) down to standard", dailyPct*100, res.ModelID)

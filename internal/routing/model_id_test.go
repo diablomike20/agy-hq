@@ -55,13 +55,13 @@ func TestParseModelIDGrammarAndPricing(t *testing.T) {
 	}
 }
 
-func TestOrchestratorTierPhase2GuardAndCompositeDepth(t *testing.T) {
+func TestOrchestratorAliasPhase2GuardAndCompositeDepth(t *testing.T) {
 	vaultDir := t.TempDir()
 
-	// 1. Default orchestrator tier resolves to gemini-4-neon-high on standard bucket with SubagentModel="inherit"
+	// 1. `orchestrator` / `coordinator` normalize cleanly to `heavy` (`gemini-4-neon-high`, standard bucket)
 	rOrch := Resolve(vaultDir, Request{ExplicitTier: "orchestrator"})
-	if rOrch.ModelID != "gemini-4-neon-high" || rOrch.CanonicalTier != "standard" || rOrch.LogicalTier != "orchestrator" || rOrch.SubagentModel != "inherit" {
-		t.Fatalf("unexpected default orchestrator tier: %+v", rOrch)
+	if rOrch.ModelID != "gemini-4-neon-high" || rOrch.CanonicalTier != "standard" || rOrch.LogicalTier != "heavy" {
+		t.Fatalf("expected orchestrator alias to resolve to heavy (gemini-4-neon-high), got %+v", rOrch)
 	}
 
 	// 2. Phase 1 RFC stays deep, while Phase 2 implementation routes to standard/heavy instead of Carbon
@@ -78,21 +78,20 @@ func TestOrchestratorTierPhase2GuardAndCompositeDepth(t *testing.T) {
 		t.Fatalf("expected explicit race/concurrency audit to stay deep, got %+v", rP2Audit)
 	}
 
-	// 3. Pinning `heavy` feeds `orchestrator` until `orchestrator` is pinned independently (including composite models)
+	// 3. Pinning `heavy` (including composite models) never appends `-high` even when ExplicitDepth="high"
 	if err := PinVaultRoutingTarget(vaultDir, "heavy", "gemini-4.5-xenon-high"); err != nil {
 		t.Fatalf("pin heavy: %v", err)
 	}
-	rOrchFromHeavy := Resolve(vaultDir, Request{ExplicitTier: "orchestrator"})
-	if rOrchFromHeavy.ModelID != "gemini-4.5-xenon-high" || rOrchFromHeavy.SubagentModel != "inherit" {
-		t.Fatalf("expected orchestrator to inherit customized heavy pin, got %+v", rOrchFromHeavy)
+	rHeavyXenon := Resolve(vaultDir, Request{ExplicitTier: "heavy"})
+	if rHeavyXenon.ModelID != "gemini-4.5-xenon-high" {
+		t.Fatalf("expected customized heavy pin, got %+v", rHeavyXenon)
 	}
-	if err := PinVaultRoutingTarget(vaultDir, "orchestrator", "gemini-pro-orchestrator-neon"); err != nil {
-		t.Fatalf("pin orchestrator: %v", err)
+	if err := PinVaultRoutingTarget(vaultDir, "heavy", "gemini-pro-orchestrator-neon"); err != nil {
+		t.Fatalf("pin heavy composite: %v", err)
 	}
-	// Composite model must never have `-high` appended even when ExplicitDepth="high"
-	rOrchComp := Resolve(vaultDir, Request{ExplicitTier: "orchestrator", ExplicitDepth: "high"})
-	if rOrchComp.ModelID != "gemini-pro-orchestrator-neon" || rOrchComp.CanonicalTier != "standard" {
-		t.Fatalf("expected composite orchestrator pin preserved without -high suffix, got %+v", rOrchComp)
+	rHeavyComp := Resolve(vaultDir, Request{ExplicitTier: "heavy", ExplicitDepth: "high"})
+	if rHeavyComp.ModelID != "gemini-pro-orchestrator-neon" || rHeavyComp.CanonicalTier != "standard" {
+		t.Fatalf("expected composite pin preserved without -high suffix, got %+v", rHeavyComp)
 	}
 }
 
@@ -104,12 +103,12 @@ func TestSurgicalPinUnpinPreservesCommentsAndStepDown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := PinVaultRoutingTarget(vaultDir, "orchestrator", "gemini-4-neon-xhigh"); err != nil {
-		t.Fatalf("pin orchestrator: %v", err)
+	if err := PinVaultRoutingTarget(vaultDir, "heavy", "gemini-4-neon-xhigh"); err != nil {
+		t.Fatalf("pin heavy: %v", err)
 	}
-	rPinned := Resolve(vaultDir, Request{ExplicitTier: "orchestrator"})
+	rPinned := Resolve(vaultDir, Request{ExplicitTier: "heavy"})
 	if rPinned.ModelID != "gemini-4-neon-xhigh" || rPinned.Source != "vault" {
-		t.Fatalf("expected pinned orchestrator model, got %+v", rPinned)
+		t.Fatalf("expected pinned heavy model, got %+v", rPinned)
 	}
 
 	if err := UnpinVaultRoutingTarget(vaultDir, "", true); err != nil {
@@ -129,11 +128,11 @@ func TestSurgicalPinUnpinPreservesCommentsAndStepDown(t *testing.T) {
 		t.Fatalf("expected zero active routing pins after unpin --all, got:\n%s", after)
 	}
 
-	// StepDown checks: 80% deep -> orchestrator, 95% daily -> routine, explicit exempt
+	// StepDown checks: 80% deep -> heavy, 95% daily -> routine, explicit exempt
 	inferredDeep := Resolve(vaultDir, Request{Prompt: "Phase 1 RFC design"})
 	stepped1, reason1 := StepDown(vaultDir, inferredDeep, false, 0.50, 0.82)
-	if stepped1.LogicalTier != "orchestrator" || stepped1.ModelID != "gemini-4-neon-high" || reason1 == "" {
-		t.Fatalf("expected 82%% deep budget to step inferred deep down to orchestrator, got %+v (%q)", stepped1, reason1)
+	if stepped1.LogicalTier != "heavy" || stepped1.ModelID != "gemini-4-neon-high" || reason1 == "" {
+		t.Fatalf("expected 82%% deep budget to step inferred deep down to heavy, got %+v (%q)", stepped1, reason1)
 	}
 	stepped2, _ := StepDown(vaultDir, inferredDeep, true, 0.99, 0.99)
 	if stepped2.ModelID != "gemini-4-carbon-high" {

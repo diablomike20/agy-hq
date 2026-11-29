@@ -69,7 +69,7 @@ func runModelsCLI(vaultDir string, args []string) {
 				BuiltinModel:  routing.BuiltinDefaultModel("front_desk_model"),
 			},
 		}
-		for _, t := range []string{"quick", "routine", "standard", "heavy", "orchestrator", "deep_routine", "deep"} {
+		for _, t := range []string{"quick", "routine", "standard", "heavy", "deep_routine", "deep"} {
 			res := routing.Resolve(vaultDir, routing.Request{ExplicitTier: t})
 			tierRows = append(tierRows, modelTierStatusRow{
 				Target:        t,
@@ -148,7 +148,7 @@ func runModelsCLI(vaultDir string, args []string) {
 
 	case "pin", "set":
 		if len(rest) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: hq models pin <quick|routine|standard|heavy|orchestrator|deep-medium|deep|front_desk_model|fallback_on_429> <model-id>")
+			fmt.Fprintln(os.Stderr, "usage: hq models pin <quick|routine|standard|heavy|deep-medium|deep|front_desk_model|fallback_on_429> <model-id>")
 			os.Exit(1)
 		}
 		target, modelID := rest[0], rest[1]

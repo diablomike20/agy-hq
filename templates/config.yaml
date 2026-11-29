@@ -14,7 +14,6 @@ routing:
   #   routine: gemini-4-hydrogen-medium
   #   standard: gemini-4-neon-medium
   #   heavy: gemini-4-neon-high
-  #   orchestrator: gemini-4-neon-high
   #   deep-medium: gemini-4-neon-high
   #   deep: gemini-4-carbon-high
   # fallback_on_429: gemini-4-hydrogen-medium

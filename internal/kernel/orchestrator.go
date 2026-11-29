@@ -197,8 +197,8 @@ func ResolveParentConversationModel(vaultDir, parentConvID, explicitDepth string
 		return routing.Resolve(vaultDir, routing.Request{ExplicitTier: "standard", ExplicitDepth: explicitDepth}).ModelID
 	}
 	if parsed.Kind == routing.ModelKindComposite {
-		// Dual-model host Orchestrator / flash-worker resolves to the clean orchestrator tier model.
-		return routing.Resolve(vaultDir, routing.Request{ExplicitTier: "orchestrator", ExplicitDepth: explicitDepth}).ModelID
+		// Dual-model host Orchestrator / flash-worker resolves to the clean heavy (`gemini-4-neon-high`) tier model.
+		return routing.Resolve(vaultDir, routing.Request{ExplicitTier: "heavy", ExplicitDepth: explicitDepth}).ModelID
 	}
 	if strings.TrimSpace(explicitDepth) != "" {
 		return routing.ApplyExplicitDepth(rawModel, explicitDepth)

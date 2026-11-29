@@ -55,18 +55,16 @@ type Result struct {
 	Source        string `json:"source"` // "explicit" | "vault" | "pack:<name>" | "builtin"
 }
 
-// NormalizeLogicalTier normalizes tier aliases to canonical 7-tier names:
-// quick, routine, standard, heavy, orchestrator, deep_routine, deep.
+// NormalizeLogicalTier normalizes tier aliases to canonical 6-tier names:
+// quick, routine, standard, heavy, deep_routine, deep (`orchestrator`/`coordinator` alias silently to `heavy`).
 func NormalizeLogicalTier(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "quick":
 		return "quick"
 	case "routine", "synthesis", "medium", "standard-medium":
 		return "routine"
-	case "heavy", "sweep", "xhigh", "standard-xhigh":
+	case "heavy", "sweep", "xhigh", "standard-xhigh", "orchestrator", "coord", "coordinator":
 		return "heavy"
-	case "orchestrator", "coord", "coordinator":
-		return "orchestrator"
 	case "deep-medium", "deep_medium", "deep-routine", "deep_routine", "consolidation", "research":
 		return "deep_routine"
 	case "deep":
@@ -117,7 +115,6 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 	depth := strings.ToLower(strings.TrimSpace(explicitDepth))
 	model := strings.ToLower(strings.TrimSpace(explicitModel))
 	tier := strings.ToLower(strings.TrimSpace(explicitTier))
-	isOrchTier := NormalizeLogicalTier(explicitTier) == "orchestrator"
 
 	if model == "inherit" {
 		normT := NormalizeLogicalTier(explicitTier)
@@ -152,16 +149,7 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 			model = "gemini-4-hydrogen"
 		}
 		subagentModel = "flash"
-	case "orchestrator", "coord", "coordinator":
-		tier = "standard"
-		inferredDepth = "high"
-		if model == "" {
-			model = "gemini-4-neon"
-		} else if model == "hydrogen" || model == "gemini-4-hydrogen" {
-			inferredDepth = "xhigh"
-		}
-		subagentModel = "inherit"
-	case "heavy", "sweep", "xhigh", "standard-xhigh":
+	case "heavy", "sweep", "xhigh", "standard-xhigh", "orchestrator", "coord", "coordinator":
 		tier = "standard"
 		inferredDepth = "high"
 		if model == "" {
@@ -203,9 +191,6 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 		if strings.TrimSpace(explicitTier) == "" {
 			tier = parsed.CanonicalTier()
 		}
-		if isOrchTier {
-			return model, tier, "inherit"
-		}
 		return model, tier, parsed.SubagentAlias(tier)
 	}
 
@@ -217,8 +202,6 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 			subagentModel = "pro"
 		} else if depth == "low" || tier == "quick" {
 			subagentModel = "flash_lite"
-		} else if isOrchTier {
-			subagentModel = "inherit"
 		} else {
 			subagentModel = "flash"
 		}
@@ -271,8 +254,6 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 				}
 			} else if tier == "deep" {
 				subagentModel = "pro"
-			} else if isOrchTier {
-				subagentModel = "inherit"
 			} else {
 				subagentModel = "flash"
 				if strings.TrimSpace(explicitTier) == "" {
@@ -541,11 +522,11 @@ func CustomFallbackCandidates(vaultDir, requestedModel string) []string {
 	parsedReq := ParseModelID(reqNorm)
 	switch {
 	case parsedReq.IsDeepClass():
-		tierOrder = []string{"deep", "deep_routine", "orchestrator", "heavy", "standard", "routine", "quick"}
+		tierOrder = []string{"deep", "deep_routine", "heavy", "standard", "routine", "quick"}
 	case parsedReq.IsQuickClass() || parsedReq.Family == "flash" || parsedReq.Family == "hydrogen":
 		tierOrder = []string{"quick", "routine", "standard"}
 	default:
-		tierOrder = []string{"orchestrator", "heavy", "standard", "routine", "quick", "deep_routine"}
+		tierOrder = []string{"heavy", "standard", "routine", "quick", "deep_routine"}
 	}
 
 	seen := make(map[string]bool)
@@ -659,21 +640,6 @@ func Resolve(vaultDir string, req Request) Result {
 
 	if packModel != "" {
 		return buildPackTierResult(packModel, packName, logical, req.ExplicitDepth, fallback)
-	}
-
-	// `orchestrator` inherits any customized `heavy` override when `orchestrator` itself is unpinned.
-	if logical == "orchestrator" {
-		packHeavy, packHeavyName := lookupPackRoutingModel(packs, "heavy")
-		if hasVaultCfg {
-			if heavyTarget, ok := vaultCfg.Tiers["heavy"]; ok && strings.TrimSpace(heavyTarget.Model) != "" {
-				if strings.TrimSpace(heavyTarget.Model) != builtinDefaultModelForLogical("heavy") {
-					return buildVaultTierResult(TierTarget{Model: heavyTarget.Model}, "orchestrator", req.ExplicitDepth, fallback)
-				}
-			}
-		}
-		if packHeavy != "" {
-			return buildPackTierResult(packHeavy, packHeavyName, "orchestrator", req.ExplicitDepth, fallback)
-		}
 	}
 
 	m, cTier, sub := ResolveBuiltin(req.Prompt, "", req.ExplicitDepth, req.ExplicitTier)

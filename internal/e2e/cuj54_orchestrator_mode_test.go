@@ -33,23 +33,26 @@ func TestCUJ54_ModelAgnosticOrchestratorSwarmLineageAndRollout(t *testing.T) {
 	if err := json.Unmarshal([]byte(modelsJSON1), &parsedModels1); err != nil {
 		t.Fatalf("unmarshal hq models --json: %v\n%s", err, modelsJSON1)
 	}
-	foundOrchBuiltin := false
+	foundHeavyBuiltin := false
 	for _, r := range parsedModels1.Routing {
-		if r.Target == "orchestrator" && r.ModelID == "gemini-4-neon-high" && r.Source == "builtin" {
-			foundOrchBuiltin = true
+		if r.Target == "orchestrator" {
+			t.Fatalf("expected orchestrator folded into heavy without separate row in hq models, got %+v", parsedModels1.Routing)
+		}
+		if r.Target == "heavy" && r.ModelID == "gemini-4-neon-high" && r.Source == "builtin" {
+			foundHeavyBuiltin = true
 		}
 		if r.Source != "builtin" {
 			t.Fatalf("expected fresh hq init routing target %q to have source=builtin, got %+v", r.Target, r)
 		}
 	}
-	if !foundOrchBuiltin {
-		t.Fatalf("expected orchestrator -> gemini-4-neon-high (builtin) in hq models, got %+v", parsedModels1.Routing)
+	if !foundHeavyBuiltin {
+		t.Fatalf("expected heavy -> gemini-4-neon-high (builtin) in hq models, got %+v", parsedModels1.Routing)
 	}
 
-	mustRunV3(t, env, "models", "pin", "orchestrator", "gemini-pro-orchestrator-neon")
-	spawnPinnedOut := mustRunV3(t, env, "spawn", "--orchestrator", "--task=coord-pinned", "--dry-run", "--prompt=Coordinate slices")
+	mustRunV3(t, env, "models", "pin", "heavy", "gemini-pro-orchestrator-neon")
+	spawnPinnedOut := mustRunV3(t, env, "spawn", "--tier=heavy", "--task=coord-pinned", "--dry-run", "--prompt=Coordinate slices")
 	if !strings.Contains(spawnPinnedOut, "--model=gemini-pro-orchestrator-neon") {
-		t.Fatalf("expected pinned composite orchestrator model without -high suffix, got:\n%s", spawnPinnedOut)
+		t.Fatalf("expected pinned composite model without -high suffix, got:\n%s", spawnPinnedOut)
 	}
 
 	mustRunV3(t, env, "models", "unpin", "--all")
@@ -61,10 +64,10 @@ func TestCUJ54_ModelAgnosticOrchestratorSwarmLineageAndRollout(t *testing.T) {
 		t.Fatalf("expected comments preserved in config.yaml after hq models unpin --all, got:\n%s", string(cfgAfterBytes))
 	}
 
-	// 2. `--orchestrator` defaults to `gemini-4-neon-high`, and `hq subagent --model=inherit` inherits parent journal model.
-	spawnOrchOut := mustRunV3(t, env, "spawn", "--orchestrator", "--task=coord-clean", "--dry-run", "--prompt=Coordinate wave build")
-	if !strings.Contains(spawnOrchOut, "--model=gemini-4-neon-high") {
-		t.Fatalf("expected default --orchestrator dry-run on gemini-4-neon-high, got:\n%s", spawnOrchOut)
+	// 2. `--tier=heavy` (and compatibility `--orchestrator`) default to `gemini-4-neon-high`, and `hq subagent --model=inherit` inherits parent journal model.
+	spawnHeavyOut := mustRunV3(t, env, "spawn", "--tier=heavy", "--task=coord-clean", "--dry-run", "--prompt=Coordinate wave build")
+	if !strings.Contains(spawnHeavyOut, "--model=gemini-4-neon-high") {
+		t.Fatalf("expected default --tier=heavy dry-run on gemini-4-neon-high, got:\n%s", spawnHeavyOut)
 	}
 
 	coordConv := "1083238f-8dd3-43b8-97e9-cf9dbbf69172"
