@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -678,5 +679,113 @@ func TestDispatchPendingEventsRetryResetsStaleLastSummary(t *testing.T) {
 	}
 	if got.LastSummary != "" {
 		t.Fatalf("expected stale LastSummary cleared on DispatchPendingEvents retry, got %q", got.LastSummary)
+	}
+}
+
+func TestDay0ShorthandMatchNoCarbonUpwardLeakAndSubagent429Retry(t *testing.T) {
+	vaultDir := t.TempDir()
+	parentConv := "11111111-2222-4333-8444-555555555555"
+	childConv := "66666666-7777-4888-8999-aaaaaaaaaaaa"
+
+	// 1. Journal model resolution for `--model=inherit`: numerical sort + composite orchestrator normalization
+	jDir := filepath.Join(vaultDir, "memory", "journal", "2026-11-29")
+	if err := os.MkdirAll(jDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(jDir, parentConv+"-2.json"), []byte(`{"modelName":"claude-opus-5-5-high"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(jDir, parentConv+"-10.json"), []byte(`{"modelName":"gemini-pro-orchestrator-neon"}`), 0o600)
+	if got := ResolveParentConversationModel(vaultDir, parentConv, ""); got != "gemini-4-neon-high" {
+		t.Fatalf("expected composite orchestrator parent to resolve to gemini-4-neon-high, got %q", got)
+	}
+	_ = os.WriteFile(filepath.Join(jDir, parentConv+"-11.json"), []byte(`{"modelName":"gemini-4-neon-high"}`), 0o600)
+	if got := ResolveParentConversationModel(vaultDir, parentConv, "medium"); got != "gemini-4-neon-medium" {
+		t.Fatalf("expected --model=inherit --depth=medium to resolve to gemini-4-neon-medium, got %q", got)
+	}
+
+	// 2. Day-0 shorthand (`xenon-high` -> `gemini-5-xenon-high`), zero upward Carbon leak on Neon fallback,
+	//    and symmetric 429 retry on SpawnSubagent (`Carbon` 429 -> `Neon` 200).
+	var startModels []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"clientModelConfigs": []map[string]interface{}{
+					{
+						"modelId":      "gemini-5-xenon-high",
+						"label":        "Gemini 5 Xenon (High)",
+						"modelOrAlias": map[string]interface{}{"model": "MODEL_XENON_HIGH"},
+					},
+					{
+						"modelId":      "gemini-4-carbon-high",
+						"modelOrAlias": map[string]interface{}{"model": "MODEL_CARBON_HIGH"},
+					},
+					{
+						"modelId":      "gemini-4-carbon-medium",
+						"modelOrAlias": map[string]interface{}{"model": "MODEL_CARBON_MED"},
+					},
+					{
+						"modelId":      "gemini-4-neon-medium",
+						"modelOrAlias": map[string]interface{}{"model": "MODEL_NEON_MED"},
+					},
+					{
+						"modelId":      "gemini-4-hydrogen-medium",
+						"modelOrAlias": map[string]interface{}{"model": "MODEL_HYDRO_MED"},
+					},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/StartCascade":
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			raw, _ := json.Marshal(body)
+			s := string(raw)
+			startModels = append(startModels, s)
+			if strings.Contains(s, "MODEL_CARBON_HIGH") {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"code":"resource_exhausted","message":"429 Too Many Requests"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"cascadeId": childConv})
+		case "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{})
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var day0Enum string
+	var day0Err error
+	day0Stderr := captureStderr(t, func() {
+		m, _, _ := ResolveModel("Test Xenon", "xenon", "high", "")
+		day0Enum, day0Err = ResolveModelEnum(srv.URL, "csrf-x", m)
+	})
+	if day0Err != nil || day0Enum != "MODEL_XENON_HIGH" || day0Stderr != "" {
+		t.Fatalf("expected Day-0 shorthand xenon-high -> MODEL_XENON_HIGH with empty stderr, got enum=%q err=%v stderr=%q", day0Enum, day0Err, day0Stderr)
+	}
+
+	// `gemini-4-neon-high` is omitted above while `gemini-4-carbon-medium` is present; must step down to `neon-medium` or `hydrogen-medium`, NEVER `carbon-medium`.
+	var neonFBEnum string
+	_ = captureStderr(t, func() {
+		neonFBEnum, _ = ResolveModelEnum(srv.URL, "csrf-x", "gemini-4-neon-high")
+	})
+	if neonFBEnum == "MODEL_CARBON_MED" || neonFBEnum == "MODEL_CARBON_HIGH" {
+		t.Fatalf("neon fallback leaked upward into Carbon deep tier: %q", neonFBEnum)
+	}
+	if neonFBEnum != "MODEL_NEON_MED" {
+		t.Fatalf("expected neon-high fallback to MODEL_NEON_MED, got %q", neonFBEnum)
+	}
+
+	// SpawnSubagent 429 retry: Carbon 429 -> steps down to Neon-Medium and succeeds
+	t.Setenv("HQ_ALLOW_LIVE_LS_DISCOVERY", "1")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", srv.URL)
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-x")
+	out, subErr := SpawnSubagent(vaultDir, parentConv, "[deep] agy-hq: Auditor", "Audit lock order", "gemini-4-carbon-high", "", false)
+	if subErr != nil {
+		t.Fatalf("expected SpawnSubagent 429 retry to succeed on Neon fallback, got err: %v", subErr)
+	}
+	if !strings.Contains(out, "gemini-4-neon-medium (fallback)") || len(startModels) != 2 {
+		t.Fatalf("expected 2 StartCascade attempts ending on gemini-4-neon-medium (fallback), got len=%d out=%q", len(startModels), out)
 	}
 }

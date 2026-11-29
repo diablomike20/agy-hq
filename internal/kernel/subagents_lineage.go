@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
@@ -29,14 +30,7 @@ func slugify(s string) string {
 }
 
 func inferTierFromModel(model string) string {
-	m := strings.ToLower(model)
-	if strings.Contains(m, "pro") || strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "opus") {
-		return "deep"
-	}
-	if strings.Contains(m, "flash_lite") || strings.Contains(m, "flash-lite") || strings.Contains(m, "low") {
-		return "quick"
-	}
-	return "standard"
+	return routing.ParseModelID(model).CanonicalTier()
 }
 
 // ParseSubagentRole extracts tier, scope, role title, normalized Title and TaskSlug from Role string.

@@ -234,14 +234,16 @@ func spawnTaskViaLS(vaultDir, title, prompt, modelID, workDir, projectID string,
 	reqBody := buildCascadeRequestBody(modelEnum, "", "", workDir, projectID)
 	cascadeID, err = startCascade(creds.BaseURL, creds.CSRFToken, reqBody)
 	if err != nil {
-		if isQuotaExhaustedError(err.Error()) && !strings.Contains(usedModel, "flash") && !strings.Contains(usedModel, "hydrogen") {
-			fallbackModel := resolveRoutineFallbackModel(vaultDir)
-			if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, fallbackModel); fbEnumErr == nil {
-				fbReqBody := buildCascadeRequestBody(fbEnum, "", "", workDir, projectID)
-				if fbCascadeID, fbErr := startCascade(creds.BaseURL, creds.CSRFToken, fbReqBody); fbErr == nil {
-					cascadeID = fbCascadeID
-					usedModel = fallbackModel + " (fallback)"
-					err = nil
+		if isQuotaExhaustedError(err.Error()) {
+			for _, fbModel := range select429FallbackLadder(vaultDir, usedModel) {
+				if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, fbModel); fbEnumErr == nil {
+					fbReqBody := buildCascadeRequestBody(fbEnum, "", "", workDir, projectID)
+					if fbCascadeID, fbErr := startCascade(creds.BaseURL, creds.CSRFToken, fbReqBody); fbErr == nil {
+						cascadeID = fbCascadeID
+						usedModel = fbModel + " (fallback)"
+						err = nil
+						break
+					}
 				}
 			}
 		}
@@ -388,14 +390,16 @@ func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID strin
 			}
 			stdoutStr, combinedStr, err := runAgentAPI(modelID)
 			if err != nil {
-				// Quota-aware fallback: if a non-Hydrogen/non-Flash model hit 429, retry once on fallback_on_429 (or routine tier)
-				if isQuotaExhaustedError(combinedStr) && !strings.Contains(modelID, "flash") && !strings.Contains(modelID, "hydrogen") {
-					fallbackModel := resolveRoutineFallbackModel(vaultDir)
-					if fbStdout, fbCombined, fbErr := runAgentAPI(fallbackModel); fbErr == nil {
-						modelID = fallbackModel + " (fallback)"
-						stdoutStr = fbStdout
-						combinedStr = fbCombined
-						err = nil
+				// Quota-aware fallback: step down along tier ladder (`deep -> standard -> fallback_on_429`) on 429
+				if isQuotaExhaustedError(combinedStr) {
+					for _, fbModel := range select429FallbackLadder(vaultDir, modelID) {
+						if fbStdout, fbCombined, fbErr := runAgentAPI(fbModel); fbErr == nil {
+							modelID = fbModel + " (fallback)"
+							stdoutStr = fbStdout
+							combinedStr = fbCombined
+							err = nil
+							break
+						}
 					}
 				}
 			}
@@ -461,14 +465,16 @@ func recordFrontDeskSubagentQuota(vaultDir, slug, role, modelID, status, outcome
 // via LanguageServerService/StartCascade (with parentConversationId, subagentDescriptor, and agentScriptItem)
 // followed by delivering the initial prompt from parentConvID.
 func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (string, error) {
-	if modelID == "" {
-		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, "", "", "")
-	} else if !strings.HasPrefix(strings.TrimSpace(modelID), "MODEL_") {
-		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, modelID, "", "")
-	}
 	parentConvID = strings.TrimSpace(parentConvID)
 	if parentConvID == "" {
 		parentConvID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+	}
+	if strings.EqualFold(strings.TrimSpace(modelID), "inherit") {
+		modelID = ResolveParentConversationModel(vaultDir, parentConvID, "")
+	} else if modelID == "" {
+		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, "", "", "")
+	} else if !strings.HasPrefix(strings.TrimSpace(modelID), "MODEL_") {
+		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, modelID, "", "")
 	}
 	role = strings.TrimSpace(role)
 	if role == "" {
@@ -510,6 +516,20 @@ func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir s
 	}
 	reqBody := buildCascadeRequestBody(modelEnum, parentConvID, role, workspaceDir, candProjID)
 	cascadeID, err := startCascade(creds.BaseURL, creds.CSRFToken, reqBody)
+	if err != nil && isQuotaExhaustedError(err.Error()) {
+		for _, fbModel := range select429FallbackLadder(vaultDir, modelID) {
+			if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, fbModel); fbEnumErr == nil {
+				fbReqBody := buildCascadeRequestBody(fbEnum, parentConvID, role, workspaceDir, candProjID)
+				if fbCascadeID, fbErr := startCascade(creds.BaseURL, creds.CSRFToken, fbReqBody); fbErr == nil {
+					cascadeID = fbCascadeID
+					modelID = fbModel + " (fallback)"
+					tier, scope, _, title, slug = ParseSubagentRole(role, fbModel)
+					err = nil
+					break
+				}
+			}
+		}
+	}
 	if err != nil {
 		return "", err
 	}

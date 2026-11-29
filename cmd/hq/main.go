@@ -512,6 +512,8 @@ func main() {
 		runTimezoneCLI(vaultDir, os.Args[2:])
 	case "monitor":
 		runMonitorCLI(vaultDir, os.Args[2:])
+	case "models":
+		runModelsCLI(vaultDir, os.Args[2:])
 
 	default:
 		printUsage()
@@ -553,6 +555,7 @@ Commands:
   ideas <list|promote|snooze|dismiss> Triage non-interrupting proactive suggestions
   spaces <list|active|pin|hide|auto>  Manage schedule-aware Console Spaces
   obs <tokens|top|inspect|anomalies|budget|reconcile>  Token, prefix cache, latency & context observability
+  models [list|pin|unpin] [--json]    Inspect live Antigravity models, 7d cache hit rates & Vault tier pins
   memory <status|topics|add-fact|prune-fact|forget|entities|add-entity|lookup|compact|verify-transcript|commit>  4-layer living memory engine
   rsi <mine|hypothesize|verify|propose|apply|ablate|export|migrate-overlays|status>  Two-Tier 4-Stage Agent Recursive Self-Improvement engine
   ci <check-pii|check-harness|scrub-history|pre-commit|pre-push|install-hooks>  CI/CD PII & Harness verification

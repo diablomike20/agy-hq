@@ -37,10 +37,10 @@
 ## 3. Smart Model & Thinking-Depth Routing
 
 - **User Override First:** Always honor explicit user model/depth requests:
-  - Coarse Gemini subagent aliases (`inherit`, `flash_lite`, `flash`, `pro`): `invoke_subagent(Model=...)`.
-  - Exact thinking depth or cross-family nested subagent (`neon`, `hydrogen`, `carbon`, `claude-sonnet-5-5-high`, `claude-opus-5-5-high`, `--depth=low|medium|high|xhigh`): `hq subagent --model=<model> --depth=<depth> --role="[<tier>] <scope>: <role>" --prompt="..."`.
-  - Dedicated sidebar Task Conversation: `hq spawn --task=<slug> --model=... --depth=... --prompt="..."`.
-- **Default Complexity Matrix:** `quick` (`gemini-4-hydrogen-low` / `flash_lite`) for polling/lookups; `routine` (`gemini-4-hydrogen-medium`) for Front Desk, Morning Brief, & routine filing checks; `standard` (`gemini-4-neon-medium` / `flash`) for feature coding, bug fixes, & unit tests; `heavy` (`gemini-4-neon-high` / `flash`) for exhaustive multi-file debugging/refactors; `deep-medium` (`gemini-4-neon-high` / `pro`) for nightly sleep consolidation & research memos; `deep` (`gemini-4-carbon-high` / `pro`) for Phase 1 RFCs, security/concurrency audits, & thesis falsification (`KC-1` breaches).
+  - Same-family native subagent (`Neon -> Neon` or `Hydrogen -> Hydrogen`): `invoke_subagent` with `Model="inherit"` (default). Native `Model="flash"` and `"flash_lite"` always route to `Hydrogen` (`routine`/`quick`), never `Neon`.
+  - Cross-family subagent (e.g., from `Hydrogen` `[HQ] Front Desk` to `Neon` `standard`/`heavy`, or to `Claude`/`Carbon`), exact thinking depth (`--depth=low|medium|high|xhigh`), or Day-0 model IDs: `hq subagent --tier=<tier> [--model=<model|inherit>] [--depth=<depth>] --role="[<tier>] <scope>: <role>" --prompt="..."`.
+  - Dedicated sidebar Task Conversation or multi-wave coordinator: `hq spawn --task=<slug> [--orchestrator | --tier=...] [--model=...] [--depth=...] --prompt="..."` (`hq models` inspects live models & pins).
+- **Default Complexity Matrix:** `quick` (`gemini-4-hydrogen-low` / `flash_lite`) for polling/lookups; `routine` (`gemini-4-hydrogen-medium` / `flash`) for Front Desk, Morning Brief, & routine filing checks; `standard` (`gemini-4-neon-medium`) for feature coding, bug fixes, & unit tests; `heavy` (`gemini-4-neon-high`) for exhaustive multi-file debugging/refactors; `orchestrator` (`gemini-4-neon-high` default, independently pinnable via `hq models pin orchestrator ...`) for multi-agent coordinators (`/boost`, `/swarm` on direct `Neon`, or 3-wave `swe-pulse`; avoid stacking `/boost`/`/swarm`/`/teamwork` on dual-model `Orchestrator`); `deep-medium` (`gemini-4-neon-high`) for nightly sleep consolidation & research memos; `deep` (`gemini-4-carbon-high` / `pro`) for Phase 1 RFCs, security/concurrency audits, & thesis falsification (`KC-1` breaches).
 
 ## 4. Approval-Bound Outbound Execution (`hq propose` + `ask_question`)
 

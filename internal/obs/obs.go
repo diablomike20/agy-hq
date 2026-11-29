@@ -14,6 +14,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
@@ -304,31 +305,12 @@ type DashboardSummary struct {
 
 // ModelCanonicalTier derives "quick", "standard", or "deep" strictly from a model identifier.
 func ModelCanonicalTier(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if strings.Contains(m, "pro") || strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "opus") || strings.Contains(m, "sonnet") {
-		return "deep"
-	}
-	if strings.Contains(m, "flash_lite") || strings.Contains(m, "flash-lite") || strings.HasSuffix(m, "-low") {
-		return "quick"
-	}
-	return "standard"
+	return routing.ParseModelID(model).CanonicalTier()
 }
 
-// ModelFamily classifies a model string into its UI model family ("claude", "carbon", "neon", "hydrogen", "other").
+// ModelFamily classifies a model string into its UI model family ("claude", "carbon", "neon", "hydrogen", <future-family>, or "other").
 func ModelFamily(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.Contains(m, "claude") || strings.Contains(m, "opus") || strings.Contains(m, "sonnet"):
-		return "claude"
-	case strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "pro"):
-		return "carbon"
-	case strings.Contains(m, "neon"):
-		return "neon"
-	case strings.Contains(m, "hydrogen") || strings.Contains(m, "flash"):
-		return "hydrogen"
-	default:
-		return "other"
-	}
+	return routing.ParseModelID(model).UIFamily()
 }
 
 // NormalizeTier infers "quick", "standard", or "deep" from tier and model strings.
@@ -349,34 +331,7 @@ func NormalizeTier(tier, model string) string {
 // ModelRatesPerMillion returns API-equivalent USD rates per 1M tokens (input, cacheRead, output)
 // derived strictly from the executed model when known, falling back to fallbackTier only when model is empty.
 func ModelRatesPerMillion(model, fallbackTier string) (inPerM, cachePerM, outPerM float64) {
-	m := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.Contains(m, "opus"):
-		return 5.00, 0.50, 25.00
-	case strings.Contains(m, "sonnet"):
-		return 3.00, 0.30, 15.00
-	case strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "pro"):
-		return 1.25, 0.3125, 10.00
-	case strings.Contains(m, "neon"):
-		return 0.50, 0.125, 3.00
-	case strings.Contains(m, "flash_lite") || strings.Contains(m, "flash-lite") || strings.HasSuffix(m, "-low"):
-		return 0.10, 0.025, 0.40
-	case strings.Contains(m, "hydrogen-medium") || m == "flash":
-		return 0.25, 0.0625, 1.50
-	case strings.Contains(m, "hydrogen") || strings.Contains(m, "flash"):
-		return 0.30, 0.075, 2.50
-	case m == "" || m == "inherit" || m == "auto":
-		switch NormalizeTier(fallbackTier, "") {
-		case "deep":
-			return 1.25, 0.3125, 10.00
-		case "quick":
-			return 0.10, 0.025, 0.40
-		default:
-			return 0.30, 0.075, 2.50
-		}
-	default:
-		return 0.30, 0.075, 2.50
-	}
+	return routing.ParseModelID(model).RatesPerMillion(NormalizeTier(fallbackTier, ""))
 }
 
 // ComputeQuotaCostAndSavings calculates estimated API-equivalent USD cost, prefix-cache USD savings,

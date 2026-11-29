@@ -12,13 +12,15 @@ import (
 )
 
 var (
-	reDeepHighOnlyTask = regexp.MustCompile(`(?i)\b(architect|architecture|design|security|audit|race\s+condition|root\s+cause|falsif|kc-?1|breach|rfc)\b`)
-	reDeepTask         = regexp.MustCompile(`(?i)\b(architect|architecture|design|security|audit|race\s+condition|root\s+cause|thesis|falsif|kc-?1|breach|rfc|complex|deep)\b`)
-	reDeepMediumTask   = regexp.MustCompile(`(?i)\b(sleep[- ]?consolidat\w*|consolidat(?:e|ion)|dreaming|research\s+memo|deep\s+research)\b`)
-	reHeavySweepTask   = regexp.MustCompile(`(?i)\b(exhaustive|multi[- ]?file\s+refactor\w*|hard\s+e2e|e2e\s+debug\w*|test\s+debug\w*|sweep)\b`)
-	reRoutineTask      = regexp.MustCompile(`(?i)\b(morning[- ]?brief|edgar[- ]?close[- ]?watch|close\s+watch|filing\s+extract\w*|multi[- ]?source\s+summar\w*|brief)\b`)
-	reQuickTask        = regexp.MustCompile(`(?i)\b(triage|status|summary|summarize|list|format|lint|typo|quick|hiive|poll\w*|lookup)\b`)
-	rePromptModelHint  = regexp.MustCompile(`(?i)\b(?:use|with|on)\s+(opus|sonnet|carbon|argon|hydrogen|neon|flash_lite|flash-lite|flash)\b`)
+	reDeepHighOnlyTask  = regexp.MustCompile(`(?i)\b(architect|architecture|design|security|audit|race\s+condition|root\s+cause|falsif|kc-?1|breach|rfc)\b`)
+	reDeepTask          = regexp.MustCompile(`(?i)\b(architect|architecture|design|security|audit|race\s+condition|root\s+cause|thesis|falsif|kc-?1|breach|rfc|complex|deep)\b`)
+	rePhase2ImplGuard   = regexp.MustCompile(`(?i)\b(?:implement\w*|cod(?:e|ing)|build\w*|execut\w*|ship\w*|start\w*)\s+phase[- ]?[2-9][a-z]?\b|\bphase[- ]?[2-9][a-z]?\s+(?:implement\w*|cod(?:e|ing)|execution|build\w*)\b`)
+	reDeepAuditOverride = regexp.MustCompile(`(?i)\b(security\s+audit|concurrency\s+audit|race\s+condition|kc-?1|falsif|breach)\b`)
+	reDeepMediumTask    = regexp.MustCompile(`(?i)\b(sleep[- ]?consolidat\w*|consolidat(?:e|ion)|dreaming|research\s+memo|deep\s+research)\b`)
+	reHeavySweepTask    = regexp.MustCompile(`(?i)\b(exhaustive|multi[- ]?file\s+refactor\w*|hard\s+e2e|e2e\s+debug\w*|test\s+debug\w*|sweep)\b`)
+	reRoutineTask       = regexp.MustCompile(`(?i)\b(morning[- ]?brief|edgar[- ]?close[- ]?watch|close\s+watch|filing\s+extract\w*|multi[- ]?source\s+summar\w*|brief)\b`)
+	reQuickTask         = regexp.MustCompile(`(?i)\b(triage|status|summary|summarize|list|format|lint|typo|quick|hiive|poll\w*|lookup)\b`)
+	rePromptModelHint   = regexp.MustCompile(`(?i)\b(?:use|with|on)\s+(opus|sonnet|carbon|argon|hydrogen|neon|flash_lite|flash-lite|flash)\b`)
 )
 
 // TierTarget holds the concrete model ID and subagent coarse alias for a logical tier.
@@ -53,8 +55,8 @@ type Result struct {
 	Source        string `json:"source"` // "explicit" | "vault" | "pack:<name>" | "builtin"
 }
 
-// NormalizeLogicalTier normalizes tier aliases to canonical 6-tier names:
-// quick, routine, standard, heavy, deep_routine, deep.
+// NormalizeLogicalTier normalizes tier aliases to canonical 7-tier names:
+// quick, routine, standard, heavy, orchestrator, deep_routine, deep.
 func NormalizeLogicalTier(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "quick":
@@ -63,6 +65,8 @@ func NormalizeLogicalTier(raw string) string {
 		return "routine"
 	case "heavy", "sweep", "xhigh", "standard-xhigh":
 		return "heavy"
+	case "orchestrator", "coord", "coordinator":
+		return "orchestrator"
 	case "deep-medium", "deep_medium", "deep-routine", "deep_routine", "consolidation", "research":
 		return "deep_routine"
 	case "deep":
@@ -86,32 +90,21 @@ func canonicalBucketForLogical(logical string) string {
 }
 
 func inferSubagentAlias(modelID, logicalTier string) string {
-	m := strings.ToLower(strings.TrimSpace(modelID))
-	switch {
-	case strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "opus") || strings.Contains(m, "sonnet") || strings.Contains(m, "-pro"):
-		return "pro"
-	case strings.HasSuffix(m, "-low") && (strings.Contains(m, "hydrogen") || strings.Contains(m, "neon") || strings.Contains(m, "flash")):
-		return "flash_lite"
-	case logicalTier == "quick":
-		return "flash_lite"
-	case logicalTier == "deep" || logicalTier == "deep_routine":
-		return "pro"
-	default:
-		return "flash"
-	}
+	return ParseModelID(modelID).SubagentAlias(logicalTier)
 }
 
 func inferLogicalTierFromPrompt(prompt string) string {
+	phase2Impl := rePhase2ImplGuard.MatchString(prompt) && !reDeepAuditOverride.MatchString(prompt)
 	switch {
-	case reDeepMediumTask.MatchString(prompt) && !reDeepHighOnlyTask.MatchString(prompt):
+	case reDeepMediumTask.MatchString(prompt) && (!reDeepHighOnlyTask.MatchString(prompt) || phase2Impl):
 		return "deep_routine"
-	case reHeavySweepTask.MatchString(prompt) && !reDeepHighOnlyTask.MatchString(prompt):
+	case reHeavySweepTask.MatchString(prompt) && (!reDeepHighOnlyTask.MatchString(prompt) || phase2Impl):
 		return "heavy"
-	case reRoutineTask.MatchString(prompt) && !reDeepHighOnlyTask.MatchString(prompt):
+	case reRoutineTask.MatchString(prompt) && (!reDeepHighOnlyTask.MatchString(prompt) || phase2Impl):
 		return "routine"
-	case reDeepTask.MatchString(prompt):
+	case !phase2Impl && reDeepTask.MatchString(prompt):
 		return "deep"
-	case reQuickTask.MatchString(prompt):
+	case reQuickTask.MatchString(prompt) && !phase2Impl:
 		return "quick"
 	default:
 		return "standard"
@@ -124,6 +117,15 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 	depth := strings.ToLower(strings.TrimSpace(explicitDepth))
 	model := strings.ToLower(strings.TrimSpace(explicitModel))
 	tier := strings.ToLower(strings.TrimSpace(explicitTier))
+	isOrchTier := NormalizeLogicalTier(explicitTier) == "orchestrator"
+
+	if model == "inherit" {
+		normT := NormalizeLogicalTier(explicitTier)
+		if normT == "" {
+			normT = inferLogicalTierFromPrompt(prompt)
+		}
+		return "inherit", canonicalBucketForLogical(normT), "inherit"
+	}
 
 	if model == "" {
 		if m := rePromptModelHint.FindStringSubmatch(prompt); len(m) == 2 {
@@ -150,6 +152,15 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 			model = "gemini-4-hydrogen"
 		}
 		subagentModel = "flash"
+	case "orchestrator", "coord", "coordinator":
+		tier = "standard"
+		inferredDepth = "high"
+		if model == "" {
+			model = "gemini-4-neon"
+		} else if model == "hydrogen" || model == "gemini-4-hydrogen" {
+			inferredDepth = "xhigh"
+		}
+		subagentModel = "inherit"
 	case "heavy", "sweep", "xhigh", "standard-xhigh":
 		tier = "standard"
 		inferredDepth = "high"
@@ -188,6 +199,16 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 		depth = inferredDepth
 	}
 
+	if parsed := ParseModelID(model); parsed.Kind == ModelKindComposite {
+		if strings.TrimSpace(explicitTier) == "" {
+			tier = parsed.CanonicalTier()
+		}
+		if isOrchTier {
+			return model, tier, "inherit"
+		}
+		return model, tier, parsed.SubagentAlias(tier)
+	}
+
 	isMultiDepthBase := model == "gemini-4-hydrogen" || model == "gemini-4-carbon" || model == "gemini-4-neon"
 	switch model {
 	case "neon", "gemini-4-neon":
@@ -196,6 +217,8 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 			subagentModel = "pro"
 		} else if depth == "low" || tier == "quick" {
 			subagentModel = "flash_lite"
+		} else if isOrchTier {
+			subagentModel = "inherit"
 		} else {
 			subagentModel = "flash"
 		}
@@ -248,6 +271,8 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 				}
 			} else if tier == "deep" {
 				subagentModel = "pro"
+			} else if isOrchTier {
+				subagentModel = "inherit"
 			} else {
 				subagentModel = "flash"
 				if strings.TrimSpace(explicitTier) == "" {
@@ -370,9 +395,15 @@ func LoadVaultRouting(vaultDir string) (VaultRoutingConfig, bool) {
 	return cfg, len(cfg.Tiers) > 0 || cfg.FrontDeskModel != "" || cfg.FallbackOn429 != ""
 }
 
+// ApplyExplicitDepth replaces or appends `-<depth>` on standard multi-depth model IDs,
+// preserving `inherit` and composite router IDs verbatim.
+func ApplyExplicitDepth(modelID, explicitDepth string) string {
+	return applyExplicitDepth(modelID, explicitDepth)
+}
+
 func applyExplicitDepth(modelID, explicitDepth string) string {
 	d := strings.ToLower(strings.TrimSpace(explicitDepth))
-	if d == "" {
+	if d == "" || strings.EqualFold(strings.TrimSpace(modelID), "inherit") || ParseModelID(modelID).Kind == ModelKindComposite {
 		return modelID
 	}
 	for _, suf := range []string{"-low", "-medium", "-high", "-xhigh"} {
@@ -383,13 +414,23 @@ func applyExplicitDepth(modelID, explicitDepth string) string {
 	return modelID + "-" + d
 }
 
+// BuiltinDefaultModel returns the built-in default model ID for a logical tier or routing target.
+func BuiltinDefaultModel(target string) string {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "front_desk_model", "front_desk", "fallback_on_429":
+		return "gemini-4-hydrogen-medium"
+	default:
+		return builtinDefaultModelForLogical(NormalizeLogicalTier(target))
+	}
+}
+
 func builtinDefaultModelForLogical(logical string) string {
 	switch logical {
 	case "quick":
 		return "gemini-4-hydrogen-low"
 	case "routine":
 		return "gemini-4-hydrogen-medium"
-	case "heavy":
+	case "heavy", "orchestrator":
 		return "gemini-4-neon-high"
 	case "deep_routine":
 		return "gemini-4-neon-high"
@@ -497,15 +538,14 @@ func CustomFallbackCandidates(vaultDir, requestedModel string) []string {
 	reqNorm := strings.ToLower(strings.TrimSpace(requestedModel))
 
 	var tierOrder []string
+	parsedReq := ParseModelID(reqNorm)
 	switch {
-	case strings.Contains(reqNorm, "carbon") || strings.Contains(reqNorm, "argon") ||
-		strings.Contains(reqNorm, "opus") || strings.Contains(reqNorm, "sonnet") ||
-		strings.Contains(reqNorm, "pro"):
-		tierOrder = []string{"deep", "deep_routine", "standard", "routine", "quick"}
-	case strings.Contains(reqNorm, "lite") || strings.Contains(reqNorm, "-low") || strings.Contains(reqNorm, "flash"):
+	case parsedReq.IsDeepClass():
+		tierOrder = []string{"deep", "deep_routine", "orchestrator", "heavy", "standard", "routine", "quick"}
+	case parsedReq.IsQuickClass() || parsedReq.Family == "flash" || parsedReq.Family == "hydrogen":
 		tierOrder = []string{"quick", "routine", "standard"}
 	default:
-		tierOrder = []string{"standard", "routine", "quick", "deep_routine"}
+		tierOrder = []string{"orchestrator", "heavy", "standard", "routine", "quick", "deep_routine"}
 	}
 
 	seen := make(map[string]bool)
@@ -567,6 +607,17 @@ func Resolve(vaultDir string, req Request) Result {
 	fallback := vaultCfg.FallbackOn429
 	packs := loadOptedInPackRoutings(vaultDir)
 
+	if strings.EqualFold(explicitM, "inherit") {
+		return Result{
+			ModelID:       "inherit",
+			CanonicalTier: canonicalBucketForLogical(logical),
+			LogicalTier:   logical,
+			SubagentModel: "inherit",
+			FallbackModel: fallback,
+			Source:        "explicit",
+		}
+	}
+
 	if coarseLogical, isCoarse := coarseAliasLogicalTier(explicitM, req.ExplicitTier); isCoarse {
 		packCoarse, packCoarseName := lookupPackRoutingModel(packs, coarseLogical)
 		if hasVaultCfg {
@@ -608,6 +659,21 @@ func Resolve(vaultDir string, req Request) Result {
 
 	if packModel != "" {
 		return buildPackTierResult(packModel, packName, logical, req.ExplicitDepth, fallback)
+	}
+
+	// `orchestrator` inherits any customized `heavy` override when `orchestrator` itself is unpinned.
+	if logical == "orchestrator" {
+		packHeavy, packHeavyName := lookupPackRoutingModel(packs, "heavy")
+		if hasVaultCfg {
+			if heavyTarget, ok := vaultCfg.Tiers["heavy"]; ok && strings.TrimSpace(heavyTarget.Model) != "" {
+				if strings.TrimSpace(heavyTarget.Model) != builtinDefaultModelForLogical("heavy") {
+					return buildVaultTierResult(TierTarget{Model: heavyTarget.Model}, "orchestrator", req.ExplicitDepth, fallback)
+				}
+			}
+		}
+		if packHeavy != "" {
+			return buildPackTierResult(packHeavy, packHeavyName, "orchestrator", req.ExplicitDepth, fallback)
+		}
 	}
 
 	m, cTier, sub := ResolveBuiltin(req.Prompt, "", req.ExplicitDepth, req.ExplicitTier)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/webui"
 	"github.com/zjshen14/agy-hq/internal/worktree"
@@ -390,9 +391,10 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 	parentConv := fs.String("parent", "", "Optional parent conversation ID when --subagent is set (defaults to ANTIGRAVITY_CONVERSATION_ID)")
 	asSubagent := fs.Bool("subagent", false, "Launch as a nested child subagent under the parent conversation instead of a top-level sidebar thread")
 	prompt := fs.String("prompt", "", "Task instructions for the new conversation")
-	model := fs.String("model", "", "Optional model override (neon, hydrogen, flash, carbon, sonnet, opus, or full model ID)")
+	model := fs.String("model", "", "Optional model override (inherit, neon, hydrogen, flash, carbon, sonnet, opus, or full model ID)")
 	depth := fs.String("depth", "", "Optional thinking depth override (low, medium, high, xhigh)")
-	tier := fs.String("tier", "", "Optional complexity tier override (quick, routine, standard, heavy, deep-medium, deep)")
+	tier := fs.String("tier", "", "Optional complexity tier override (quick, routine, standard, heavy, orchestrator, deep-medium, deep)")
+	orchestrator := fs.Bool("orchestrator", false, "Use the orchestrator coordinator routing tier (shorthand for --tier=orchestrator)")
 	titleOverride := fs.String("title", "", "Optional custom conversation title")
 	scopeOverride := fs.String("scope", "", "Optional custom task scope")
 	ephemeral := fs.Bool("ephemeral", false, "Mark task as ephemeral (excluded from nightly sleep-consolidate and RSI mining)")
@@ -401,7 +403,7 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 	dryRun := fs.Bool("dry-run", false, "Simulate agentapi spawn")
 	_ = fs.Parse(args)
 	if *prompt == "" || (*taskName == "" && *role == "") {
-		fmt.Fprintln(os.Stderr, "usage: hq spawn --task=<slug> [--subagent] [--parent=<conv-id>] [--role=\"...\"] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--tier=quick|routine|standard|heavy|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--force] [--ignore-budget] --prompt=\"...\"")
+		fmt.Fprintln(os.Stderr, "usage: hq spawn --task=<slug> [--orchestrator] [--subagent] [--parent=<conv-id>] [--role=\"...\"] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--tier=quick|routine|standard|heavy|orchestrator|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--force] [--ignore-budget] --prompt=\"...\"")
 		os.Exit(1)
 	}
 	if strings.TrimSpace(*workspaceSpec) != "" && strings.TrimSpace(*repoSpec) != "" {
@@ -412,15 +414,29 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		fmt.Fprintln(os.Stderr, "hq spawn: --share-from requires --workspace=<provider-fqid>")
 		os.Exit(1)
 	}
+	effectiveTier := strings.TrimSpace(*tier)
+	if *orchestrator && effectiveTier == "" {
+		effectiveTier = "orchestrator"
+	}
 	isForced := *force || *ignoreBudget
-	resolvedModel, resolvedTier, _ := kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, *tier)
+	var resolvedModel, resolvedTier string
+	if strings.EqualFold(strings.TrimSpace(*model), "inherit") {
+		resolvedModel = kernel.ResolveParentConversationModel(vaultDir, *parentConv, *depth)
+		resolvedTier = routing.ParseModelID(resolvedModel).CanonicalTier()
+	} else {
+		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, effectiveTier)
+	}
+	displayTier := resolvedTier
+	if routing.NormalizeLogicalTier(effectiveTier) == "orchestrator" {
+		displayTier = "orchestrator"
+	}
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
 	if *asSubagent {
-		runSubagentSpawnCLI(rootDir, vaultDir, "hq spawn --subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)
+		runSubagentSpawnCLI(rootDir, vaultDir, "hq spawn --subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, displayTier, *dryRun, isForced)
 		return
 	}
 	if strings.TrimSpace(*workspaceSpec) != "" {
-		wsTitle := fmt.Sprintf("[Task:%s] %s (%s/%s)", scope, *taskName, resolvedTier, resolvedModel)
+		wsTitle := fmt.Sprintf("[Task:%s] %s (%s/%s)", scope, *taskName, displayTier, resolvedModel)
 		if *titleOverride != "" {
 			wsTitle = *titleOverride
 		}
@@ -469,7 +485,7 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		}
 		fullPrompt = fmt.Sprintf("Work inside the isolated git worktree at %s.\n\nTask: %s", wtDir, *prompt)
 	}
-	title := fmt.Sprintf("[Task:%s] %s (%s/%s)", scope, *taskName, resolvedTier, resolvedModel)
+	title := fmt.Sprintf("[Task:%s] %s (%s/%s)", scope, *taskName, displayTier, resolvedModel)
 	if *titleOverride != "" {
 		title = *titleOverride
 	}
@@ -533,21 +549,36 @@ func runSubagentCLI(rootDir, vaultDir string, args []string) {
 	taskName := fs.String("task", "", "Optional worktree task slug")
 	scopeOverride := fs.String("scope", "", "Optional custom task scope")
 	prompt := fs.String("prompt", "", "Task instructions for the nested subagent")
-	model := fs.String("model", "", "Optional model override (neon, hydrogen, flash, carbon, sonnet, opus, or full model ID)")
+	model := fs.String("model", "", "Optional model override (inherit, neon, hydrogen, flash, carbon, sonnet, opus, or full model ID)")
 	depth := fs.String("depth", "", "Optional thinking depth override (low, medium, high, xhigh)")
-	tier := fs.String("tier", "", "Optional complexity tier override (quick, routine, standard, heavy, deep-medium, deep)")
+	tier := fs.String("tier", "", "Optional complexity tier override (quick, routine, standard, heavy, orchestrator, deep-medium, deep)")
+	orchestrator := fs.Bool("orchestrator", false, "Use the orchestrator coordinator routing tier (shorthand for --tier=orchestrator)")
 	force := fs.Bool("force", false, "Force spawn even if quota circuit breaker is open")
 	ignoreBudget := fs.Bool("ignore-budget", false, "Alias for --force to bypass daily token budget circuit breaker")
 	dryRun := fs.Bool("dry-run", false, "Simulate subagent spawn")
 	_ = fs.Parse(args)
 	if *prompt == "" || (*role == "" && *taskName == "") {
-		fmt.Fprintln(os.Stderr, "usage: hq subagent --role=\"[<tier>] <scope>: <role>\" [--tier=quick|routine|standard|heavy|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--parent=<conv-id>] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--task=<slug>] [--force] [--ignore-budget] --prompt=\"...\"")
+		fmt.Fprintln(os.Stderr, "usage: hq subagent --role=\"[<tier>] <scope>: <role>\" [--orchestrator] [--tier=quick|routine|standard|heavy|orchestrator|deep-medium|deep] [--model=...] [--depth=low|medium|high|xhigh] [--parent=<conv-id>] [--repo=<repo> | --workspace=<provider-fqid>[:<id>] [--share-from=<key-or-id>]] [--task=<slug>] [--force] [--ignore-budget] --prompt=\"...\"")
 		os.Exit(1)
 	}
+	effectiveTier := strings.TrimSpace(*tier)
+	if *orchestrator && effectiveTier == "" {
+		effectiveTier = "orchestrator"
+	}
 	isForced := *force || *ignoreBudget
-	resolvedModel, resolvedTier, _ := kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, *tier)
+	var resolvedModel, resolvedTier string
+	if strings.EqualFold(strings.TrimSpace(*model), "inherit") {
+		resolvedModel = kernel.ResolveParentConversationModel(vaultDir, *parentConv, *depth)
+		resolvedTier = routing.ParseModelID(resolvedModel).CanonicalTier()
+	} else {
+		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, effectiveTier)
+	}
+	displayTier := resolvedTier
+	if routing.NormalizeLogicalTier(effectiveTier) == "orchestrator" {
+		displayTier = "orchestrator"
+	}
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
-	runSubagentSpawnCLI(rootDir, vaultDir, "hq subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)
+	runSubagentSpawnCLI(rootDir, vaultDir, "hq subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, displayTier, *dryRun, isForced)
 
 }
 

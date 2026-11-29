@@ -1472,7 +1472,7 @@ function renderTokensTab(obs) {
     if (fams.length > 0 && wb.uncachedTokens > 0) {
       let bHtml = '', lHtml = '';
       for (const f of fams) {
-        const meta = FAMILY_META[f.family] || FAMILY_META.other;
+        const meta = FAMILY_META[f.family] || { label: (f.family ? f.family.charAt(0).toUpperCase() + f.family.slice(1) : 'Other'), color: FAMILY_META.other.color };
         const pct = Math.max(1, (f.uncachedTokens / wb.uncachedTokens) * 100);
         bHtml += '<span style="width:' + pct.toFixed(1) + '%;background:' + meta.color + '" title="' + escapeHTML(meta.label + ': ' + fmtTokens(f.uncachedTokens) + ' (' + fmtUSD(f.estCostUsd) + ')') + '"></span>';
         lHtml += '<span><i class="legend-dot" style="background:' + meta.color + '"></i>' + escapeHTML(meta.label) + ': <strong>' + fmtTokens(f.uncachedTokens) + '</strong> (' + fmtUSD(f.estCostUsd) + ')</span>';

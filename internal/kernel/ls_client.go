@@ -710,6 +710,23 @@ func matchLiveModelConfig(configs []lsModelConfig, candidate string) (lsModelCon
 			return cfg, true
 		}
 	}
+	// Day-0 vendorless/generationless shorthand match (e.g. `xenon-high` or `krypton` -> `gemini-5-xenon-high`).
+	candP := routing.ParseModelID(candNorm)
+	if candP.Vendor == "" && candP.Gen == "" && candP.Family != "" && candP.Kind != routing.ModelKindComposite {
+		suf := "-" + candNorm
+		sufDot := "-" + candDot
+		for _, cfg := range configs {
+			idLow := strings.ToLower(strings.TrimSpace(cfg.ModelID))
+			lblSlug := strings.ReplaceAll(normalizeModelLabelSlug(cfg.Label), ".", "-")
+			if strings.HasSuffix(idLow, suf) || strings.HasSuffix(lblSlug, sufDot) {
+				return cfg, true
+			}
+			cfgP := routing.ParseModelID(idLow)
+			if cfgP.Family == candP.Family && (candP.Depth == "" || cfgP.Depth == candP.Depth) {
+				return cfg, true
+			}
+		}
+	}
 	return lsModelConfig{}, false
 }
 
@@ -722,12 +739,11 @@ func selectLiveFallbackModelConfig(requestedNorm string, customCandidates []stri
 			return cfg, true
 		}
 	}
+	parsed := routing.ParseModelID(requestedNorm)
 	var candidates []string
 	var familyKeywords []string
 	switch {
-	case strings.Contains(requestedNorm, "carbon") || strings.Contains(requestedNorm, "argon") ||
-		strings.Contains(requestedNorm, "opus") || strings.Contains(requestedNorm, "sonnet") ||
-		strings.Contains(requestedNorm, "pro"):
+	case parsed.IsDeepClass():
 		candidates = []string{
 			"gemini-4-carbon-high",
 			"gemini-4-carbon-medium",
@@ -737,19 +753,20 @@ func selectLiveFallbackModelConfig(requestedNorm string, customCandidates []stri
 			"claude-sonnet-5-5-high",
 		}
 		familyKeywords = []string{"carbon", "argon", "opus", "sonnet", "pro", "neon"}
-	case strings.Contains(requestedNorm, "neon"):
-		if strings.HasSuffix(requestedNorm, "-low") {
+	case parsed.Family == "neon" || parsed.Family == "orchestrator-neon":
+		if parsed.Depth == "low" {
 			candidates = []string{
 				"gemini-4-neon-medium",
 				"gemini-4-hydrogen-low",
 				"gemini-4-hydrogen-medium",
 			}
-		} else if strings.HasSuffix(requestedNorm, "-high") || strings.HasSuffix(requestedNorm, "-xhigh") {
+		} else if parsed.Depth == "high" || parsed.Depth == "xhigh" || parsed.Kind == routing.ModelKindComposite {
+			// Never step up from Neon into Carbon (`deep`); step down cleanly within standard/routine tiers.
 			candidates = []string{
 				"gemini-4-neon-high",
 				"gemini-4-neon-medium",
 				"gemini-4-hydrogen-high",
-				"gemini-4-carbon-medium",
+				"gemini-4-hydrogen-medium",
 			}
 		} else {
 			candidates = []string{
@@ -759,8 +776,8 @@ func selectLiveFallbackModelConfig(requestedNorm string, customCandidates []stri
 				"gemini-4-hydrogen-medium",
 			}
 		}
-		familyKeywords = []string{"neon", "hydrogen", "flash", "carbon"}
-	case strings.Contains(requestedNorm, "lite") || strings.HasSuffix(requestedNorm, "-low") || strings.Contains(requestedNorm, "flash"):
+		familyKeywords = []string{"neon", "hydrogen", "flash"}
+	case parsed.IsQuickClass() || parsed.Family == "flash" || parsed.Family == "hydrogen" || parsed.Family == "flash-worker":
 		candidates = []string{
 			"gemini-4-hydrogen-low",
 			"gemini-4-hydrogen-medium",
@@ -772,9 +789,11 @@ func selectLiveFallbackModelConfig(requestedNorm string, customCandidates []stri
 			"gemini-4-neon-high",
 			"gemini-4-hydrogen-high",
 			"gemini-4-hydrogen-medium",
-			"gemini-4-carbon-medium",
 		}
-		familyKeywords = []string{"neon", "hydrogen", "flash", "carbon"}
+		if parsed.Family != "" {
+			familyKeywords = append(familyKeywords, parsed.Family)
+		}
+		familyKeywords = append(familyKeywords, "neon", "hydrogen", "flash")
 	}
 	for _, cand := range candidates {
 		if cfg, ok := matchLiveModelConfig(configs, cand); ok {
@@ -832,6 +851,7 @@ func resolveModelEnumLive(vaultDir, lsAddr, csrfToken, modelID string) (modelEnu
 					}
 				}
 				if len(activeConfigs) > 0 {
+					saveModelsCatalogSnapshot(vaultDir, activeConfigs)
 					if matched, ok := matchLiveModelConfig(activeConfigs, normalized); ok {
 						resID := strings.TrimSpace(matched.ModelID)
 						if resID == "" {
@@ -856,6 +876,9 @@ func resolveModelEnumLive(vaultDir, lsAddr, csrfToken, modelID string) (modelEnu
 		}
 	}
 
+	if cachedEnum, cachedID, ok := resolveCachedCatalogEnum(vaultDir, normalized); ok {
+		return cachedEnum, cachedID, false, nil
+	}
 	if enumVal, ok := staticModelEnumMap[normalized]; ok {
 		return enumVal, trimmed, false, nil
 	}
