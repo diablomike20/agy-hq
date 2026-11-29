@@ -1,6 +1,6 @@
 # RFC-0032: Model-Agnostic Orchestrator Mode — `2 × 3` Workload Routing, Unified `ParseModelID`, `/swarm` Lineage, Subagent Parity & Dynamic Throttling
 
-- **Status:** Approved — In Progress (Rev 5, Post-Opus 5.5 Review & `/grill-me` Alignment)
+- **Status:** Implemented (Rev 5, Post-Opus 5.5 Review & `/grill-me` Alignment)
 - **Created:** 2026-11-29
 - **Builds On:** [ADR-0001 (Hybrid Option 1.5)](../decisions/0001-option-1.5-hybrid-on-antigravity.md), [RFC-0009 (Scalable Task Board)](./0009-task-board-redesign.md), [RFC-0012 (Token Observability)](./0012-token-observability.md), [RFC-0018 (Progress Checkpoints)](./0018-always-on-agent-runtime-hardening.md), [RFC-0025 (Pluggable Workspaces)](./0025-pluggable-workspace-providers.md), [RFC-0030 (Token Calibration)](./0030-console-ux-token-audit.md)
 - **Research:** [27 — Empirical `2 × 3` Audit (`{Neon, Orchestrator} × {/boost, /swarm, /teamwork}`), Subagent Parity & Future-Model Compatibility](../research/27_neon_orchestrator_mode_audit.md)

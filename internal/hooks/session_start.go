@@ -49,6 +49,9 @@ func classifyWorkspaceForFrontDeskClaim(cleanPath, vaultDir string) (decided, cl
 // External third-party repositories and isolated task worktrees remain normal unblocked coding sessions
 // unless explicitly promoted via `hq claim-desk`.
 func shouldAutoClaimVacantFrontDesk(payload CommonPayload, vaultDir string) bool {
+	if isSwarmWorkerPayload(payload) {
+		return false
+	}
 	if os.Getenv("HQ_AUTO_CLAIM_DESK") == "1" {
 		return true
 	}
@@ -146,8 +149,8 @@ func HandleSessionStart(r io.Reader, w io.Writer, vaultDir string) error {
 			} else if !isFrontDeskExisting && !hasQueuedArchive &&
 				!hasAutoOrSpawnEvidence(vaultDir, payload.ConversationID, firstUserInputRaw, promptText) {
 				nested, _, lin, hasLS := detectNestedDescendant(vaultDir, payload.ConversationID, promptText, existing.ConversationID, 3*time.Minute)
-				if nested {
-					// Known nested descendant subagent or workflow/agentapi worker: do NOT register into tasks.json!
+				if nested || isSwarmWorkerPayload(payload, firstUserInputRaw) {
+					// Known nested descendant subagent, /swarm worker, or workflow/agentapi worker: do NOT register into tasks.json!
 					isSubagent = true
 				} else if sub, found := kernel.PopPendingSubagentForCaller(vaultDir, payload.ConversationID, promptText, 3*time.Minute); found {
 					isSubagent = true

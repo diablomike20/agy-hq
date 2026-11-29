@@ -283,6 +283,12 @@ func compactionNudgeMarkerPath(vaultDir, convID string) string {
 }
 
 func writeAllowWithOptionalCompactionNudge(w io.Writer, vaultDir string, payload ToolCallPayload) error {
+	if highNudge, ok := maybeCoordinatorHighContextNudge(vaultDir, payload); ok {
+		return json.NewEncoder(w).Encode(map[string]interface{}{
+			"decision": "allow",
+			"reason":   highNudge,
+		})
+	}
 	if strings.TrimSpace(payload.ConversationID) != "" && strings.TrimSpace(payload.TranscriptPath) != "" {
 		marker := compactionNudgeMarkerPath(vaultDir, payload.ConversationID)
 		alreadyNudged := false
@@ -528,6 +534,10 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 			}
 		}
 		return writePreToolAllow(w)
+	}
+
+	if payload.ToolCall.Name == "swarm" {
+		recordPreToolSwarmCall(vaultDir, payload.ConversationID, payload.ToolCall.Args)
 	}
 
 	fd, hasFD := kernel.GetFrontDesk(vaultDir)

@@ -182,7 +182,7 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 				vacatedMarker := filepath.Join(vaultDir, "memory", ".vacated")
 				_, vacatedExists := os.Stat(vacatedMarker)
 
-				isNested := kernel.IsNestedSubagentConversation(vaultDir, payload.ConversationID)
+				isNested := kernel.IsNestedSubagentConversation(vaultDir, payload.ConversationID) || isSwarmWorkerPayload(payload.CommonPayload, tm.FirstUserPromptRaw)
 				var lsLineage kernel.LSConversationLineage
 				var hasLSLineage bool
 				if !alreadyTracked && !isNested && !skipAutoAdopt {
@@ -380,27 +380,11 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 					hasActive = true
 				}
 				if hasActive {
-					if _, _, found, _ := vault.LoadProgress(vaultDir, activeTask.TaskSlug); !found {
-						goalText := strings.TrimSpace(activeTask.Title)
-						if goalText == "" {
-							goalText = strings.TrimSpace(userPrompt)
-						}
-						doneText := strings.TrimSpace(summary)
-						if doneText == "" {
-							doneText = "Context reached 120k+ tokens; auto-checkpointed from turn journal."
-						}
-						_, _ = vault.SaveProgress(vaultDir, vault.ProgressCheckpoint{
-							TaskSlug:  activeTask.TaskSlug,
-							Goal:      goalText,
-							Completed: doneText,
-							NextSteps: "Continue from latest turn journal or refine with `hq progress save`.",
-							Pointers:  strings.Join(filesModified, ", "),
-						}, time.Now())
-					}
+					maybeSaveStopContextProgress(vaultDir, activeTask, userPrompt, summary, filesModified, obsTurn.CurrentContextTokens)
 				}
 			}
 			if obsTurn.CompactionCount > 0 {
-				_ = os.Remove(compactionNudgeMarkerPath(vaultDir, payload.ConversationID))
+				clearCompactionNudgeMarkers(vaultDir, payload.ConversationID)
 				obs.InvalidateSummaryCache(vaultDir)
 			}
 			if !awaitingBackgroundTurn && !attemptSuperseded {

@@ -443,6 +443,44 @@ func EvaluateAnomaliesSince(vaultDir string, idx *ObsIndex, cfg BudgetConfig, no
 	return anomalies
 }
 
+func init() {
+	kernel.RegisteredBudgetUsageProvider = CurrentDailyBudgetUsage
+}
+
+// CurrentDailyBudgetUsage returns today's overall uncached and deep-tier budget fractions (`0.0..1.0+`).
+func CurrentDailyBudgetUsage(vaultDir string, now time.Time) (dailyPct, deepPct float64, ok bool) {
+	if strings.TrimSpace(vaultDir) == "" {
+		return 0, 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cfg := LoadBudgetConfig(vaultDir)
+	idx, err := LoadOrRefreshIndex(vaultDir)
+	if err != nil || idx == nil {
+		return 0, 0, false
+	}
+	todayStr := now.Format("2006-01-02")
+	var todayUncached, todayDeepUncached int64
+	for _, cm := range idx.Conversations {
+		for _, t := range cm.Turns {
+			if turnLocalDateStr(t, now.Location()) == todayStr {
+				todayUncached += t.UncachedTokens
+				if turnModelTier(t, cm) == "deep" {
+					todayDeepUncached += t.UncachedTokens
+				}
+			}
+		}
+	}
+	if cfg.DailyUncachedBudget > 0 {
+		dailyPct = float64(todayUncached) / float64(cfg.DailyUncachedBudget)
+	}
+	if cfg.DailyDeepUncachedBudget > 0 {
+		deepPct = float64(todayDeepUncached) / float64(cfg.DailyDeepUncachedBudget)
+	}
+	return dailyPct, deepPct, true
+}
+
 // SyncDailyBudgetCircuitBreaker checks whether today's uncached or deep-tier token burn has reached 100%
 // of the configured daily budget, and if so, opens the QuotaState circuit breaker so proactive
 // background (`kind: auto` / `RunHeartbeat` / `SpawnTask`) triggers pause while interactive turns remain unblocked.

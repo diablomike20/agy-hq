@@ -324,10 +324,10 @@ func recordSpawnErrorQuota(vaultDir, trigger, skill, modelID, rawErr string, isI
 
 // SpawnTaskWithOptions is SpawnTask with explicit options (see SpawnTaskOptions).
 func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID string, dryRun bool, opts SpawnTaskOptions) (string, error) {
-	if modelID == "" {
-		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, "", "", "")
-	}
 	isForced := opts.Force
+	if modelID == "" {
+		modelID, _, _ = ResolveVaultModelThrottled(vaultDir, prompt, "", "", "", isForced)
+	}
 	isInteractive := isInteractiveSpawnTrigger(trigger)
 	if !isInteractive && !isForced {
 		state := LoadQuota(vaultDir)
@@ -469,10 +469,11 @@ func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir s
 	if parentConvID == "" {
 		parentConvID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
 	}
+	isForced := len(force) > 0 && force[0]
 	if strings.EqualFold(strings.TrimSpace(modelID), "inherit") {
 		modelID = ResolveParentConversationModel(vaultDir, parentConvID, "")
 	} else if modelID == "" {
-		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, "", "", "")
+		modelID, _, _ = ResolveVaultModelThrottled(vaultDir, prompt, "", "", "", isForced)
 	} else if !strings.HasPrefix(strings.TrimSpace(modelID), "MODEL_") {
 		modelID, _, _ = ResolveVaultModel(vaultDir, prompt, modelID, "", "")
 	}
@@ -481,7 +482,6 @@ func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir s
 		role = "[standard] general: Subagent Worker"
 	}
 
-	_ = len(force) // preserved for API compatibility; interactive subagents do not share daemon auto-spawn cap
 	isFrontDesk := IsFrontDeskConversation(vaultDir, parentConvID)
 
 	tier, scope, _, title, slug := ParseSubagentRole(role, modelID)

@@ -2,8 +2,10 @@ package kernel
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -287,4 +289,156 @@ func select429FallbackLadder(vaultDir, failedModel string) []string {
 	}
 	add(resolveRoutineFallbackModel(vaultDir))
 	return out
+}
+
+// RegisteredBudgetUsageProvider is wired by `internal/obs` init() to supply live daily and deep-tier
+// budget percentages without introducing an `obs <- kernel` import cycle.
+var RegisteredBudgetUsageProvider func(vaultDir string, now time.Time) (dailyPct, deepPct float64, ok bool)
+
+// ResolveVaultModelThrottled resolves the target model and applies 80%/95% soft `routing.StepDown`
+// when `force == false` and neither `--model` nor `--tier` (`--orchestrator`) was explicitly pinned.
+func ResolveVaultModelThrottled(vaultDir, prompt, explicitModel, explicitDepth, explicitTier string, force bool) (modelID, tier, subagentModel string) {
+	res := routing.Resolve(vaultDir, routing.Request{
+		Prompt:        prompt,
+		ExplicitModel: explicitModel,
+		ExplicitDepth: explicitDepth,
+		ExplicitTier:  explicitTier,
+	})
+	explicitPinned := strings.TrimSpace(explicitModel) != "" || strings.TrimSpace(explicitTier) != ""
+	if !force && !explicitPinned && strings.TrimSpace(vaultDir) != "" && RegisteredBudgetUsageProvider != nil {
+		if dailyPct, deepPct, ok := RegisteredBudgetUsageProvider(vaultDir, time.Now()); ok {
+			stepped, reason := routing.StepDown(vaultDir, res, explicitPinned, dailyPct, deepPct)
+			if reason != "" && stepped.ModelID != res.ModelID {
+				fmt.Fprintf(os.Stderr, "[hq throttle] %s -> %s (pass --force or --tier=%s to override)\n", reason, stepped.ModelID, res.LogicalTier)
+				res = stepped
+			}
+		}
+	}
+	return res.ModelID, res.CanonicalTier, res.SubagentModel
+}
+
+var (
+	reSysMsgHeader       = regexp.MustCompile(`(?is)The following is a <SYSTEM_MESSAGE>\s+not actually sent by the user\.\s*It is provided by the system as important information to pay attention to\.`)
+	reSwarmWorkerBlock   = regexp.MustCompile(`(?is)<swarm_worker>.*?</swarm_worker>`)
+	reMsgEnvelopePrefix  = regexp.MustCompile(`(?is)\[Message\]\s+timestamp=\S+\s+sender=\S+\s+priority=\S+\s+content=`)
+	reSwarmAssignSummary = regexp.MustCompile(`(?is)You have just started\.\s*Your assignment\s*\(recorded on the board as #\d+\s+for\s+@([a-zA-Z0-9_-]+)\):`)
+)
+
+// CleanSystemMessageEnvelope strips Antigravity `<SYSTEM_MESSAGE>`, `<swarm_worker>`, and `[Message] ... content=`
+// wrappers so task titles and observability previews surface the human-meaningful payload.
+func CleanSystemMessageEnvelope(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = reSysMsgHeader.ReplaceAllString(s, " ")
+	s = reSwarmWorkerBlock.ReplaceAllString(s, " ")
+	s = strings.ReplaceAll(s, "<SYSTEM_MESSAGE>", " ")
+	s = strings.ReplaceAll(s, "</SYSTEM_MESSAGE>", " ")
+	s = strings.ReplaceAll(s, "<swarm_worker>", " ")
+	s = strings.ReplaceAll(s, "</swarm_worker>", " ")
+	s = reMsgEnvelopePrefix.ReplaceAllString(s, "")
+	if m := reSwarmAssignSummary.FindStringSubmatchIndex(s); len(m) >= 4 {
+		name := s[m[2]:m[3]]
+		rest := strings.TrimSpace(s[m[1]:])
+		if rest != "" {
+			s = fmt.Sprintf("Swarm @%s: %s", name, rest)
+		} else {
+			s = fmt.Sprintf("Swarm @%s", name)
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+// PendingSwarmMember records a coordinator-side `swarm{action:"add"}` invocation so `/swarm` workers
+// link back to their coordinator even when worker hooks do not fire.
+type PendingSwarmMember struct {
+	CoordinatorConvID string    `json:"coordinatorConvId"`
+	Name              string    `json:"name"`
+	BriefPrefix       string    `json:"briefPrefix,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
+}
+
+func pendingSwarmFilePath(vaultDir string) string {
+	return filepath.Join(vaultDir, "memory", "pending_swarm_members.json")
+}
+
+// QueuePendingSwarmAdd records one or more roster members added via `swarm{action:"add"}` under `RankSubagentQueue`.
+func QueuePendingSwarmAdd(vaultDir, coordConvID string, names []string, brief string) error {
+	coordConvID = strings.ToLower(strings.TrimSpace(coordConvID))
+	if strings.TrimSpace(vaultDir) == "" || coordConvID == "" || len(names) == 0 {
+		return nil
+	}
+	briefPref := store.TruncateRunes(strings.Join(strings.Fields(strings.TrimSpace(brief)), " "), 120)
+	now := time.Now().UTC()
+	return withSubagentQueueLock(vaultDir, func() error {
+		var existing []PendingSwarmMember
+		if b, err := os.ReadFile(pendingSwarmFilePath(vaultDir)); err == nil {
+			_ = json.Unmarshal(b, &existing)
+		}
+		cutoff := now.Add(-12 * time.Hour)
+		kept := make([]PendingSwarmMember, 0, len(existing)+len(names))
+		for _, it := range existing {
+			if it.CreatedAt.After(cutoff) {
+				kept = append(kept, it)
+			}
+		}
+		for _, n := range names {
+			cleanName := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(n)), "@")
+			if cleanName == "" {
+				continue
+			}
+			kept = append(kept, PendingSwarmMember{
+				CoordinatorConvID: coordConvID,
+				Name:              cleanName,
+				BriefPrefix:       briefPref,
+				CreatedAt:         now,
+			})
+		}
+		data, err := json.MarshalIndent(kept, "", "  ")
+		if err != nil {
+			return err
+		}
+		return store.WriteAtomic(pendingSwarmFilePath(vaultDir), append(data, '\n'), 0o644)
+	})
+}
+
+// MatchPendingSwarmMember finds the closest coordinator `PendingSwarmMember` matching `memberName`
+// (and optional `startedAt` timestamp) for DAG lineage enrichment.
+func MatchPendingSwarmMember(vaultDir, memberName string, startedAt time.Time) (coordConvID string, ok bool) {
+	cleanName := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(memberName)), "@")
+	if strings.TrimSpace(vaultDir) == "" || cleanName == "" {
+		return "", false
+	}
+	b, err := os.ReadFile(pendingSwarmFilePath(vaultDir))
+	if err != nil {
+		return "", false
+	}
+	var items []PendingSwarmMember
+	if json.Unmarshal(b, &items) != nil || len(items) == 0 {
+		return "", false
+	}
+	bestIdx := -1
+	var bestDiff time.Duration
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.Name != cleanName || it.CoordinatorConvID == "" {
+			continue
+		}
+		if startedAt.IsZero() || it.CreatedAt.IsZero() {
+			return it.CoordinatorConvID, true
+		}
+		diff := startedAt.Sub(it.CreatedAt)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= 2*time.Hour && (bestIdx < 0 || diff < bestDiff) {
+			bestIdx = i
+			bestDiff = diff
+		}
+	}
+	if bestIdx >= 0 {
+		return items[bestIdx].CoordinatorConvID, true
+	}
+	return "", false
 }

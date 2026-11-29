@@ -114,7 +114,7 @@ func collectKnownFrontDeskIDs(vaultDir string, idx *ObsIndex, taskByConv map[str
 	return knownFDs
 }
 
-func collectWinningSpawnEdges(idx *ObsIndex) (parentIDs []string, edgeByChild map[string]SubagentSpawnEdge) {
+func collectWinningSpawnEdges(vaultDir string, idx *ObsIndex, taskByConv map[string]kernel.ActiveTask) (parentIDs []string, edgeByChild map[string]SubagentSpawnEdge) {
 	parentIDs = make([]string, 0, len(idx.Conversations))
 	for pid := range idx.Conversations {
 		parentIDs = append(parentIDs, pid)
@@ -134,6 +134,44 @@ func collectWinningSpawnEdges(idx *ObsIndex) (parentIDs []string, edgeByChild ma
 			if prev, exists := edgeByChild[cID]; !exists || preferSpawnEdge(cand, prev) {
 				edgeByChild[cID] = cand
 			}
+		}
+	}
+	for _, cid := range parentIDs {
+		cm := idx.Conversations[cid]
+		normChild := strings.ToLower(strings.TrimSpace(cid))
+		if _, exists := edgeByChild[normChild]; exists {
+			continue
+		}
+		if taskByConv != nil {
+			if t, isTask := taskByConv[normChild]; isTask && kernel.IsExplicitTopLevelTask(t) {
+				continue
+			}
+		}
+		swarmParent := strings.ToLower(strings.TrimSpace(cm.SwarmParentConvID))
+		memberName := strings.TrimSpace(cm.SwarmMemberName)
+		if swarmParent == "" && memberName != "" {
+			if matchedP, ok := kernel.MatchPendingSwarmMember(vaultDir, memberName, parseTimestamp(cm.StartedAt)); ok {
+				swarmParent = matchedP
+			}
+		}
+		if swarmParent == "" || swarmParent == normChild {
+			continue
+		}
+		if memberName == "" {
+			memberName = "worker-" + store.ShortConvID(normChild)
+		}
+		parentScope := "swarm"
+		if parentCM, ok := idx.Conversations[swarmParent]; ok && strings.TrimSpace(parentCM.Scope) != "" && parentCM.Scope != "general" {
+			parentScope = parentCM.Scope
+		}
+		tier := ModelCanonicalTier(cm.Model)
+		edgeByChild[normChild] = SubagentSpawnEdge{
+			ChildConversationID:  normChild,
+			ParentConversationID: swarmParent,
+			Role:                 "[" + tier + "] " + parentScope + ": Swarm @" + memberName,
+			Model:                cm.Model,
+			TypeName:             "swarm",
+			CreatedAt:            cm.StartedAt,
 		}
 	}
 	return parentIDs, edgeByChild
@@ -203,7 +241,7 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 
 	knownFDs := collectKnownFrontDeskIDs(vaultDir, idx, taskByConv)
 	nestedParents := kernel.LoadNestedConversationParents(vaultDir)
-	parentIDs, edgeByChild := collectWinningSpawnEdges(idx)
+	parentIDs, edgeByChild := collectWinningSpawnEdges(vaultDir, idx, taskByConv)
 
 	// 2. Enrich each conversation's metadata (Ground-truth SpawnEdge > Journal > tasks.json > transcript fallback)
 	for _, cid := range parentIDs {
@@ -286,7 +324,7 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 				} else if cleanRole != "" && cm.Title == "" {
 					cm.Title = cleanRole
 				}
-				if isHiddenWorker || (edge.ParentConversationID != "" && len(knownFDs) > 0 && !knownFDs[edge.ParentConversationID]) {
+				if isHiddenWorker || edge.TypeName == "swarm" || (edge.ParentConversationID != "" && len(knownFDs) > 0 && !knownFDs[edge.ParentConversationID]) {
 					cm.Kind = "nested_subagent"
 				} else if cm.Kind != "task" || cleanRole != "" {
 					cm.Kind = "subagent"
@@ -523,7 +561,7 @@ func ReconcileSubagentAttribution(vaultDir string) (int, error) {
 		}
 	}
 
-	parentIDs, edgeByChild := collectWinningSpawnEdges(idx)
+	parentIDs, edgeByChild := collectWinningSpawnEdges(vaultDir, idx, nil)
 	if len(edgeByChild) == 0 {
 		return 0, nil
 	}
@@ -592,7 +630,7 @@ func ReconcileSubagentAttribution(vaultDir string) (int, error) {
 				cleanRole := strings.Trim(strings.TrimSpace(edge.Role), "\"'")
 				cleanModel := strings.Trim(strings.TrimSpace(edge.Model), "\"'")
 
-				isNested := isHiddenWorker ||
+				isNested := isHiddenWorker || edge.TypeName == "swarm" ||
 					(edge.ParentConversationID != "" && len(knownFDs) > 0 && !knownFDs[edge.ParentConversationID]) ||
 					hasNonFrontDeskAncestor(cid, edge.ParentConversationID)
 

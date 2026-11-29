@@ -23,6 +23,8 @@ var (
 	reFinishedTaskIDLine = regexp.MustCompile(`(?i)(?:Task id\s+"([0-9a-zA-Z_-]+/task-\d+)"\s+finished|sender=([0-9a-zA-Z_-]+/task-\d+))`)
 	reStepOutputRef      = regexp.MustCompile(`\.system_generated/steps/(\d+)/output\.txt`)
 	reWorkflowDescLine   = regexp.MustCompile(`Workflow\s+"([^"]+)"\s+completed`)
+	reSwarmWorkerAssign  = regexp.MustCompile(`(?is)\bsender=([0-9a-fA-F-]{36})\b.*?You have just started\.\s*Your assignment\s*\(recorded on the board as #\d+\s+for\s+@([a-zA-Z0-9_-]+)\):`)
+	reSwarmMemberBriefAt = regexp.MustCompile(`(?m)^@([a-zA-Z0-9_-]+)\s+`)
 )
 
 // SplitShellSegmentsUnquoted splits cmdLine on unquoted &&, ||, ;, |, &, \n, \r, (, ), or ` separators.
@@ -397,11 +399,38 @@ func cleanPromptPreview(raw string) string {
 	}
 	s = strings.ReplaceAll(s, "<USER_REQUEST>", "")
 	s = strings.ReplaceAll(s, "</USER_REQUEST>", "")
+	s = kernel.CleanSystemMessageEnvelope(s)
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 	if runes := []rune(s); len(runes) > 160 {
 		s = string(runes[:157]) + "..."
 	}
 	return s
+}
+
+func extractSwarmStatusModel(content, memberName string) string {
+	if memberName == "" || !strings.Contains(content, `"members":[`) {
+		return ""
+	}
+	for _, line := range strings.Split(content, "\n") {
+		l := strings.TrimSpace(line)
+		if !strings.HasPrefix(l, "{") || !strings.Contains(l, `"members":[`) {
+			continue
+		}
+		var status struct {
+			Members []struct {
+				Name  string `json:"name"`
+				Model string `json:"model"`
+			} `json:"members"`
+		}
+		if json.Unmarshal([]byte(l), &status) == nil {
+			for _, m := range status.Members {
+				if strings.EqualFold(strings.TrimSpace(m.Name), memberName) && strings.TrimSpace(m.Model) != "" {
+					return strings.TrimSpace(m.Model)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func classifySystemTrigger(content string) string {
@@ -640,6 +669,16 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			if st.Type == "SYSTEM_MESSAGE" && curTurn.TriggerKind == "user" {
 				curTurn.TriggerKind = classifySystemTrigger(st.Content)
 			}
+		} else if st.Type == "SYSTEM_MESSAGE" && curTurn.PlannerSteps == 0 && strings.HasPrefix(curTurn.PromptPreview, "[swarm] new board message") {
+			if nextPrev := cleanPromptPreview(st.Content); nextPrev != "" && !strings.HasPrefix(nextPrev, "[swarm] new board message") {
+				curTurn.PromptPreview = nextPrev
+			}
+		}
+		if cm.SwarmMemberName == "" && len(turns) == 0 && stepCount <= 5 && st.Type == "SYSTEM_MESSAGE" {
+			cleaned := kernel.CleanSystemMessageEnvelope(st.Content)
+			if mm := reSwarmMemberBriefAt.FindStringSubmatch(cleaned); len(mm) == 2 {
+				cm.SwarmMemberName = strings.ToLower(strings.TrimSpace(mm[1]))
+			}
 		}
 
 		stTime := parseTimestamp(st.CreatedAt)
@@ -815,11 +854,26 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 					appendExpandedSpawnEdges(&cm, recordedEdgeChildren, transcriptPath, convID, st.Content, matched)
 				}
 			}
+			if cm.SwarmMemberName != "" && (cm.Model == "" || cm.ModelSource == "" || cm.ModelSource == "fallback") {
+				if swModel := extractSwarmStatusModel(st.Content, cm.SwarmMemberName); swModel != "" {
+					cm.Model = swModel
+					cm.ModelSource = "swarm_status"
+				}
+			}
 		} else if !stTime.IsZero() {
 			lastStepTime = stTime
 		}
 
 		if st.Type == "SYSTEM_MESSAGE" {
+			if cm.SwarmParentConvID == "" && len(turns) == 0 && stepCount <= 5 {
+				if sm := reSwarmWorkerAssign.FindStringSubmatch(st.Content); len(sm) == 3 {
+					candP := strings.ToLower(strings.TrimSpace(sm[1]))
+					if candP != strings.ToLower(strings.TrimSpace(convID)) {
+						cm.SwarmParentConvID = candP
+						cm.SwarmMemberName = strings.ToLower(strings.TrimSpace(sm[2]))
+					}
+				}
+			}
 			var taskID string
 			if fm := reFinishedTaskIDLine.FindStringSubmatch(st.Content); len(fm) == 3 {
 				if fm[1] != "" {

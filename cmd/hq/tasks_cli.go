@@ -424,7 +424,7 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		resolvedModel = kernel.ResolveParentConversationModel(vaultDir, *parentConv, *depth)
 		resolvedTier = routing.ParseModelID(resolvedModel).CanonicalTier()
 	} else {
-		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, effectiveTier)
+		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModelThrottled(vaultDir, *prompt, *model, *depth, effectiveTier, isForced)
 	}
 	displayTier := resolvedTier
 	if routing.NormalizeLogicalTier(effectiveTier) == "orchestrator" {
@@ -571,7 +571,7 @@ func runSubagentCLI(rootDir, vaultDir string, args []string) {
 		resolvedModel = kernel.ResolveParentConversationModel(vaultDir, *parentConv, *depth)
 		resolvedTier = routing.ParseModelID(resolvedModel).CanonicalTier()
 	} else {
-		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModel(vaultDir, *prompt, *model, *depth, effectiveTier)
+		resolvedModel, resolvedTier, _ = kernel.ResolveVaultModelThrottled(vaultDir, *prompt, *model, *depth, effectiveTier, isForced)
 	}
 	displayTier := resolvedTier
 	if routing.NormalizeLogicalTier(effectiveTier) == "orchestrator" {

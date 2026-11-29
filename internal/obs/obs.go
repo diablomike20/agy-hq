@@ -104,6 +104,8 @@ type TokenRollup struct {
 type ConversationMetrics struct {
 	ConversationID           string              `json:"conversationId"`
 	ParentConversationID     string              `json:"parentConversationId,omitempty"`
+	SwarmParentConvID        string              `json:"swarmParentConvId,omitempty"`
+	SwarmMemberName          string              `json:"swarmMemberName,omitempty"`
 	RootConversationID       string              `json:"rootConversationId,omitempty"`
 	TaskSlug                 string              `json:"taskSlug,omitempty"`
 	Title                    string              `json:"title,omitempty"`
@@ -515,7 +517,7 @@ var (
 	obsMemByV  = make(map[string]*obsMemCacheEntry)
 )
 
-const currentObsIndexVersion = 6
+const currentObsIndexVersion = 8
 
 func shallowCopyObsIndex(src *ObsIndex) *ObsIndex {
 	if src == nil {

@@ -26,7 +26,7 @@ import (
 // SanitizeTaskTitle normalizes a task or subagent title into a clean, single-line string
 // safe for Markdown tables and SessionStart context injection.
 func SanitizeTaskTitle(title, slug string) string {
-	s := strings.TrimSpace(title)
+	s := CleanSystemMessageEnvelope(title)
 	if idx := strings.Index(s, "<USER_REQUEST>"); idx >= 0 {
 		s = s[idx+len("<USER_REQUEST>"):]
 	}
