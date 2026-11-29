@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/rsi"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/webui"
@@ -326,7 +327,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 			fmt.Fprintf(os.Stderr, "hq rsi eval invalid --since %q: %v\n", *sinceStr, err)
 			os.Exit(1)
 		}
-		rep, err := rsi.Evaluate(rootDir, vaultDir, sinceDur)
+		rep, err := rsi.Evaluate(vaultDir, sinceDur)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi eval failed: %v\n", err)
 			os.Exit(1)
@@ -406,7 +407,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("  Canary Archive:      %d active canary, %d promoted, %d rejected/reverted tombstones\n", st.ActiveCanaries, st.PromotedPatches, st.RejectedTombstone)
 		fmt.Printf("  Actionable Advisories: %d (Ring-1 CLI / script compile / graduation)\n", st.AdvisoryCount)
 		fmt.Printf("  Skill Rule Budget:   %d/%d global active rsi:rule block(s) across %d skill(s) (overlay cap: %d/skill)\n",
-			st.ActiveSkillRules, rsi.MaxGlobalActiveRules, st.TotalSkills, rsi.MaxRulesPerOverlay)
+			st.ActiveSkillRules, rsi.MaxGlobalActiveRules, st.TotalSkills, extension.MaxOverlayRulesPerSkill)
 		if !st.QuotaAllowed {
 			fmt.Printf("  Quota Circuit Breaker: PAUSED (%s)\n", st.QuotaMessage)
 		} else {
@@ -434,7 +435,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		if *convID == "" {
 			*convID = vault.ResolveConversationID()
 		}
-		prop, hyp, err := rsi.ExportUpstream(rootDir, vaultDir, posID, *convID, resolveProposalHQBin(rootDir))
+		prop, hyp, err := rsi.ExportUpstream(rootDir, vaultDir, posID, *convID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi export failed: %v\n", err)
 			os.Exit(1)

@@ -114,7 +114,7 @@ func nonEmptyOr(s, fallback string) string {
 }
 
 // FormatMonitorSummary builds a concise, anti-cue-sanitized alert summary from a Snapshot and delta reason.
-func FormatMonitorSummary(mon Monitor, snap Snapshot, reason string) string {
+func FormatMonitorSummary(snap Snapshot, reason string) string {
 	var parts []string
 	if reason != "" {
 		parts = append(parts, "Change: "+reason)

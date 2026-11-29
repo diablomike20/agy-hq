@@ -155,7 +155,7 @@ func InferCorroborationSpec(item OutboxItem, now time.Time) *CorroborationSpec {
 	}
 	// Always include the first substantive title token (merchant/repo/service name, e.g. "rideshare", "uber", "ci").
 	for _, raw := range strings.Fields(reNonTokenChar.ReplaceAllString(strings.ToLower(item.Title), " ")) {
-		if len(raw) >= 4 && !titleStopwords[raw] && raw != "payment" && raw != "failed" && raw != "action" && raw != "required" && raw != "alert" && raw != "notice" && raw != "apple" && raw != "google" {
+		if isSubstantiveCorroborationToken(raw) && raw != "alert" && raw != "notice" && raw != "apple" && raw != "google" {
 			addTok(raw)
 			break
 		}
@@ -170,6 +170,20 @@ func InferCorroborationSpec(item OutboxItem, now time.Time) *CorroborationSpec {
 		}
 	}
 	return spec
+}
+
+func isSubstantiveCorroborationToken(tok string) bool {
+	return len(tok) >= 4 && !titleStopwords[tok] &&
+		tok != "payment" && tok != "failed" && tok != "action" && tok != "required"
+}
+
+func tokenHasDigit(s string) bool {
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // ComputeCorroborationHoldUntil returns an RFC3339 dispatch hold timestamp when a Mode B
@@ -218,14 +232,7 @@ func EvaluateCorroborationCandidates(spec CorroborationSpec, candidates []Corrob
 		if t == "" {
 			continue
 		}
-		hasDigit := false
-		for _, r := range t {
-			if r >= '0' && r <= '9' {
-				hasDigit = true
-				break
-			}
-		}
-		if hasDigit {
+		if tokenHasDigit(t) {
 			numericTokens = append(numericTokens, t)
 		} else {
 			textTokens = append(textTokens, t)
@@ -237,10 +244,7 @@ func EvaluateCorroborationCandidates(spec CorroborationSpec, candidates []Corrob
 
 	for i := range candidates {
 		c := candidates[i]
-		if origThreadKey != "" && c.ThreadKey == origThreadKey && !afterAt.IsZero() && !c.Timestamp.After(afterAt) {
-			continue
-		}
-		if !afterAt.IsZero() && !c.Timestamp.IsZero() && !c.Timestamp.After(afterAt) {
+		if !afterAt.IsZero() && !c.Timestamp.After(afterAt) && (!c.Timestamp.IsZero() || (origThreadKey != "" && c.ThreadKey == origThreadKey)) {
 			continue
 		}
 		senderLower := strings.ToLower(c.Sender)
@@ -459,7 +463,7 @@ func ReconcileLateArrivalUnlocked(existing []OutboxItem, incoming OutboxItem, no
 				continue
 			}
 			for tok := range prevToks {
-				if len(tok) >= 4 && !titleStopwords[tok] && tok != "payment" && tok != "failed" && tok != "action" && tok != "required" && inToks[tok] {
+				if isSubstantiveCorroborationToken(tok) && inToks[tok] {
 					matched = true
 					break
 				}

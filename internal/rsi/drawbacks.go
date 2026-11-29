@@ -32,7 +32,7 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 		return false, "Critic-1 drawback: empty rule content"
 	}
 
-	body := extractRuleProseBody(raw)
+	body := extension.StripRSIRuleMetadata(raw)
 	if len(body) < minRuleBodyChars {
 		return false, fmt.Sprintf("Critic-1 drawback: actionable rule body is too short (%d chars < %d minimum)", len(body), minRuleBodyChars)
 	}
@@ -54,15 +54,13 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 
 	// Reject chat status / narration leakage from recovery transcripts.
 	cleanLower := strings.ToLower(strings.TrimSpace(strings.TrimLeft(body, "-*# ")))
-	for _, prefix := range []string{
-		"dispatched ", "worker ", "launched ", "subagent ", "i will ", "let me ", "sure, ", "okay, ",
-	} {
+	for _, prefix := range chatNarrationPrefixes {
 		if strings.HasPrefix(cleanLower, prefix) {
 			return false, fmt.Sprintf("Critic-1 drawback: conversational status narration (%q) is not an actionable rule", strings.TrimSpace(prefix))
 		}
 	}
 
-	candStems := stemSet(body)
+	candStems := vault.StemSet(body)
 	if len(candStems) < 3 {
 		return false, "Critic-1 drawback: rule lacks sufficient semantic tokens (< 3 meaningful terms)"
 	}
@@ -77,13 +75,13 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 		if err != nil {
 			continue
 		}
-		for _, r := range ParseRSIRules(tf, string(b)) {
+		for _, r := range extension.ParseRSIRules(string(b)) {
 			if r.ID == h.DeltaOp.RuleID {
 				continue
 			}
 			if blk, ok := extension.ExtractRSIRuleBlock(string(b), r.ID); ok {
-				existingBody := extractRuleProseBody(blk)
-				if sim := jaccardSimilarity(candStems, stemSet(existingBody)); sim >= nearDuplicateThreshold {
+				existingBody := extension.StripRSIRuleMetadata(blk)
+				if sim := vault.JaccardSimilarity(candStems, vault.StemSet(existingBody)); sim >= nearDuplicateThreshold {
 					return false, fmt.Sprintf("Critic-1 drawback: near-duplicate of existing rule %s (Jaccard=%.2f >= %.2f)", r.ID, sim, nearDuplicateThreshold)
 				}
 			}
@@ -94,7 +92,7 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 	if vaultDir != "" {
 		if activeFacts, _, _, err := vault.LoadFactsState(vaultDir); err == nil {
 			for _, f := range activeFacts {
-				if sim := jaccardSimilarity(candStems, stemSet(f.Statement)); sim >= nearDuplicateThreshold {
+				if sim := vault.JaccardSimilarity(candStems, vault.StemSet(f.Statement)); sim >= nearDuplicateThreshold {
 					return false, fmt.Sprintf("Critic-1 drawback: duplicates active Ring-3 fact %s (Jaccard=%.2f >= %.2f)", f.ID, sim, nearDuplicateThreshold)
 				}
 			}
@@ -109,7 +107,7 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 					if len(line) < minRuleBodyChars {
 						continue
 					}
-					if sim := jaccardSimilarity(candStems, stemSet(line)); sim >= nearDuplicateThreshold {
+					if sim := vault.JaccardSimilarity(candStems, vault.StemSet(line)); sim >= nearDuplicateThreshold {
 						return false, fmt.Sprintf("Critic-1 drawback: duplicates Ring-3 Active Playbook bullet in topic %q (Jaccard=%.2f >= %.2f)", tp.Slug, sim, nearDuplicateThreshold)
 					}
 				}
@@ -127,7 +125,7 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 						return false, fmt.Sprintf("Critic-1 drawback: source fingerprint %s matches rejected/reverted tombstone %s", hfp, rec.ID)
 					}
 				}
-				if sim := jaccardSimilarity(candStems, stemSet(rec.Title)); sim >= nearDuplicateThreshold {
+				if sim := vault.JaccardSimilarity(candStems, vault.StemSet(rec.Title)); sim >= nearDuplicateThreshold {
 					return false, fmt.Sprintf("Critic-1 drawback: repeats rejected/reverted tombstone %s (Jaccard=%.2f >= %.2f)", rec.ID, sim, nearDuplicateThreshold)
 				}
 			}
@@ -135,41 +133,4 @@ func CheckRuleDrawbacks(rootDir, vaultDir string, h *RSIHypothesis) (bool, strin
 	}
 
 	return true, ""
-}
-
-func extractRuleProseBody(block string) string {
-	var kept []string
-	for _, line := range strings.Split(strings.ReplaceAll(block, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "<!-- /rsi:rule") || strings.HasPrefix(trimmed, "## ") {
-			continue
-		}
-		kept = append(kept, trimmed)
-	}
-	return strings.TrimSpace(strings.Join(kept, "\n"))
-}
-
-func stemSet(text string) map[string]bool {
-	out := make(map[string]bool)
-	for _, st := range vault.TokenizeStems(text) {
-		out[st] = true
-	}
-	return out
-}
-
-func jaccardSimilarity(a, b map[string]bool) float64 {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	inter := 0
-	for k := range a {
-		if b[k] {
-			inter++
-		}
-	}
-	union := len(a) + len(b) - inter
-	if union == 0 {
-		return 0
-	}
-	return float64(inter) / float64(union)
 }

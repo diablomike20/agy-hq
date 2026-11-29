@@ -125,16 +125,9 @@ func resolveCachedCatalogEnum(vaultDir, candidate string) (enumVal, resolvedID s
 // `models_catalog.json`), falling back to the cached snapshot or built-in static table offline.
 func ListCatalogModels(vaultDir string) (models []CatalogModelEntry, source, updatedAt string) {
 	if creds, ok := discoverLSCredentials(vaultDir); ok {
-		if status, respBytes, err := postLSJSON(creds.BaseURL, creds.CSRFToken, "GetCascadeModelConfigData", json.RawMessage("{}"), false, 2*time.Second, 0); err == nil && status >= 200 && status < 300 {
-			var payload struct {
-				ClientModelConfigs []lsModelConfig `json:"clientModelConfigs"`
-			}
-			if json.Unmarshal(respBytes, &payload) == nil && len(payload.ClientModelConfigs) > 0 {
-				saveModelsCatalogSnapshot(vaultDir, payload.ClientModelConfigs)
-				entries := toCatalogEntries(payload.ClientModelConfigs)
-				if len(entries) > 0 {
-					return entries, "live_ls", time.Now().UTC().Format(time.RFC3339)
-				}
+		if activeConfigs, _, liveOK := fetchLiveModelConfigs(vaultDir, creds.BaseURL, creds.CSRFToken); liveOK {
+			if entries := toCatalogEntries(activeConfigs); len(entries) > 0 {
+				return entries, "live_ls", time.Now().UTC().Format(time.RFC3339)
 			}
 		}
 	}
@@ -345,7 +338,6 @@ func CleanSystemMessageEnvelope(raw string) string {
 type PendingSwarmMember struct {
 	CoordinatorConvID string    `json:"coordinatorConvId"`
 	Name              string    `json:"name"`
-	BriefPrefix       string    `json:"briefPrefix,omitempty"`
 	CreatedAt         time.Time `json:"createdAt"`
 }
 
@@ -354,12 +346,11 @@ func pendingSwarmFilePath(vaultDir string) string {
 }
 
 // QueuePendingSwarmAdd records one or more roster members added via `swarm{action:"add"}` under `RankSubagentQueue`.
-func QueuePendingSwarmAdd(vaultDir, coordConvID string, names []string, brief string) error {
+func QueuePendingSwarmAdd(vaultDir, coordConvID string, names []string, _ string) error {
 	coordConvID = strings.ToLower(strings.TrimSpace(coordConvID))
 	if strings.TrimSpace(vaultDir) == "" || coordConvID == "" || len(names) == 0 {
 		return nil
 	}
-	briefPref := store.TruncateRunes(strings.Join(strings.Fields(strings.TrimSpace(brief)), " "), 120)
 	now := time.Now().UTC()
 	return withSubagentQueueLock(vaultDir, func() error {
 		existing, _ := store.ReadJSONOrDefault[[]PendingSwarmMember](pendingSwarmFilePath(vaultDir), nil)
@@ -378,7 +369,6 @@ func QueuePendingSwarmAdd(vaultDir, coordConvID string, names []string, brief st
 			kept = append(kept, PendingSwarmMember{
 				CoordinatorConvID: coordConvID,
 				Name:              cleanName,
-				BriefPrefix:       briefPref,
 				CreatedAt:         now,
 			})
 		}

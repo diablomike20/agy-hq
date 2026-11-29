@@ -14,9 +14,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/obs"
 	"github.com/zjshen14/agy-hq/internal/outbox"
+	"github.com/zjshen14/agy-hq/internal/redact"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/taint"
 	"github.com/zjshen14/agy-hq/internal/transcript"
@@ -113,7 +115,6 @@ var (
 	reNormFlagID   = regexp.MustCompile(`(--(?:thread|id|conv|proposal|sha256|expect-diff-sha256)=)[^\s"']+`)
 	reNormPrefixed = regexp.MustCompile(`\b(?:prop|obs|rsi|conv|task|msg|thread|draft)-[A-Za-z0-9_-]{4,}\b`)
 	reNormLongHex  = regexp.MustCompile(`\b[0-9a-fA-F]{10,}\b`)
-	reNormHomePath = regexp.MustCompile(`(/Users/|/home/|C:\\Users\\)[A-Za-z0-9._\-]+(?:/[^\s"']*)?`)
 	reNormTmpPath  = regexp.MustCompile(`/tmp/[^\s"']+`)
 	reNormLineNum  = regexp.MustCompile(`:\d+(?::\d+)?\b`)
 	reNormMultiSpc = regexp.MustCompile(`\s+`)
@@ -128,7 +129,7 @@ func NormalizeForFingerprint(s string) string {
 	s = reNormFlagID.ReplaceAllString(s, "$1<id>")
 	s = reNormPrefixed.ReplaceAllString(s, "<id>")
 	s = reNormLongHex.ReplaceAllString(s, "<hex>")
-	s = reNormHomePath.ReplaceAllString(s, "<path>")
+	s = redact.HomeDirPathPattern().ReplaceAllString(s, "<path>")
 	s = reNormTmpPath.ReplaceAllString(s, "<tmp>")
 	s = reNormLineNum.ReplaceAllString(s, ":<n>")
 	s = reNormMultiSpc.ReplaceAllString(strings.TrimSpace(s), " ")
@@ -198,7 +199,7 @@ func isOwnedHQCommand(cmdLine string) bool {
 	return strings.HasPrefix(c, "hq ") || strings.HasPrefix(c, "./bin/hq ") || strings.HasPrefix(c, "bin/hq ")
 }
 
-func classifyFailureAndSubstrate(cat FrictionCategory, skillOrPkg, toolName, cmdLine, errExcerpt string) (string, string) {
+func classifyFailureAndSubstrate(cat FrictionCategory, skillOrPkg, cmdLine, errExcerpt string) (string, string) {
 	lowerErr := strings.ToLower(errExcerpt)
 	lowerCmd := strings.ToLower(cmdLine)
 	namedSkill := skillOrPkg != "" && skillOrPkg != "general" && !strings.HasPrefix(skillOrPkg, "internal/")
@@ -375,7 +376,7 @@ func RecordCorrection(vaultDir, skillSlug, convID, summary, diagnosis string) (F
 	if summary == "" {
 		return FrictionEvent{}, fmt.Errorf("--summary is required for record-correction")
 	}
-	if NonOverridableQuarantineSkills[skillSlug] {
+	if extension.NonOverridableCoreSkills[skillSlug] {
 		return FrictionEvent{}, fmt.Errorf("quarantine skill %q cannot be mutated via RSI", skillSlug)
 	}
 	if diagnosis == "" {
@@ -446,6 +447,26 @@ func RecordCorrection(vaultDir, skillSlug, convID, summary, diagnosis string) (F
 
 // Mine executes Stage 1 (0-token deterministic trace & intervention mining) across journals,
 // transcripts, user interventions, edited drafts, token anomalies, and proactive outbox feedback,
+func turnErrorCount(rec vault.JournalRecord) int {
+	if rec.TurnErrorCount == 0 && rec.StepStartIdx == 0 && rec.TurnStepCount == 0 {
+		return rec.ToolErrorCount
+	}
+	return rec.TurnErrorCount
+}
+
+func conversationGrossTokens(obsIdx *obs.ObsIndex, convID string) int64 {
+	if obsIdx == nil || convID == "" {
+		return 0
+	}
+	if cm, ok := obsIdx.Conversations[convID]; ok {
+		if cm.Self.GrossTokens > 0 {
+			return cm.Self.GrossTokens
+		}
+		return cm.Self.InputTokens + cm.Self.OutputTokens
+	}
+	return 0
+}
+
 // persisting impact-weighted FrictionEvents to local/memory/rsi/observations.jsonl and updating
 // causal Canary records in archive.jsonl.
 func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error) {
@@ -484,19 +505,6 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 		obsIdx = idx
 	}
 
-	convTokens := func(convID string) int64 {
-		if obsIdx == nil || convID == "" {
-			return 0
-		}
-		if cm, ok := obsIdx.Conversations[convID]; ok {
-			if cm.Self.GrossTokens > 0 {
-				return cm.Self.GrossTokens
-			}
-			return cm.Self.InputTokens + cm.Self.OutputTokens
-		}
-		return 0
-	}
-
 	upsert := func(cat FrictionCategory, fault AttributionFaultLayer, skillOrPkg, toolName, cmdPat, errExcerpt, recovery, origin string, wasted int, convID, parentConv, modelName, ts string, tainted bool) {
 		if ts == "" {
 			ts = now.Format(time.RFC3339)
@@ -513,8 +521,8 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 			sig = errExcerpt
 		}
 		fp := computeFingerprint(cat, skillOrPkg, toolName, sig)
-		failClass, substrate := classifyFailureAndSubstrate(cat, skillOrPkg, toolName, cmdPat, errExcerpt)
-		toks := convTokens(convID)
+		failClass, substrate := classifyFailureAndSubstrate(cat, skillOrPkg, cmdPat, errExcerpt)
+		toks := conversationGrossTokens(obsIdx, convID)
 
 		if cur, ok := byFP[fp]; ok {
 			alreadyHasConv := convID != "" && slices.Contains(cur.ConversationIDs, convID)
@@ -626,12 +634,9 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 			observedSkillStats[defaultSkill] = st
 		}
 		st.Turns++
-		turnErrs := je.TurnErrorCount
-		if turnErrs == 0 && je.StepStartIdx == 0 && je.TurnStepCount == 0 {
-			turnErrs = je.ToolErrorCount
-		}
+		turnErrs := turnErrorCount(je)
 		st.Errors += turnErrs
-		if toks := convTokens(je.ConversationID); toks > 0 {
+		if toks := conversationGrossTokens(obsIdx, je.ConversationID); toks > 0 {
 			st.TotalTokens += toks
 			st.TokenSamples++
 		}

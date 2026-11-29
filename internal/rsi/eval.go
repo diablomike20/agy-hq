@@ -71,7 +71,7 @@ func IsHeldOutConversation(convID string) bool {
 
 // Evaluate computes the deterministic 0-token held-out RSI evaluation report across journals,
 // token observability telemetry, hypotheses, and archive records.
-func Evaluate(rootDir, vaultDir string, since time.Duration) (*EvalReport, error) {
+func Evaluate(vaultDir string, since time.Duration) (*EvalReport, error) {
 	now := time.Now().UTC()
 	if since <= 0 {
 		since = 14 * 24 * time.Hour
@@ -112,19 +112,8 @@ func Evaluate(rootDir, vaultDir string, since time.Duration) (*EvalReport, error
 		}
 		ts, _ := time.Parse(time.RFC3339, rec.Timestamp)
 		isHeld := IsHeldOutConversation(cid)
-		errs := rec.TurnErrorCount
-		if errs == 0 && rec.StepStartIdx == 0 && rec.TurnStepCount == 0 {
-			errs = rec.ToolErrorCount
-		}
-		var toks int64
-		if obsIdx != nil {
-			if cm, ok := obsIdx.Conversations[cid]; ok {
-				toks = cm.Self.GrossTokens
-				if toks == 0 {
-					toks = cm.Self.InputTokens + cm.Self.OutputTokens
-				}
-			}
-		}
+		errs := turnErrorCount(rec)
+		toks := conversationGrossTokens(obsIdx, cid)
 		skill := inferSkillOrPkg(rec.UserPrompt+" "+rec.ResponseSummary, rec.FilesModified, vaultSkills)
 		samples = append(samples, turnSample{
 			ts:      ts,
@@ -276,7 +265,7 @@ func Evaluate(rootDir, vaultDir string, since time.Duration) (*EvalReport, error
 		Funnel:         funnel,
 		MutationDeltas: deltas,
 		Regressions:    regressions,
-		Advisories:     len(ListAdvisories(rootDir, vaultDir)),
+		Advisories:     len(ListAdvisories(vaultDir)),
 	}, nil
 }
 

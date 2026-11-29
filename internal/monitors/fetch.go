@@ -5,28 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/connector"
 	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/outbox"
-)
-
-var (
-	reScriptTag  = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
-	reStyleTag   = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
-	reHTMLComm   = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reStripTag   = regexp.MustCompile(`(?s)<[^>]+>`)
-	reMultiSpace = regexp.MustCompile(`\s+`)
+	"github.com/zjshen14/agy-hq/internal/store"
 )
 
 func sanitizeField(s string, maxRunes int) string {
@@ -52,65 +42,6 @@ func fetchURLBody(ctx context.Context, client *http.Client, rawURL string, allow
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
-}
-
-// evalJSONPointer evaluates an RFC 6901 JSON Pointer (e.g. "/status/indicator" or "/components/0/status").
-func evalJSONPointer(doc interface{}, pointer string) (interface{}, bool) {
-	p := strings.TrimSpace(pointer)
-	if p == "" {
-		return nil, false
-	}
-	if p == "/" {
-		return doc, true
-	}
-	p = strings.TrimPrefix(p, "/")
-	cur := doc
-	for _, rawTok := range strings.Split(p, "/") {
-		tok := strings.ReplaceAll(strings.ReplaceAll(rawTok, "~1", "/"), "~0", "~")
-		switch typed := cur.(type) {
-		case map[string]interface{}:
-			next, ok := typed[tok]
-			if !ok {
-				return nil, false
-			}
-			cur = next
-		case []interface{}:
-			idx, err := strconv.Atoi(tok)
-			if err != nil || idx < 0 || idx >= len(typed) {
-				return nil, false
-			}
-			cur = typed[idx]
-		default:
-			return nil, false
-		}
-	}
-	return cur, true
-}
-
-func jsonValToString(v interface{}) string {
-	if v == nil {
-		return ""
-	}
-	switch t := v.(type) {
-	case string:
-		return strings.TrimSpace(t)
-	case float64:
-		if t == float64(int64(t)) {
-			return strconv.FormatInt(int64(t), 10)
-		}
-		return strconv.FormatFloat(t, 'f', -1, 64)
-	case bool:
-		if t {
-			return "true"
-		}
-		return "false"
-	default:
-		b, err := json.Marshal(t)
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(b))
-	}
 }
 
 func parseOptionalInt(raw string) *int {
@@ -139,14 +70,18 @@ func FetchHTTPJSON(ctx context.Context, client *http.Client, src SourceSpec, all
 		return Snapshot{}, fmt.Errorf("monitors: invalid JSON from %s: %w", src.ID, err)
 	}
 	getStr := func(ptr string, maxRunes int) string {
-		if strings.TrimSpace(ptr) == "" {
+		p := strings.TrimSpace(ptr)
+		if p == "" {
 			return ""
 		}
-		val, ok := evalJSONPointer(doc, ptr)
+		if p == "/" {
+			return sanitizeField(connector.StringifyJSONValue(doc), maxRunes)
+		}
+		val, ok := connector.EvalJSONPointer(doc, p)
 		if !ok {
 			return ""
 		}
-		return sanitizeField(jsonValToString(val), maxRunes)
+		return sanitizeField(connector.StringifyJSONValue(val), maxRunes)
 	}
 
 	status := getStr(src.StatusPointer, 80)
@@ -217,14 +152,7 @@ func FetchHTTPJSON(ctx context.Context, client *http.Client, src SourceSpec, all
 }
 
 func stripHTMLToText(raw []byte) string {
-	s := string(raw)
-	s = reScriptTag.ReplaceAllString(s, " ")
-	s = reStyleTag.ReplaceAllString(s, " ")
-	s = reHTMLComm.ReplaceAllString(s, " ")
-	s = reStripTag.ReplaceAllString(s, " ")
-	s = html.UnescapeString(s)
-	s = reMultiSpace.ReplaceAllString(s, " ")
-	return strings.TrimSpace(s)
+	return store.StripHTMLToInlineText(string(raw))
 }
 
 func regexCapture(text, pattern string, maxRunes int) (string, error) {
@@ -293,7 +221,6 @@ func FetchHTTPText(ctx context.Context, client *http.Client, src SourceSpec, all
 type icsEvent struct {
 	Summary      string
 	DTStart      string
-	DTEnd        string
 	Location     string
 	Status       string
 	LastModified string
@@ -353,8 +280,6 @@ func FetchICSFeed(ctx context.Context, client *http.Client, src SourceSpec, allo
 				cur.Summary = val
 			case "DTSTART":
 				cur.DTStart = parseICSTimestamp(val)
-			case "DTEND":
-				cur.DTEnd = parseICSTimestamp(val)
 			case "LOCATION":
 				cur.Location = val
 			case "STATUS":
@@ -425,11 +350,8 @@ func FetchPackProvider(ctx context.Context, vaultDir string, src SourceSpec, now
 	if matched.Spec.TimeoutMs > 0 {
 		timeout = time.Duration(matched.Spec.TimeoutMs) * time.Millisecond
 	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	reqPayload := map[string]interface{}{
-		"protocol":   MonitorProviderProtocol,
+		"protocol":   extension.MonitorProviderProtocolV1,
 		"verb":       "fetch",
 		"params":     src.Params,
 		"timeout_ms": int(timeout / time.Millisecond),
@@ -439,15 +361,16 @@ func FetchPackProvider(ctx context.Context, vaultDir string, src SourceSpec, now
 		return Snapshot{}, err
 	}
 
-	cmd := exec.CommandContext(runCtx, verifiedBin, matched.Spec.Command[1:]...)
-	cmd.Dir = matched.PackPath
-	cmd.Env = buildScrubbedProviderEnv(matched.Spec.EnvAllow)
-	cmd.Stdin = bytes.NewReader(append(reqBytes, '\n'))
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return Snapshot{}, fmt.Errorf("monitors: provider %q failed: %v (%s)", fqid, err, sanitizeField(stderr.String(), 160))
+	stdout, stderr, err := connector.RunSubprocess(ctx, connector.SubprocessSpec{
+		Binary:     verifiedBin,
+		Args:       matched.Spec.Command[1:],
+		WorkDir:    matched.PackPath,
+		EnvAllow:   matched.Spec.EnvAllow,
+		StdinBytes: append(reqBytes, '\n'),
+		Timeout:    timeout,
+	})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("monitors: provider %q failed: %v (%s)", fqid, err, sanitizeField(stderr, 160))
 	}
 
 	var resp struct {
@@ -456,7 +379,7 @@ func FetchPackProvider(ctx context.Context, vaultDir string, src SourceSpec, now
 		ErrorCode string    `json:"error_code"`
 		Message   string    `json:"message"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &resp); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &resp); err != nil {
 		return Snapshot{}, fmt.Errorf("monitors: provider %q invalid JSON response: %w", fqid, err)
 	}
 	if !resp.OK || resp.Snapshot == nil {
@@ -477,28 +400,6 @@ func FetchPackProvider(ctx context.Context, vaultDir string, src SourceSpec, now
 	return snap, nil
 }
 
-func buildScrubbedProviderEnv(envAllow []string) []string {
-	allow := map[string]bool{
-		"PATH": true, "HOME": true, "TMPDIR": true, "LANG": true, "TZ": true,
-	}
-	for _, k := range envAllow {
-		if trimmed := strings.TrimSpace(k); trimmed != "" {
-			allow[trimmed] = true
-		}
-	}
-	var out []string
-	for _, kv := range os.Environ() {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || strings.HasPrefix(k, "ANTIGRAVITY_") || strings.HasPrefix(k, "HQ_") {
-			continue
-		}
-		if allow[k] {
-			out = append(out, kv)
-		}
-	}
-	return out
-}
-
 // ParseSourceTimestamp parses RFC3339 or HH:MM timestamps (anchored to `now`'s UTC date when HH:MM).
 func ParseSourceTimestamp(raw string, now time.Time) (time.Time, bool) {
 	s := strings.TrimSpace(raw)
@@ -515,13 +416,9 @@ func ParseSourceTimestamp(raw string, now time.Time) (time.Time, bool) {
 		return t, true
 	}
 	// Support HH:MM clock stamps (e.g. "19:44" vs "19:30" live boards) anchored to now's date.
-	if len(s) == 5 && s[2] == ':' {
-		h, err1 := strconv.Atoi(s[:2])
-		m, err2 := strconv.Atoi(s[3:])
-		if err1 == nil && err2 == nil && h >= 0 && h <= 23 && m >= 0 && m <= 59 {
-			base := now.UTC()
-			return time.Date(base.Year(), base.Month(), base.Day(), h, m, 0, 0, time.UTC), true
-		}
+	if h, m, ok := outbox.ParseHHMM(s); ok {
+		base := now.UTC()
+		return time.Date(base.Year(), base.Month(), base.Day(), h, m, 0, 0, time.UTC), true
 	}
 	return time.Time{}, false
 }
@@ -643,6 +540,3 @@ func FetchMonitorLive(ctx context.Context, vaultDir string, mon Monitor, allowTe
 	}
 	return snap, nil
 }
-
-// Keep filepath imported cleanly if needed in pack validation.
-var _ = filepath.Clean

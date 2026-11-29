@@ -36,6 +36,11 @@ func captureStderr(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
+func ResolveModelEnum(lsAddr, csrfToken, modelID string) (string, error) {
+	enumVal, _, _, err := resolveModelEnumLive("", lsAddr, csrfToken, modelID)
+	return enumVal, err
+}
+
 func TestResolveModelEnumNeverUsesStaleStaticWhenLiveConfigsPresent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData" {

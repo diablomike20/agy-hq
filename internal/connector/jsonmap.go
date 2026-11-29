@@ -138,7 +138,7 @@ func EvalJSONPointer(doc interface{}, ptr string) (interface{}, bool) {
 	return cur, cur != nil
 }
 
-func stringifyJSONVal(v interface{}) string {
+func StringifyJSONValue(v interface{}) string {
 	switch x := v.(type) {
 	case nil:
 		return ""
@@ -159,7 +159,7 @@ func stringifyJSONVal(v interface{}) string {
 	case []interface{}:
 		parts := make([]string, 0, len(x))
 		for _, elem := range x {
-			if s := stringifyJSONVal(elem); s != "" {
+			if s := StringifyJSONValue(elem); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -184,7 +184,7 @@ func stringSliceFromJSONVal(v interface{}) []string {
 				}
 			case map[string]interface{}:
 				for _, k := range []string{"email", "address", "id", "name", "login"} {
-					if s := strings.TrimSpace(stringifyJSONVal(sub[k])); s != "" {
+					if s := strings.TrimSpace(StringifyJSONValue(sub[k])); s != "" {
 						out = append(out, s)
 						break
 					}
@@ -256,7 +256,7 @@ func applyTransforms(val string, transforms []string) string {
 func matchesPredicates(itemObj interface{}, preds []PredicateSpec) bool {
 	for _, p := range preds {
 		val, ok := EvalJSONPointer(itemObj, p.Pointer)
-		s := strings.TrimSpace(stringifyJSONVal(val))
+		s := strings.TrimSpace(StringifyJSONValue(val))
 		switch strings.ToLower(strings.TrimSpace(p.Op)) {
 		case "eq", "":
 			if !ok || s != p.Value {
@@ -305,12 +305,12 @@ func MapCLIOutput(raw []byte, spec JSONMapSpec) ([]NormalizedItem, string, strin
 			} else {
 				if spec.NextCursorPointer != "" {
 					if v, ok := EvalJSONPointer(root, spec.NextCursorPointer); ok {
-						nextCursor = strings.TrimSpace(stringifyJSONVal(v))
+						nextCursor = strings.TrimSpace(StringifyJSONValue(v))
 					}
 				}
 				if spec.NextPagePointer != "" {
 					if v, ok := EvalJSONPointer(root, spec.NextPagePointer); ok {
-						nextPage = strings.TrimSpace(stringifyJSONVal(v))
+						nextPage = strings.TrimSpace(StringifyJSONValue(v))
 					}
 				}
 				targetNode := root
@@ -349,7 +349,7 @@ func MapCLIOutput(raw []byte, spec JSONMapSpec) ([]NormalizedItem, string, strin
 			}
 			// Skip Gerrit-style stats footer objects without item_id when item_id pointer is set
 			if spec.ItemID != "" {
-				if v, ok := EvalJSONPointer(obj, spec.ItemID); !ok || strings.TrimSpace(stringifyJSONVal(v)) == "" {
+				if v, ok := EvalJSONPointer(obj, spec.ItemID); !ok || strings.TrimSpace(StringifyJSONValue(v)) == "" {
 					continue
 				}
 			}
@@ -368,7 +368,7 @@ func MapCLIOutput(raw []byte, spec JSONMapSpec) ([]NormalizedItem, string, strin
 		if !ok {
 			return ""
 		}
-		s := stringifyJSONVal(v)
+		s := StringifyJSONValue(v)
 		if tfs := spec.Transforms[fieldKey]; len(tfs) > 0 {
 			s = applyTransforms(s, tfs)
 		}

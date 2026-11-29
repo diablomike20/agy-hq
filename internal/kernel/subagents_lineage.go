@@ -622,10 +622,6 @@ func isLayer1TaskWithFDSet(task ActiveTask, knownFDs map[string]bool, strictWhen
 	if hasSubagentMarkers {
 		return true
 	}
-	kind := task.EffectiveKind()
-	if kind == "task" || kind == "auto" || kind == "subagent" {
-		return true
-	}
 	return true
 }
 

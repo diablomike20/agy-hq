@@ -370,23 +370,30 @@ var validPinTiers = map[string]bool{
 	"heavy": true, "orchestrator": true, "deep_routine": true, "deep-medium": true, "deep": true,
 }
 
+func normalizePinTarget(raw string) (normalized string, isTopKey bool, err error) {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	if t == "front_desk" || t == "front_desk_model" {
+		return "front_desk_model", true, nil
+	}
+	if t == "fallback_on_429" {
+		return "fallback_on_429", true, nil
+	}
+	if !validPinTiers[t] {
+		return "", false, fmt.Errorf("unknown routing target %q (expected quick, routine, standard, heavy, deep-medium, deep, front_desk_model, or fallback_on_429)", raw)
+	}
+	return NormalizeLogicalTier(t), false, nil
+}
+
 // PinVaultRoutingTarget surgically sets a routing override (`front_desk_model`, `fallback_on_429`, or a logical tier)
 // inside `<vault>/config.yaml` while preserving all comments and unrelated sections verbatim.
 func PinVaultRoutingTarget(vaultDir, target, modelID string) error {
-	target = strings.ToLower(strings.TrimSpace(target))
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return fmt.Errorf("model ID cannot be empty")
 	}
-	isTopKey := target == "front_desk_model" || target == "front_desk" || target == "fallback_on_429"
-	if target == "front_desk" {
-		target = "front_desk_model"
-	}
-	if !isTopKey {
-		if !validPinTiers[target] {
-			return fmt.Errorf("unknown routing target %q (expected quick, routine, standard, heavy, orchestrator, deep-medium, deep, front_desk_model, or fallback_on_429)", target)
-		}
-		target = NormalizeLogicalTier(target)
+	normTarget, isTopKey, err := normalizePinTarget(target)
+	if err != nil {
+		return err
 	}
 
 	cfgPath := filepath.Join(vaultDir, "config.yaml")
@@ -394,7 +401,7 @@ func PinVaultRoutingTarget(vaultDir, target, modelID string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	updated := upsertRoutingYAML(string(rawBytes), target, modelID, isTopKey)
+	updated := upsertRoutingYAML(string(rawBytes), normTarget, modelID, isTopKey)
 	return store.WriteAtomic(cfgPath, []byte(updated), 0o600)
 }
 
@@ -409,15 +416,12 @@ func UnpinVaultRoutingTarget(vaultDir, target string, unpinAll bool) error {
 		}
 		return err
 	}
-	normTarget := strings.ToLower(strings.TrimSpace(target))
+	normTarget := ""
 	if !unpinAll {
-		if normTarget == "front_desk" {
-			normTarget = "front_desk_model"
-		} else if normTarget != "front_desk_model" && normTarget != "fallback_on_429" {
-			if !validPinTiers[normTarget] {
-				return fmt.Errorf("unknown routing target %q", target)
-			}
-			normTarget = NormalizeLogicalTier(normTarget)
+		var tErr error
+		normTarget, _, tErr = normalizePinTarget(target)
+		if tErr != nil {
+			return tErr
 		}
 	}
 	updated := removeRoutingYAML(string(rawBytes), normTarget, unpinAll)

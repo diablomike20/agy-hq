@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -100,7 +99,7 @@ func MigrateOverlays(rootDir, vaultDir string) (*OverlayMigrationReport, error) 
 		}
 		relSkill = filepath.ToSlash(relSkill)
 
-		rules := ParseRSIRules(relSkill, cur)
+		rules := extension.ParseRSIRules(cur)
 		if len(rules) == 0 {
 			continue
 		}
@@ -115,7 +114,7 @@ func MigrateOverlays(rootDir, vaultDir string) (*OverlayMigrationReport, error) 
 				continue
 			}
 			destSlug := skillSlug
-			if !NonOverridableQuarantineSkills[destSlug] && destSlug != "" && destSlug != "general" {
+			if !extension.NonOverridableCoreSkills[destSlug] && destSlug != "" && destSlug != "general" {
 				relTgt, absTgt, _, tErr := ResolveTier1Target(vaultDir, destSlug)
 				if tErr == nil {
 					beforeTgt, cErr := EnsureOverlaySkeletonContent(absTgt, relTgt)
@@ -150,9 +149,9 @@ func MigrateOverlays(rootDir, vaultDir string) (*OverlayMigrationReport, error) 
 		}
 
 		if extractedAny {
-			if len(ParseRSIRules(relSkill, updatedContent)) == 0 {
+			if len(extension.ParseRSIRules(updatedContent)) == 0 {
 				updatedContent = strings.ReplaceAll(updatedContent, "\n"+LearnedRulesHeading+"\n", "\n")
-				updatedContent = strings.ReplaceAll(updatedContent, "## Learned Operational Rules (RSI Managed)", "")
+				updatedContent = strings.ReplaceAll(updatedContent, LearnedRulesHeading, "")
 			}
 			updatedContent = strings.TrimRight(updatedContent, " \t\n") + "\n"
 			if err := store.WriteAtomic(absSkill, []byte(updatedContent), 0o644); err == nil {
@@ -164,17 +163,9 @@ func MigrateOverlays(rootDir, vaultDir string) (*OverlayMigrationReport, error) 
 	return rep, nil
 }
 
-var reWorkstationPath = regexp.MustCompile(`(/Users/|/home/|C:\\Users\\)[A-Za-z0-9._\-]+`)
-
 func checkRuleCleanForUpstream(rootDir, vaultDir, ruleBlock string) error {
-	if reSSN.MatchString(ruleBlock) {
-		return fmt.Errorf("contains SSN pattern")
-	}
-	if reWorkstationPath.MatchString(ruleBlock) {
-		return fmt.Errorf("contains workstation home path")
-	}
-	if home, err := os.UserHomeDir(); err == nil && len(home) > 5 && strings.Contains(ruleBlock, home) {
-		return fmt.Errorf("contains local HOME directory path")
+	if reason := checkTextForPIIAndSecrets(vaultDir, ruleBlock, true); reason != "" {
+		return fmt.Errorf("%s", reason)
 	}
 	if len(vaultDir) > 5 && strings.Contains(ruleBlock, vaultDir) {
 		return fmt.Errorf("contains local Vault absolute path")
@@ -183,22 +174,10 @@ func checkRuleCleanForUpstream(rootDir, vaultDir, ruleBlock string) error {
 		return fmt.Errorf("contains local checkout absolute path")
 	}
 	lower := strings.ToLower(ruleBlock)
-	for _, priv := range []string{"local/private/", "local/memory/", "local/notes/", "ghp_", "ya29.", "sk-", "aiza"} {
+	for _, priv := range []string{"local/private/", "local/memory/", "local/notes/"} {
 		if strings.Contains(lower, priv) {
-			return fmt.Errorf("contains private Vault or credential marker %q", priv)
+			return fmt.Errorf("contains private Vault marker %q", priv)
 		}
-	}
-	for _, email := range reEmail.FindAllString(ruleBlock, -1) {
-		le := strings.ToLower(email)
-		if strings.HasSuffix(le, "@example.com") ||
-			strings.HasSuffix(le, "@partner.io") ||
-			strings.HasSuffix(le, "@localhost") ||
-			le == "user@gmail.com" ||
-			le == "you@gmail.com" ||
-			le == "me@gmail.com" {
-			continue
-		}
-		return fmt.Errorf("contains personal email address %q", email)
 	}
 	return nil
 }
@@ -206,7 +185,7 @@ func checkRuleCleanForUpstream(rootDir, vaultDir, ruleBlock string) error {
 // ExportUpstream graduates a clean personal RSI rule (or hypothesis) from Vault space into
 // an isolated Tier 2 worktree branch (`hq/rsi-<id>`) in an agy-hq checkout and stages `gh pr create`
 // via `approvals.CreateWithMetadata`. Rules containing PII, secrets, or local Vault references are refused.
-func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Proposal, *RSIHypothesis, error) {
+func ExportUpstream(rootDir, vaultDir, id, convID string) (*approvals.Proposal, *RSIHypothesis, error) {
 	if !vault.IsAgyHQRepo(rootDir) {
 		return nil, nil, fmt.Errorf("hq rsi export --upstream requires an agy-hq repository checkout")
 	}
@@ -228,7 +207,7 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 			continue
 		}
 		content := string(b)
-		for _, r := range ParseRSIRules(absPath, content) {
+		for _, r := range extension.ParseRSIRules(content) {
 			if r.ID == id {
 				if blk, ok := extension.ExtractRSIRuleBlock(content, r.ID); ok {
 					ruleID = r.ID
@@ -274,7 +253,7 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 	if skillSlug == "" || skillSlug == "general" {
 		return nil, nil, fmt.Errorf("rule %q belongs to generic overlay %q which has no direct upstream Core/starter skill target", ruleID, skillSlug)
 	}
-	if NonOverridableQuarantineSkills[skillSlug] {
+	if extension.NonOverridableCoreSkills[skillSlug] {
 		return nil, nil, fmt.Errorf("quarantine skill %q cannot be exported via upstream RSI", skillSlug)
 	}
 	if err := checkRuleCleanForUpstream(rootDir, vaultDir, ruleBlock); err != nil {
@@ -306,7 +285,7 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 		Content:    ruleBlock,
 		ModelScope: modelScope,
 	}
-	cleanProse := stripRSIRuleComments(ruleBlock)
+	cleanProse := extension.StripRSIRuleMetadata(ruleBlock)
 	if cleanProse == "" {
 		return nil, nil, fmt.Errorf("rule %q contains no exportable prose content", ruleID)
 	}
@@ -349,10 +328,6 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 	}
 	_ = SaveHypothesis(vaultDir, &hyp)
 
-	if hqBin == "" {
-		hqBin = "hq"
-	}
-	_ = hqBin
 	prTitle := fmt.Sprintf("chore(rsi): upstream %s rule (%s)", skillSlug, ruleID)
 	prBody := fmt.Sprintf("Upstream export of verified Vault RSI rule `%s` to `%s` on branch `%s`.", ruleID, relUpstream, branch)
 	cmdStr := fmt.Sprintf("git push -u origin %s && gh pr create --title %q --body %q", branch, prTitle, prBody)
@@ -377,17 +352,4 @@ func ExportUpstream(rootDir, vaultDir, id, convID, hqBin string) (*approvals.Pro
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
-}
-
-func stripRSIRuleComments(block string) string {
-	var kept []string
-	for _, line := range strings.Split(strings.ReplaceAll(block, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "<!-- /rsi:rule") ||
-			trimmed == "## Learned Operational Rules (RSI Managed)" || trimmed == "" {
-			continue
-		}
-		kept = append(kept, line)
-	}
-	return strings.TrimSpace(strings.Join(kept, "\n"))
 }

@@ -204,35 +204,7 @@ func matchCronField(expr string, val, minVal, maxVal int, allowSevenAsZero bool)
 // MatchesCron evaluates whether reference time `now` matches a 5-field cron expression
 // (with optional leading CRON_TZ=<IANA> prefix) and returns the minute-granularity slot key.
 func MatchesCron(cronExpr string, now time.Time) (bool, string) {
-	fields := strings.Fields(strings.TrimSpace(cronExpr))
-	loc := now.Location()
-	if len(fields) > 0 && strings.HasPrefix(strings.ToUpper(fields[0]), "CRON_TZ=") {
-		tzName := strings.TrimSpace(fields[0][len("CRON_TZ="):])
-		if l, err := time.LoadLocation(tzName); err == nil {
-			loc = l
-		}
-		fields = fields[1:]
-	}
-	if len(fields) != 5 {
-		return false, ""
-	}
-	t := now.In(loc)
-	if !matchCronField(fields[0], t.Minute(), 0, 59, false) {
-		return false, ""
-	}
-	if !matchCronField(fields[1], t.Hour(), 0, 23, false) {
-		return false, ""
-	}
-	if !matchCronField(fields[2], t.Day(), 1, 31, false) {
-		return false, ""
-	}
-	if !matchCronField(fields[3], int(t.Month()), 1, 12, false) {
-		return false, ""
-	}
-	if !matchCronField(fields[4], int(t.Weekday()), 0, 6, true) {
-		return false, ""
-	}
-	return true, t.Format("2006-01-02T15:04-07:00")
+	return MatchesCronInLocation(cronExpr, nil, now)
 }
 
 // EvaluateDaemonGatekeepers executes 0-token Go sidecar pre-checks for `daemon_gatekeeper`

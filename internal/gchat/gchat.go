@@ -108,9 +108,6 @@ type DraftSpec struct {
 	UpdatedAt   string `json:"updatedAt"`
 }
 
-// AccountState tracks the per-account sidecar watermark in local/memory/gchat/state-<alias>.json.
-type AccountState = connector.AccountWatermark
-
 // TriageBatch represents an opaque batch of newly arrived unread Google Chat messages queued by the Go sidecar.
 type TriageBatch struct {
 	BatchID   string           `json:"batchId"`
@@ -352,10 +349,15 @@ func FormatQuarantinedThread(td ThreadDetail) string {
 	return b.String()
 }
 
+var (
+	reSafeSpaceKeyChars = regexp.MustCompile(`[^a-zA-Z0-9._\-]+`)
+	reChatSpaceURLID    = regexp.MustCompile(`(?:spaces|chat|room|dm)/([A-Za-z0-9_\-]+)`)
+)
+
 func safeSpaceKey(spaceID string) string {
 	s := strings.TrimSpace(spaceID)
 	s = strings.TrimPrefix(s, "spaces/")
-	return regexp.MustCompile(`[^a-zA-Z0-9._\-]+`).ReplaceAllString(s, "_")
+	return reSafeSpaceKeyChars.ReplaceAllString(s, "_")
 }
 
 func normalizeSpaceID(spaceID string) string {
@@ -452,11 +454,7 @@ func saveCachedSpaces(vaultDir, account string, spaces []SpaceSummary) error {
 	for _, k := range order {
 		merged = append(merged, byKey[k])
 	}
-	data, err := json.MarshalIndent(merged, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(spacesCachePath(vaultDir), data, 0o644)
+	return store.WriteJSONAtomic(spacesCachePath(vaultDir), merged, 0o644)
 }
 
 func loadCachedSpaces(vaultDir, account string) []SpaceSummary {
@@ -663,16 +661,13 @@ func saveSpaceAccess(vaultDir, account, spaceID, spaceName string, participants 
 		return err
 	}
 	dir := filepath.Join(vaultDir, "memory", "gchat", "spaces")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	data, _ := json.MarshalIndent(map[string]interface{}{
+	payload := map[string]interface{}{
 		"account":      cleanAcct,
 		"spaceId":      spaceID,
 		"spaceName":    spaceName,
 		"participants": participants,
 		"updatedAt":    time.Now().Format(time.RFC3339),
-	}, "", "  ")
+	}
 	if spaceName != "" && spaceName != spaceID {
 		_ = saveCachedSpaces(vaultDir, cleanAcct, []SpaceSummary{{
 			SpaceID:     spaceID,
@@ -681,7 +676,7 @@ func saveSpaceAccess(vaultDir, account, spaceID, spaceName string, participants 
 			SpaceType:   "SPACE",
 		}})
 	}
-	return os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%s.json", cleanAcct, safeSpaceKey(spaceID))), data, 0o644)
+	return store.WriteJSONAtomic(filepath.Join(dir, fmt.Sprintf("%s-%s.json", cleanAcct, safeSpaceKey(spaceID))), payload, 0o644)
 }
 
 func loadSpaceAccess(vaultDir, account, spaceID string) (string, bool) {
@@ -948,7 +943,9 @@ func CreateOrUpdateDraft(vaultDir, accountAlias, draftID, spaceID, spaceName, th
 			return DraftSpec{}, vErr
 		}
 	}
-	if convID == "" {
+	if resolvedConv, cErr := taint.ResolveCallerConvID(vaultDir, convID); cErr == nil {
+		convID = resolvedConv
+	} else if convID == "" {
 		convID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
 	}
 
@@ -1478,8 +1475,7 @@ func listSpacesViaCDP(cfg AccountConfig, query string, maxResults int) ([]SpaceS
 }
 
 func extractSpaceIDFromURL(rawURL, fallbackID string) string {
-	reSpace := regexp.MustCompile(`(?:spaces|chat|room|dm)/([A-Za-z0-9_\-]+)`)
-	if m := reSpace.FindStringSubmatch(rawURL); len(m) == 2 {
+	if m := reChatSpaceURLID.FindStringSubmatch(rawURL); len(m) == 2 {
 		return "spaces/" + m[1]
 	}
 	if fallbackID != "" {
@@ -1967,7 +1963,7 @@ func sendDraftViaWebhook(cfg AccountConfig, spec DraftSpec) (string, error) {
 }
 
 func listSpacesViaConnectorCLI(vaultDir string, cfg AccountConfig, query string, maxResults int) ([]SpaceSummary, error) {
-	allowDesktop := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CREDENTIAL_SCOPE")) != ""
+	allowDesktop := allowDesktopScopeForGmailBridge(vaultDir)
 	params := map[string]string{}
 	if strings.TrimSpace(query) != "" {
 		params["query"] = strings.TrimSpace(query)
@@ -2024,7 +2020,7 @@ func listSpacesViaConnectorCLI(vaultDir string, cfg AccountConfig, query string,
 }
 
 func searchMessagesViaConnectorCLI(vaultDir string, cfg AccountConfig, spaceID, query string, maxResults int) ([]MessageSummary, error) {
-	allowDesktop := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CREDENTIAL_SCOPE")) != ""
+	allowDesktop := allowDesktopScopeForGmailBridge(vaultDir)
 	targetSpace := strings.TrimSpace(spaceID)
 	if targetSpace == "" {
 		targetSpace = strings.TrimSpace(cfg.OwnerSpaceID)
@@ -2066,7 +2062,7 @@ func searchMessagesViaConnectorCLI(vaultDir string, cfg AccountConfig, spaceID, 
 }
 
 func readThreadViaConnectorCLI(vaultDir string, cfg AccountConfig, spaceID, threadID string, _ int) (ThreadDetail, error) {
-	allowDesktop := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CREDENTIAL_SCOPE")) != ""
+	allowDesktop := allowDesktopScopeForGmailBridge(vaultDir)
 	tKey := strings.TrimSpace(threadID)
 	if tKey == "" {
 		tKey = strings.TrimSpace(spaceID)
@@ -2106,7 +2102,7 @@ func readThreadViaConnectorCLI(vaultDir string, cfg AccountConfig, spaceID, thre
 }
 
 func sendDraftViaConnectorCLI(vaultDir string, cfg AccountConfig, spec DraftSpec) (string, error) {
-	allowDesktop := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CREDENTIAL_SCOPE")) != ""
+	allowDesktop := allowDesktopScopeForGmailBridge(vaultDir)
 	params := map[string]string{
 		"space": spec.SpaceID,
 	}

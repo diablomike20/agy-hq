@@ -26,19 +26,10 @@ const (
 	Ring0ImmutableTCB MutationRing = 0 // Immutable: approvals, tcb.go, verifier.go, .gitignore, .git/hooks
 	Ring1KernelCode   MutationRing = 1 // Approval-bound: internal/*, cmd/hq/*, AGENTS.md, hooks.json
 	Ring2SkillTrigger MutationRing = 2 // Approval-bound: Vault skills/overlays (Tier 1) & opt-in --upstream skills (Tier 2)
-	Ring3MemoryWiki   MutationRing = 3 // Auto-consolidated: local/MEMORY.md, local/memory/topics/*.md, facts.jsonl
 )
 
-// NonOverridableQuarantineSkills cannot be overridden or mutated via personal RSI overlays.
-// Single canonical source of truth in internal/extension.
-var NonOverridableQuarantineSkills = extension.NonOverridableCoreSkills
-
-// ParsedRSIRule aliases the canonical parser struct in internal/extension.
-type ParsedRSIRule = extension.ParsedRSIRule
-
-// ParseRSIRules delegates to internal/extension.ParseRSIRules (single canonical parser).
-func ParseRSIRules(skillFile, content string) []ParsedRSIRule {
-	return extension.ParseRSIRules(skillFile, content)
+var chatNarrationPrefixes = []string{
+	"dispatched ", "worker ", "launched ", "subagent ", "i will ", "let me ", "sure, ", "okay, ",
 }
 
 func (r MutationRing) Label() string {
@@ -49,8 +40,6 @@ func (r MutationRing) Label() string {
 		return "Ring 1 (Kernel / Hook Code)"
 	case Ring2SkillTrigger:
 		return "Ring 2 (Skill / Trigger Delta)"
-	case Ring3MemoryWiki:
-		return "Ring 3 (Memory / Wiki)"
 	default:
 		return fmt.Sprintf("Ring %d", int(r))
 	}
@@ -224,43 +213,31 @@ func ResolveHypothesisTargetPath(rootDir, vaultDir string, h *RSIHypothesis, tf 
 	}
 
 	if strings.HasPrefix(slash, "local/") {
-		cleanVault, err := filepath.Abs(vaultDir)
-		if err != nil {
-			return "", fmt.Errorf("resolve vaultDir: %w", err)
-		}
-		if evalVault, err := filepath.EvalSymlinks(cleanVault); err == nil {
-			cleanVault = evalVault
-		}
-		sub := strings.TrimPrefix(slash, "local/")
-		absTarget := filepath.Clean(filepath.Join(cleanVault, filepath.FromSlash(sub)))
-		if evalTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
-			absTarget = evalTarget
-		}
-		rel, err := filepath.Rel(cleanVault, absTarget)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-			return "", fmt.Errorf("target file %q escapes Vault root", tf)
-		}
-		return absTarget, nil
+		return resolveContainedPath(vaultDir, strings.TrimPrefix(slash, "local/"), tf, "Vault")
 	}
 
 	baseRoot := rootDir
 	if h != nil && h.Tier == "upstream" && strings.TrimSpace(h.WorktreeDir) != "" {
 		baseRoot = h.WorktreeDir
 	}
-	cleanRoot, err := filepath.Abs(baseRoot)
+	return resolveContainedPath(baseRoot, slash, tf, "repository")
+}
+
+func resolveContainedPath(baseDir, relSlash, origTF, label string) (string, error) {
+	cleanBase, err := filepath.Abs(baseDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve rootDir: %w", err)
+		return "", fmt.Errorf("resolve %s root: %w", label, err)
 	}
-	if evalRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil {
-		cleanRoot = evalRoot
+	if evalBase, err := filepath.EvalSymlinks(cleanBase); err == nil {
+		cleanBase = evalBase
 	}
-	absTarget := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(slash)))
+	absTarget := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(relSlash)))
 	if evalTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
 		absTarget = evalTarget
 	}
-	rel, err := filepath.Rel(cleanRoot, absTarget)
+	rel, err := filepath.Rel(cleanBase, absTarget)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return "", fmt.Errorf("target file %q escapes repository root", tf)
+		return "", fmt.Errorf("target file %q escapes %s root", origTF, label)
 	}
 	return absTarget, nil
 }
@@ -299,7 +276,7 @@ func ResolveTier1Target(vaultDir, skillSlug string) (relTarget string, absTarget
 	if slug == "" || slug == "general" || strings.HasPrefix(slug, "internal/") {
 		return "", "", false, fmt.Errorf("general.md overlay is retired; RSI rules must target a named skill slug (got %q; store cross-cutting preferences in Ring-3 memory)", skillSlug)
 	}
-	if NonOverridableQuarantineSkills[slug] {
+	if extension.NonOverridableCoreSkills[slug] {
 		return "", "", false, fmt.Errorf("quarantine skill %q is non-overridable", slug)
 	}
 	if !vault.IsCoreOSSkill(slug) {
@@ -454,24 +431,17 @@ func replaceOrRemoveRSIRuleBlock(content, ruleID, replacement string) (string, b
 	marker := fmt.Sprintf(`<!-- rsi:rule id=%q`, ruleID)
 	var out []string
 	found := false
-	i := 0
-	for i < len(lines) {
+	for i := 0; i < len(lines); {
 		if strings.Contains(lines[i], marker) {
 			found = true
 			if replacement != "" {
 				out = append(out, strings.Split(replacement, "\n")...)
 			}
-			i++
-			for i < len(lines) {
-				trimmed := strings.TrimSpace(lines[i])
-				if trimmed == "" || strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "## ") {
-					if trimmed == "" && replacement == "" {
-						i++
-					}
-					break
-				}
-				i++
+			end := extension.RSIRuleBlockSpanEnd(lines, i)
+			if replacement == "" && end < len(lines) && strings.TrimSpace(lines[end]) == "" {
+				end++
 			}
+			i = end
 			continue
 		}
 		out = append(out, lines[i])
@@ -547,7 +517,7 @@ func isCleanSingleLineFlagRepair(cmdPat, recovery string) bool {
 		return false
 	}
 	lowerR := strings.ToLower(r)
-	for _, bad := range []string{"dispatched ", "worker ", "launched ", "subagent ", "i will ", "let me "} {
+	for _, bad := range chatNarrationPrefixes {
 		if strings.HasPrefix(lowerR, bad) {
 			return false
 		}
@@ -638,7 +608,7 @@ func HypothesizeWithOptions(rootDir, vaultDir string, targetObsID string, opts H
 			}
 			continue
 		}
-		if NonOverridableQuarantineSkills[skillSlug] {
+		if extension.NonOverridableCoreSkills[skillSlug] {
 			if targetObsID != "" {
 				return created, fmt.Errorf("quarantine skill %q is non-overridable; cannot synthesize RSI overlay", skillSlug)
 			}
@@ -967,7 +937,7 @@ func BuildObservationContext(rootDir, vaultDir, obsID string) (*ObservationConte
 	ctx := &ObservationContext{
 		Observation:       *target,
 		TargetSkill:       target.SkillOrPkg,
-		MaxRulesForTarget: MaxRulesPerOverlay,
+		MaxRulesForTarget: extension.MaxOverlayRulesPerSkill,
 	}
 
 	if rel, abs, isOverlay, tErr := ResolveTier1Target(vaultDir, target.SkillOrPkg); tErr == nil {
@@ -977,7 +947,7 @@ func BuildObservationContext(rootDir, vaultDir, obsID string) (*ObservationConte
 		}
 		if b, rErr := os.ReadFile(abs); rErr == nil {
 			content := string(b)
-			ctx.ActiveRuleCount = len(ParseRSIRules(rel, content))
+			ctx.ActiveRuleCount = len(extension.ParseRSIRules(content))
 			content = store.TruncateRunesWithSuffix(content, 4017, "\n... (truncated)")
 			ctx.CurrentTargetText = redact.ScrubForUntrustedOutput(vaultDir, content)
 		}
@@ -1066,7 +1036,7 @@ func BuildObservationContext(rootDir, vaultDir, obsID string) (*ObservationConte
 
 // ListAdvisories returns non-destructive actionable advisories for Ring-1 CLI bugs,
 // high-cost workflow script compilation, and LATM Tier B->C graduations (helpful >= 5).
-func ListAdvisories(rootDir, vaultDir string) []RSIAdvisory {
+func ListAdvisories(vaultDir string) []RSIAdvisory {
 	var out []RSIAdvisory
 	tombstones := activeTombstoneFingerprints(vaultDir)
 
@@ -1079,7 +1049,7 @@ func ListAdvisories(rootDir, vaultDir string) []RSIAdvisory {
 			if distinctConvs < 2 && ev.OccurrenceCount < 2 {
 				continue
 			}
-			if ev.Category == FrictionProactiveNoise && (ev.SkillOrPkg == "monitor" || NonOverridableQuarantineSkills[ev.SkillOrPkg]) {
+			if ev.Category == FrictionProactiveNoise && (ev.SkillOrPkg == "monitor" || extension.NonOverridableCoreSkills[ev.SkillOrPkg]) {
 				out = append(out, RSIAdvisory{
 					ID:          "adv-tune-" + ev.Fingerprint[:6],
 					Kind:        "proactive_tuning",
@@ -1163,8 +1133,7 @@ func sanitizePIIForTrackedSkill(rootDir, s string) string {
 		s = strings.ReplaceAll(s, home, "<home>")
 	}
 	s = reEmail.ReplaceAllStringFunc(s, func(m string) string {
-		lower := strings.ToLower(m)
-		if strings.HasSuffix(lower, "@example.com") || lower == "user@gmail.com" || lower == "you@gmail.com" {
+		if isAllowedPlaceholderEmail(m) {
 			return m
 		}
 		return "user@gmail.com"

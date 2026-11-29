@@ -92,7 +92,6 @@ type MemoryStatusReport struct {
 	Topics                  []TopicPage `json:"topics"`
 	TopicsTotalBytes        int         `json:"topicsTotalBytes"`
 	EntityCount             int         `json:"entityCount"`
-	OrphanTopicSlugs        []string    `json:"orphanTopicSlugs,omitempty"`
 	InvalidTopicHeaders     []string    `json:"invalidTopicHeaders,omitempty"`
 	BrokenTopicLinks        []string    `json:"brokenTopicLinks,omitempty"`
 	DuplicatePlaybookOwners []string    `json:"duplicatePlaybookOwners,omitempty"`
@@ -1275,6 +1274,33 @@ func AuditMemory(vaultDir string, completedTaskSlugs []string) (*MemoryStatusRep
 	return rep, err
 }
 
+// StemSet converts text into a normalized stem set using TokenizeStems.
+func StemSet(text string) map[string]bool {
+	out := make(map[string]bool)
+	for _, st := range TokenizeStems(text) {
+		out[st] = true
+	}
+	return out
+}
+
+// JaccardSimilarity returns |a ∩ b| / |a ∪ b| for two stem sets.
+func JaccardSimilarity(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if b[k] {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
 func auditMemoryInternal(vaultDir string, completedTaskSlugs []string, now time.Time) (*MemoryStatusReport, memoryAuditData, error) {
 	memPath := filepath.Join(vaultDir, "MEMORY.md")
 	memBytes, _ := os.ReadFile(memPath)
@@ -1344,15 +1370,8 @@ func auditMemoryInternal(vaultDir string, completedTaskSlugs []string, now time.
 			if len(topicStems[j]) < 8 {
 				continue
 			}
-			inter := 0
-			for k := range topicStems[i] {
-				if topicStems[j][k] {
-					inter++
-				}
-			}
-			union := len(topicStems[i]) + len(topicStems[j]) - inter
-			if union > 0 && float64(inter)/float64(union) >= 0.45 {
-				nearDups = append(nearDups, fmt.Sprintf("%s <-> %s (jaccard=%.2f)", topics[i].Slug, topics[j].Slug, float64(inter)/float64(union)))
+			if sim := JaccardSimilarity(topicStems[i], topicStems[j]); sim >= 0.45 {
+				nearDups = append(nearDups, fmt.Sprintf("%s <-> %s (jaccard=%.2f)", topics[i].Slug, topics[j].Slug, sim))
 			}
 		}
 	}

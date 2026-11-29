@@ -304,8 +304,8 @@ func DispatchPendingInterrupts(vaultDir string, now time.Time, deliverFn Interru
 		}
 		return SaveCanonicalUnlocked(vaultDir, items)
 	})
-	for _, it := range delivered {
-		_ = RecordReportedFromItem(vaultDir, it, now)
+	if len(delivered) > 0 {
+		_ = RecordReportedBatch(vaultDir, delivered, now)
 	}
 	if RegisteredMonitorBaselineCommitter != nil {
 		for _, bc := range baselineCommits {

@@ -271,12 +271,7 @@ func syncAndFlushSinglePass(ctx context.Context, vaultDir string, now time.Time,
 		return rep, false, err
 	}
 
-	attCfg := outbox.LoadAttentionConfig(vaultDir)
-	if attCfg.QuietHours.Enabled && attCfg.QuietHours.EffectiveFollowActiveTZ() && outbox.RegisteredActiveTimezoneResolver != nil {
-		if loc := outbox.RegisteredActiveTimezoneResolver(vaultDir, attCfg.QuietHours.Timezone, now); loc != nil && loc.String() != "" {
-			attCfg.QuietHours.Timezone = loc.String()
-		}
-	}
+	attCfg := outbox.ResolveAttentionConfigForVault(vaultDir, now)
 	inQuiet := outbox.InQuietHours(attCfg, now)
 	fd, hasFD := readFrontDeskDiskSnapshot(vaultDir)
 	curDeskCID := ""

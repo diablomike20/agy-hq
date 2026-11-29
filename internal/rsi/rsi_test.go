@@ -312,7 +312,7 @@ func TestTwoTierRSI_RetiredGeneralAdvisoryExternalVaultAndMigrate(t *testing.T) 
 	if _, _, _, rErr := ResolveTier1Target(extVault, "general"); rErr == nil {
 		t.Fatalf("expected ResolveTier1Target(\"general\") to error now that general.md is retired")
 	}
-	advs := ListAdvisories(rootDir, extVault)
+	advs := ListAdvisories(extVault)
 	if len(advs) == 0 || advs[0].Kind != "ring1_cli_triage" {
 		t.Fatalf("expected ring1_cli_triage advisory for core hq CLI error, got: %+v", advs)
 	}
@@ -570,7 +570,7 @@ func TestRSIV2_FingerprintNormCausalCanaryGUARDTombstoneAndCompact(t *testing.T)
 		t.Fatalf("expected Critic-1 to reject Ring-2 duplicate of Ring-3 fact, got: %+v", verDup.Verification)
 	}
 
-	evalRep, err := Evaluate(rootDir, vaultDir, 14*24*time.Hour)
+	evalRep, err := Evaluate(vaultDir, 14*24*time.Hour)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}

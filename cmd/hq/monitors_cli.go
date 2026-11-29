@@ -201,7 +201,10 @@ func runMonitorCLI(vaultDir string, args []string) {
 				mon.Sources = append(mon.Sources, src2)
 			}
 		}
-		saved, err := monitors.Add(vaultDir, mon, monitors.AddOptions{Now: now})
+		saved, err := monitors.Add(vaultDir, mon, monitors.AddOptions{
+			Now:              now,
+			IsUnattendedAuto: workspaceCallerIsAutoWorker(vaultDir),
+		})
 		dieIfErr("hq monitor add failed", err)
 		_ = webui.SyncMarkdownConsole(vaultDir)
 		if *asJSON {
@@ -332,8 +335,12 @@ func runGoalsWatchCLI(vaultDir string, rest []string) {
 		ExpiresAt:        now.Add(*expiresIn).UTC().Format(time.RFC3339),
 		CriticalStatuses: splitCSV(*criticalRaw),
 		Delta:            monitors.DeltaPolicy{MinETADeltaMinutes: *minETADelta},
-	}, monitors.AddOptions{Now: now})
+	}, monitors.AddOptions{
+		Now:              now,
+		IsUnattendedAuto: workspaceCallerIsAutoWorker(vaultDir),
+	})
 	dieIfErr("hq goals watch failed", err)
+	_ = webui.SyncMarkdownConsole(vaultDir)
 	if *asJSON {
 		printJSON(saved)
 		return

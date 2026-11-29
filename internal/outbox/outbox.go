@@ -138,9 +138,7 @@ type AttentionConfig struct {
 	CooldownPerTopic          time.Duration        `json:"cooldownPerTopic"`
 	CoalesceWindow            time.Duration        `json:"coalesceWindow"`
 	IncidentCorrelationWindow time.Duration        `json:"incidentCorrelationWindow"`
-	CooldownRaw               string               `json:"cooldownRaw,omitempty"`
 	CoalesceWindowRaw         string               `json:"coalesceWindowRaw,omitempty"`
-	CorrelationWindowRaw      string               `json:"correlationWindowRaw,omitempty"`
 	CorroborationResolvedTier string               `json:"corroborationResolvedTier,omitempty"`
 	ScopeRules                []ScopeAttentionRule `json:"scopeRules,omitempty"`
 }
@@ -180,8 +178,6 @@ func DefaultAttentionConfig() AttentionConfig {
 		CooldownPerTopic:          4 * time.Hour,
 		CoalesceWindow:            0,
 		IncidentCorrelationWindow: 30 * time.Minute,
-		CooldownRaw:               "4h",
-		CorrelationWindowRaw:      "30m",
 	}
 }
 
@@ -233,7 +229,6 @@ func ParseAttentionConfig(content string) AttentionConfig {
 			case "cooldown_per_topic":
 				if d, err := time.ParseDuration(val); err == nil && d >= 0 {
 					cfg.CooldownPerTopic = d
-					cfg.CooldownRaw = val
 				}
 			case "coalesce_window":
 				if d, err := time.ParseDuration(val); err == nil && d >= 0 {
@@ -243,7 +238,6 @@ func ParseAttentionConfig(content string) AttentionConfig {
 			case "incident_correlation_window":
 				if d, err := time.ParseDuration(val); err == nil && d >= 0 {
 					cfg.IncidentCorrelationWindow = d
-					cfg.CorrelationWindowRaw = val
 				}
 			case "corroboration_resolved_tier":
 				if val != "" {
@@ -387,6 +381,18 @@ func InQuietHoursAt(cfg AttentionConfig, overrideLoc *time.Location, now time.Ti
 	}
 	// Overnight window (e.g. 22:00 -> 07:30)
 	return curMin >= startMin || curMin < endMin
+}
+
+// ResolveAttentionConfigForVault loads <vault>/config.yaml attention settings and applies
+// the Vault's Active Timezone to QuietHours.Timezone when follow_active_tz is enabled.
+func ResolveAttentionConfigForVault(vaultDir string, now time.Time) AttentionConfig {
+	cfg := LoadAttentionConfig(vaultDir)
+	if strings.TrimSpace(vaultDir) != "" && cfg.QuietHours.Enabled && cfg.QuietHours.EffectiveFollowActiveTZ() && RegisteredActiveTimezoneResolver != nil {
+		if loc := RegisteredActiveTimezoneResolver(vaultDir, cfg.QuietHours.Timezone, now); loc != nil && loc.String() != "" {
+			cfg.QuietHours.Timezone = loc.String()
+		}
+	}
+	return cfg
 }
 
 // InQuietHoursForVault resolves the Vault's Active Timezone (when follow_active_tz is true)
@@ -926,12 +932,7 @@ func Add(vaultDir string, item OutboxItem, now time.Time) (OutboxItem, bool, err
 		return OutboxItem{}, false, err
 	}
 
-	cfg := LoadAttentionConfig(vaultDir)
-	if cfg.QuietHours.Enabled && cfg.QuietHours.EffectiveFollowActiveTZ() && RegisteredActiveTimezoneResolver != nil {
-		if loc := RegisteredActiveTimezoneResolver(vaultDir, cfg.QuietHours.Timezone, now); loc != nil && loc.String() != "" {
-			cfg.QuietHours.Timezone = loc.String()
-		}
-	}
+	cfg := ResolveAttentionConfigForVault(vaultDir, now)
 	nowStr := now.UTC().Format(time.RFC3339)
 	if strings.TrimSpace(item.ID) == "" {
 		item.ID = generateID(now)

@@ -823,6 +823,38 @@ func selectLiveFallbackModelConfig(requestedNorm string, customCandidates []stri
 	return configs[0], true
 }
 
+func fetchLiveModelConfigs(vaultDir, lsAddr, csrfToken string) ([]lsModelConfig, string, bool) {
+	if lsAddr == "" || csrfToken == "" {
+		return nil, "", false
+	}
+	status, respBytes, doErr := postLSJSON(lsAddr, csrfToken, "GetCascadeModelConfigData", json.RawMessage("{}"), false, 2*time.Second, 0)
+	if doErr != nil || status < 200 || status >= 300 {
+		return nil, "", false
+	}
+	var payload struct {
+		ClientModelConfigs         []lsModelConfig `json:"clientModelConfigs"`
+		DefaultOverrideModelConfig struct {
+			ModelOrAlias struct {
+				Model string `json:"model"`
+			} `json:"modelOrAlias"`
+		} `json:"defaultOverrideModelConfig"`
+	}
+	if json.Unmarshal(respBytes, &payload) != nil {
+		return nil, "", false
+	}
+	var activeConfigs []lsModelConfig
+	for _, cfg := range payload.ClientModelConfigs {
+		if strings.TrimSpace(cfg.ModelOrAlias.Model) != "" {
+			activeConfigs = append(activeConfigs, cfg)
+		}
+	}
+	if len(activeConfigs) == 0 {
+		return nil, "", false
+	}
+	saveModelsCatalogSnapshot(vaultDir, activeConfigs)
+	return activeConfigs, payload.DefaultOverrideModelConfig.ModelOrAlias.Model, true
+}
+
 func resolveModelEnumLive(vaultDir, lsAddr, csrfToken, modelID string) (modelEnum string, resolvedModelID string, fellBack bool, err error) {
 	trimmed := strings.TrimSpace(modelID)
 	if trimmed == "" {
@@ -833,47 +865,26 @@ func resolveModelEnumLive(vaultDir, lsAddr, csrfToken, modelID string) (modelEnu
 	}
 	normalized := strings.ToLower(trimmed)
 
-	if lsAddr != "" && csrfToken != "" {
-		if status, respBytes, doErr := postLSJSON(lsAddr, csrfToken, "GetCascadeModelConfigData", json.RawMessage("{}"), false, 2*time.Second, 0); doErr == nil && status >= 200 && status < 300 {
-			var payload struct {
-				ClientModelConfigs         []lsModelConfig `json:"clientModelConfigs"`
-				DefaultOverrideModelConfig struct {
-					ModelOrAlias struct {
-						Model string `json:"model"`
-					} `json:"modelOrAlias"`
-				} `json:"defaultOverrideModelConfig"`
+	if activeConfigs, defaultOverride, ok := fetchLiveModelConfigs(vaultDir, lsAddr, csrfToken); ok {
+		if matched, found := matchLiveModelConfig(activeConfigs, normalized); found {
+			resID := strings.TrimSpace(matched.ModelID)
+			if resID == "" {
+				resID = trimmed
 			}
-			if json.Unmarshal(respBytes, &payload) == nil {
-				var activeConfigs []lsModelConfig
-				for _, cfg := range payload.ClientModelConfigs {
-					if strings.TrimSpace(cfg.ModelOrAlias.Model) != "" {
-						activeConfigs = append(activeConfigs, cfg)
-					}
-				}
-				if len(activeConfigs) > 0 {
-					saveModelsCatalogSnapshot(vaultDir, activeConfigs)
-					if matched, ok := matchLiveModelConfig(activeConfigs, normalized); ok {
-						resID := strings.TrimSpace(matched.ModelID)
-						if resID == "" {
-							resID = trimmed
-						}
-						return matched.ModelOrAlias.Model, resID, false, nil
-					}
-					// Never fall back to staticModelEnumMap when live clientModelConfigs is non-empty:
-					// retired MODEL_PLACEHOLDER_* enums cause silent HTTP 200 spawns that fail at Step 1.
-					customCands := routing.CustomFallbackCandidates(vaultDir, normalized)
-					if fb, ok := selectLiveFallbackModelConfig(normalized, customCands, activeConfigs, payload.DefaultOverrideModelConfig.ModelOrAlias.Model); ok {
-						fbID := strings.TrimSpace(fb.ModelID)
-						if fbID == "" {
-							fbID = fb.ModelOrAlias.Model
-						}
-						fmt.Fprintf(os.Stderr, "[hq model] warning: model %q is absent from live Language Server clientModelConfigs; falling back to active model %q (%s)\n", modelID, fbID, fb.ModelOrAlias.Model)
-						return fb.ModelOrAlias.Model, fbID, true, nil
-					}
-					return "", "", false, fmt.Errorf("model %q is not available in live Language Server clientModelConfigs", modelID)
-				}
-			}
+			return matched.ModelOrAlias.Model, resID, false, nil
 		}
+		// Never fall back to staticModelEnumMap when live clientModelConfigs is non-empty:
+		// retired MODEL_PLACEHOLDER_* enums cause silent HTTP 200 spawns that fail at Step 1.
+		customCands := routing.CustomFallbackCandidates(vaultDir, normalized)
+		if fb, found := selectLiveFallbackModelConfig(normalized, customCands, activeConfigs, defaultOverride); found {
+			fbID := strings.TrimSpace(fb.ModelID)
+			if fbID == "" {
+				fbID = fb.ModelOrAlias.Model
+			}
+			fmt.Fprintf(os.Stderr, "[hq model] warning: model %q is absent from live Language Server clientModelConfigs; falling back to active model %q (%s)\n", modelID, fbID, fb.ModelOrAlias.Model)
+			return fb.ModelOrAlias.Model, fbID, true, nil
+		}
+		return "", "", false, fmt.Errorf("model %q is not available in live Language Server clientModelConfigs", modelID)
 	}
 
 	if cachedEnum, cachedID, ok := resolveCachedCatalogEnum(vaultDir, normalized); ok {
@@ -883,15 +894,6 @@ func resolveModelEnumLive(vaultDir, lsAddr, csrfToken, modelID string) (modelEnu
 		return enumVal, trimmed, false, nil
 	}
 	return "", "", false, fmt.Errorf("unknown Antigravity model ID %q", modelID)
-}
-
-// ResolveModelEnum maps a human-readable Antigravity model ID (e.g. "claude-opus-5-5-high")
-// to its LanguageServerService Model enum string (e.g. "MODEL_PLACEHOLDER_M402") by querying
-// GetCascadeModelConfigData on the local language server, falling back to an active live config
-// when the LS returns a non-empty list and using staticModelEnumMap only when LS is unreachable.
-func ResolveModelEnum(lsAddr, csrfToken, modelID string) (string, error) {
-	enumVal, _, _, err := resolveModelEnumLive("", lsAddr, csrfToken, modelID)
-	return enumVal, err
 }
 
 type lsCascadeStepError struct {
@@ -917,11 +919,8 @@ type lsCascadeStep struct {
 	Type         string `json:"type"`
 	Status       string `json:"status"`
 	ErrorMessage *struct {
-		Message          string              `json:"message,omitempty"`
-		UserErrorMessage string              `json:"userErrorMessage,omitempty"`
-		ShortError       string              `json:"shortError,omitempty"`
-		FullError        string              `json:"fullError,omitempty"`
-		Error            *lsCascadeStepError `json:"error,omitempty"`
+		lsCascadeStepError
+		Error *lsCascadeStepError `json:"error,omitempty"`
 	} `json:"errorMessage,omitempty"`
 	Error *lsCascadeStepError `json:"error,omitempty"`
 }
@@ -931,10 +930,8 @@ func (s lsCascadeStep) extractErrorMessage() string {
 		if msg := s.ErrorMessage.Error.bestText(); msg != "" {
 			return msg
 		}
-		for _, cand := range []string{s.ErrorMessage.ShortError, s.ErrorMessage.UserErrorMessage, s.ErrorMessage.Message, s.ErrorMessage.FullError} {
-			if t := strings.TrimSpace(cand); t != "" {
-				return t
-			}
+		if msg := s.ErrorMessage.lsCascadeStepError.bestText(); msg != "" {
+			return msg
 		}
 	}
 	if msg := s.Error.bestText(); msg != "" {

@@ -10,17 +10,16 @@ import (
 )
 
 const (
-	StateSchemaVersion      = 1
-	MaxActiveMonitors       = 25
-	MinIntervalSeconds      = 60
-	DefaultIntervalSeconds  = 300
-	DefaultMinETADeltaMins  = 10
-	DefaultTTL              = 24 * time.Hour
-	MaxTTL                  = 72 * time.Hour
-	MaxBodyBytes            = 512 * 1024
-	DefaultHTTPTimeout      = 8 * time.Second
-	MaxConsecutivePermErrs  = 5
-	MonitorProviderProtocol = "hq-monitor-provider/v1"
+	StateSchemaVersion     = 1
+	MaxActiveMonitors      = 25
+	MinIntervalSeconds     = 60
+	DefaultIntervalSeconds = 300
+	DefaultMinETADeltaMins = 10
+	DefaultTTL             = 24 * time.Hour
+	MaxTTL                 = 72 * time.Hour
+	MaxBodyBytes           = 512 * 1024
+	DefaultHTTPTimeout     = 8 * time.Second
+	MaxConsecutivePermErrs = 5
 )
 
 const (
@@ -143,7 +142,6 @@ type Monitor struct {
 	Title             string       `json:"title"`
 	Scope             string       `json:"scope,omitempty"`
 	GoalSlug          string       `json:"goalSlug,omitempty"`
-	ChecklistItemID   string       `json:"checklistItemId,omitempty"`
 	SpaceSlug         string       `json:"spaceSlug,omitempty"`
 	Status            string       `json:"status"` // active | paused | completed | expired
 	Kind              string       `json:"kind"`   // http_json | http_text | ics_feed | pack_provider

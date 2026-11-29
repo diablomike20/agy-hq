@@ -272,48 +272,12 @@ func matchesProtectedShellTarget(vaultDir, canonVault string, extraCred []string
 	return false
 }
 
-func compactionNudgeMarkerPath(vaultDir, convID string) string {
-	safe := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, strings.TrimSpace(convID))
-	return filepath.Join(vaultDir, "memory", ".compaction_nudged_"+safe)
-}
-
 func writeAllowWithOptionalCompactionNudge(w io.Writer, vaultDir string, payload ToolCallPayload) error {
-	if highNudge, ok := maybeCoordinatorHighContextNudge(vaultDir, payload); ok {
+	if nudge, ok := evaluateContextWatermarkNudge(vaultDir, payload); ok {
 		return json.NewEncoder(w).Encode(map[string]interface{}{
 			"decision": "allow",
-			"reason":   highNudge,
+			"reason":   nudge,
 		})
-	}
-	if strings.TrimSpace(payload.ConversationID) != "" && strings.TrimSpace(payload.TranscriptPath) != "" {
-		marker := compactionNudgeMarkerPath(vaultDir, payload.ConversationID)
-		alreadyNudged := false
-		if st, err := os.Stat(marker); err == nil && time.Since(st.ModTime()) < 2*time.Hour {
-			alreadyNudged = true
-		}
-		if !alreadyNudged {
-			tm := obs.ParseSingleTurnSlice(payload.TranscriptPath, 0)
-			if !tm.CompactedPendingNextTurn && tm.CurrentContextTokens >= PreCompactionFlushTokens {
-				_ = os.MkdirAll(filepath.Dir(marker), 0o700)
-				_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)), 0o600)
-				slug := "current-task"
-				if t, ok := kernel.FindTaskByConversationID(vaultDir, payload.ConversationID); ok && t.TaskSlug != "" {
-					slug = t.TaskSlug
-				}
-				nudge := fmt.Sprintf(
-					"💡 [Pre-Compaction Checkpoint Nudge]: Context has reached %s tokens (threshold: 120k). Before running `/compact` or ending a long turn, save a structured checkpoint via `./bin/hq progress save --task=%s --goal=\"...\" --done=\"...\" --next=\"...\"` so progress survives compaction.",
-					obs.FormatTokensCompact(tm.CurrentContextTokens), slug,
-				)
-				return json.NewEncoder(w).Encode(map[string]interface{}{
-					"decision": "allow",
-					"reason":   nudge,
-				})
-			}
-		}
 	}
 	return writePreToolAllow(w)
 }

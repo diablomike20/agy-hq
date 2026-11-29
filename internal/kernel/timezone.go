@@ -250,9 +250,6 @@ func CronFallbackTZ(cronExpr string) string {
 // against an explicit target *time.Location, returning whether `now` matches and the minute-granularity slot key.
 func MatchesCronInLocation(cronExpr string, loc *time.Location, now time.Time) (bool, string) {
 	fields := strings.Fields(strings.TrimSpace(cronExpr))
-	if loc == nil {
-		loc = now.Location()
-	}
 	if len(fields) > 0 && strings.HasPrefix(strings.ToUpper(fields[0]), "CRON_TZ=") {
 		tzName := strings.TrimSpace(fields[0][len("CRON_TZ="):])
 		if !strings.EqualFold(tzName, "ACTIVE") && loc == nil {
@@ -261,6 +258,9 @@ func MatchesCronInLocation(cronExpr string, loc *time.Location, now time.Time) (
 			}
 		}
 		fields = fields[1:]
+	}
+	if loc == nil {
+		loc = now.Location()
 	}
 	if len(fields) != 5 {
 		return false, ""

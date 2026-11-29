@@ -87,10 +87,6 @@ func canonicalBucketForLogical(logical string) string {
 	}
 }
 
-func inferSubagentAlias(modelID, logicalTier string) string {
-	return ParseModelID(modelID).SubagentAlias(logicalTier)
-}
-
 func inferLogicalTierFromPrompt(prompt string) string {
 	phase2Impl := rePhase2ImplGuard.MatchString(prompt) && !reDeepAuditOverride.MatchString(prompt)
 	switch {
@@ -239,43 +235,14 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 		isMultiDepthBase = true
 	}
 
-	if strings.HasSuffix(model, "-low") || strings.HasSuffix(model, "-medium") || strings.HasSuffix(model, "-high") || strings.HasSuffix(model, "-xhigh") {
-		if strings.HasPrefix(model, "gemini-4-carbon-") || strings.HasPrefix(model, "gemini-4-argon-") ||
-			strings.HasPrefix(model, "claude-opus-") || strings.HasPrefix(model, "claude-sonnet-") {
-			subagentModel = "pro"
-			if strings.TrimSpace(explicitTier) == "" && (strings.HasPrefix(model, "gemini-4-carbon-") || strings.HasPrefix(model, "gemini-4-argon-")) {
-				tier = "deep"
-			}
-		} else if strings.HasPrefix(model, "gemini-4-neon-") {
-			if strings.HasSuffix(model, "-low") {
-				subagentModel = "flash_lite"
-				if strings.TrimSpace(explicitTier) == "" {
-					tier = "quick"
-				}
-			} else if tier == "deep" {
-				subagentModel = "pro"
-			} else {
-				subagentModel = "flash"
-				if strings.TrimSpace(explicitTier) == "" {
-					tier = "standard"
-				}
-			}
-		} else if strings.HasPrefix(model, "gemini-4-hydrogen-low") || strings.HasPrefix(model, "gemini-3.8-flash-low") {
-			subagentModel = "flash_lite"
-			if strings.TrimSpace(explicitTier) == "" {
-				tier = "quick"
-			}
-		} else if strings.HasPrefix(model, "gemini-4-hydrogen-") || strings.HasPrefix(model, "gemini-3.8-flash-") {
-			subagentModel = "flash"
-			if strings.TrimSpace(explicitTier) == "" {
-				tier = "standard"
-			}
+	if parsed := ParseModelID(model); parsed.Depth != "" {
+		if strings.TrimSpace(explicitTier) == "" && parsed.Family != "opus" && parsed.Family != "sonnet" {
+			tier = parsed.CanonicalTier()
 		}
-		return model, tier, subagentModel
+		return model, tier, parsed.SubagentAlias(tier)
 	}
 	if !isMultiDepthBase && strings.TrimSpace(explicitDepth) == "" {
-		subagentModel = inferSubagentAlias(model, tier)
-		return model, tier, subagentModel
+		return model, tier, ParseModelID(model).SubagentAlias(tier)
 	}
 	return fmt.Sprintf("%s-%s", model, depth), tier, subagentModel
 }
@@ -354,7 +321,7 @@ func ParseVaultRoutingContent(content string) VaultRoutingConfig {
 		if val != "" {
 			out.Tiers[norm] = TierTarget{
 				Model:         val,
-				SubagentModel: inferSubagentAlias(val, norm),
+				SubagentModel: ParseModelID(val).SubagentAlias(norm),
 			}
 		} else if _, exists := out.Tiers[norm]; !exists {
 			out.Tiers[norm] = TierTarget{}
@@ -379,10 +346,6 @@ func LoadVaultRouting(vaultDir string) (VaultRoutingConfig, bool) {
 // ApplyExplicitDepth replaces or appends `-<depth>` on standard multi-depth model IDs,
 // preserving `inherit` and composite router IDs verbatim.
 func ApplyExplicitDepth(modelID, explicitDepth string) string {
-	return applyExplicitDepth(modelID, explicitDepth)
-}
-
-func applyExplicitDepth(modelID, explicitDepth string) string {
 	d := strings.ToLower(strings.TrimSpace(explicitDepth))
 	if d == "" || strings.EqualFold(strings.TrimSpace(modelID), "inherit") || ParseModelID(modelID).Kind == ModelKindComposite {
 		return modelID
@@ -461,10 +424,10 @@ func lookupPackRoutingModel(packs []optedInPackRouting, logical string) (string,
 }
 
 func buildVaultTierResult(target TierTarget, logical, explicitDepth, fallback string) Result {
-	m := applyExplicitDepth(strings.TrimSpace(target.Model), explicitDepth)
+	m := ApplyExplicitDepth(strings.TrimSpace(target.Model), explicitDepth)
 	sub := strings.TrimSpace(target.SubagentModel)
 	if sub == "" {
-		sub = inferSubagentAlias(m, logical)
+		sub = ParseModelID(m).SubagentAlias(logical)
 	}
 	return Result{
 		ModelID:       m,
@@ -477,12 +440,12 @@ func buildVaultTierResult(target TierTarget, logical, explicitDepth, fallback st
 }
 
 func buildPackTierResult(packModel, packName, logical, explicitDepth, fallback string) Result {
-	m := applyExplicitDepth(packModel, explicitDepth)
+	m := ApplyExplicitDepth(packModel, explicitDepth)
 	return Result{
 		ModelID:       m,
 		CanonicalTier: canonicalBucketForLogical(logical),
 		LogicalTier:   logical,
-		SubagentModel: inferSubagentAlias(m, logical),
+		SubagentModel: ParseModelID(m).SubagentAlias(logical),
 		FallbackModel: fallback,
 		Source:        "pack:" + packName,
 	}

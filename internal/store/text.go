@@ -43,6 +43,16 @@ func SanitizeHTMLToText(rawHTML string) string {
 	return reMultiBlank.ReplaceAllString(res, "\n\n")
 }
 
+// StripHTMLToInlineText removes script/style/comment/HTML tags, unescapes entities, and collapses whitespace to single spaces.
+func StripHTMLToInlineText(rawHTML string) string {
+	s := reScriptBlock.ReplaceAllString(rawHTML, " ")
+	s = reStyleBlock.ReplaceAllString(s, " ")
+	s = reHTMLComment.ReplaceAllString(s, " ")
+	s = reAnyHTMLTag.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }

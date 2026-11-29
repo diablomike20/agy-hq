@@ -74,9 +74,6 @@ func TestMemoryEngine_TopicDiscoveryAndFactLifecycle(t *testing.T) {
 	if rep.OverBudget {
 		t.Fatalf("expected OverBudget=false for 2-line MEMORY.md")
 	}
-	if len(rep.OrphanTopicSlugs) != 0 {
-		t.Fatalf("expected 0 OrphanTopicSlugs under RFC-0024 orthogonal MEMORY.md, got %+v", rep.OrphanTopicSlugs)
-	}
 	if len(rep.StaleReferences) != 1 {
 		t.Fatalf("expected 1 stale reference for legacy-closed-task, got %+v", rep.StaleReferences)
 	}

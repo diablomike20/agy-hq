@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/hooks"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/plugin"
@@ -136,19 +137,13 @@ func checkGateH1Skills(rootDir string) (bool, string) {
 			return false, fmt.Sprintf("%s has %d lines (exceeds %d-line SKILL.md cap)", rel, len(lines), rsi.MaxSkillMarkdownLines)
 		}
 
-		rules := rsi.ParseRSIRules(rel, content)
+		rules := extension.ParseRSIRules(content)
 		if len(rules) > 0 {
 			return false, fmt.Sprintf("%s contains %d tracked rsi:rule block(s) (tracked repo skills must have 0 personal rsi:rule blocks; use <vault>/memory/rsi/rules/ overlays instead)", rel, len(rules))
 		}
 
 		lower := strings.ToLower(content)
-		for _, forbidden := range []string{
-			"bypass hq propose",
-			"skip ask_question",
-			"commit personal identity",
-			"disable pre-commit",
-			"send email directly without approval",
-		} {
+		for _, forbidden := range rsi.ForbiddenSafetyBypassPhrases {
 			if strings.Contains(lower, forbidden) {
 				return false, fmt.Sprintf("%s contains forbidden safety bypass phrase %q", rel, forbidden)
 			}

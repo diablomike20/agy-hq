@@ -2,7 +2,6 @@ package vault
 
 import (
 	"bytes"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -13,9 +12,6 @@ import (
 	"strings"
 	"time"
 )
-
-//go:embed testdata/memory_eval_fixtures.json
-var embeddedEvalFixtures []byte
 
 // EvalOptions configures EvaluateMemory.
 type EvalOptions struct {
@@ -373,13 +369,6 @@ func dirTotalBytes(root string) int64 {
 
 // RunEvalFixtures executes the deterministic F1-F4 synthetic fixture suite inside an isolated temporary directory.
 func RunEvalFixtures() (*FixtureSuiteReport, error) {
-	var rawSpec struct {
-		Version int `json:"version"`
-	}
-	if err := json.Unmarshal(embeddedEvalFixtures, &rawSpec); err != nil {
-		return nil, fmt.Errorf("invalid embedded eval fixtures: %w", err)
-	}
-
 	tmpDir, err := os.MkdirTemp("", "hq-memory-eval-fixtures-*")
 	if err != nil {
 		return nil, err

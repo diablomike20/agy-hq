@@ -181,6 +181,24 @@ func resolveRoutineFallbackModel(vaultDir string) string {
 	return fallbackModel
 }
 
+func startCascadeWith429Fallback(vaultDir, baseURL, csrfToken, initialModel, modelEnum, parentConvID, role, workDir, projectID string) (cascadeID, usedModel, fallbackModel string, err error) {
+	usedModel = initialModel
+	reqBody := buildCascadeRequestBody(modelEnum, parentConvID, role, workDir, projectID)
+	cascadeID, err = startCascade(baseURL, csrfToken, reqBody)
+	if err == nil || !isQuotaExhaustedError(err.Error()) {
+		return cascadeID, usedModel, "", err
+	}
+	for _, fbModel := range select429FallbackLadder(vaultDir, usedModel) {
+		if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, baseURL, csrfToken, fbModel); fbEnumErr == nil {
+			fbReqBody := buildCascadeRequestBody(fbEnum, parentConvID, role, workDir, projectID)
+			if fbCascadeID, fbErr := startCascade(baseURL, csrfToken, fbReqBody); fbErr == nil {
+				return fbCascadeID, fbModel + " (fallback)", fbModel, nil
+			}
+		}
+	}
+	return "", usedModel, "", err
+}
+
 func isAgentAPIFallbackAllowed(vaultDir string) bool {
 	agentPath, err := exec.LookPath("agentapi")
 	if err != nil {
@@ -231,31 +249,15 @@ func spawnTaskViaLS(vaultDir, title, prompt, modelID, workDir, projectID string,
 	if fellBack && resolvedModelID != "" {
 		usedModel = resolvedModelID + " (fallback)"
 	}
-	reqBody := buildCascadeRequestBody(modelEnum, "", "", workDir, projectID)
-	cascadeID, err = startCascade(creds.BaseURL, creds.CSRFToken, reqBody)
+	cascadeID, usedModel, _, err = startCascadeWith429Fallback(vaultDir, creds.BaseURL, creds.CSRFToken, usedModel, modelEnum, "", "", workDir, projectID)
 	if err != nil {
 		if isQuotaExhaustedError(err.Error()) {
-			for _, fbModel := range select429FallbackLadder(vaultDir, usedModel) {
-				if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, fbModel); fbEnumErr == nil {
-					fbReqBody := buildCascadeRequestBody(fbEnum, "", "", workDir, projectID)
-					if fbCascadeID, fbErr := startCascade(creds.BaseURL, creds.CSRFToken, fbReqBody); fbErr == nil {
-						cascadeID = fbCascadeID
-						usedModel = fbModel + " (fallback)"
-						err = nil
-						break
-					}
-				}
-			}
-		}
-		if err != nil {
-			if isQuotaExhaustedError(err.Error()) {
-				return "", usedModel, false, "", err
-			}
-			if canFallbackSafely(true) {
-				return "", "", true, fmt.Sprintf("StartCascade failed: %v", err), nil
-			}
 			return "", usedModel, false, "", err
 		}
+		if canFallbackSafely(true) {
+			return "", "", true, fmt.Sprintf("StartCascade failed: %v", err), nil
+		}
+		return "", usedModel, false, "", err
 	}
 
 	// The conversation exists but has not received its first prompt yet: let the caller link it to pre-registered
@@ -514,24 +516,13 @@ func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir s
 	if strings.TrimSpace(workspaceDir) != "" {
 		candProjID, _, _ = ResolveVerifiedWorkspaceProjectID(vaultDir, workspaceDir, candProjID)
 	}
-	reqBody := buildCascadeRequestBody(modelEnum, parentConvID, role, workspaceDir, candProjID)
-	cascadeID, err := startCascade(creds.BaseURL, creds.CSRFToken, reqBody)
-	if err != nil && isQuotaExhaustedError(err.Error()) {
-		for _, fbModel := range select429FallbackLadder(vaultDir, modelID) {
-			if fbEnum, _, _, fbEnumErr := resolveModelEnumLive(vaultDir, creds.BaseURL, creds.CSRFToken, fbModel); fbEnumErr == nil {
-				fbReqBody := buildCascadeRequestBody(fbEnum, parentConvID, role, workspaceDir, candProjID)
-				if fbCascadeID, fbErr := startCascade(creds.BaseURL, creds.CSRFToken, fbReqBody); fbErr == nil {
-					cascadeID = fbCascadeID
-					modelID = fbModel + " (fallback)"
-					tier, scope, _, title, slug = ParseSubagentRole(role, fbModel)
-					err = nil
-					break
-				}
-			}
-		}
-	}
+	cascadeID, usedSubModel, fbModel, err := startCascadeWith429Fallback(vaultDir, creds.BaseURL, creds.CSRFToken, modelID, modelEnum, parentConvID, role, workspaceDir, candProjID)
 	if err != nil {
 		return "", err
+	}
+	modelID = usedSubModel
+	if fbModel != "" {
+		tier, scope, _, title, slug = ParseSubagentRole(role, fbModel)
 	}
 
 	fullPrompt := prompt

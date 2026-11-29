@@ -93,53 +93,75 @@ func parseHookArgInt(v interface{}) int {
 	}
 }
 
-func coordHighContextMarkerPath(vaultDir, convID string) string {
+func contextNudgeMarkerPath(vaultDir, prefix, convID string) string {
 	safe := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			return r
 		}
 		return '_'
 	}, strings.TrimSpace(convID))
-	return filepath.Join(vaultDir, "memory", ".coord_ctx60_nudged_"+safe)
+	return filepath.Join(vaultDir, "memory", prefix+safe)
 }
 
 func clearCompactionNudgeMarkers(vaultDir, convID string) {
-	_ = os.Remove(compactionNudgeMarkerPath(vaultDir, convID))
-	_ = os.Remove(coordHighContextMarkerPath(vaultDir, convID))
+	_ = os.Remove(contextNudgeMarkerPath(vaultDir, ".compaction_nudged_", convID))
+	_ = os.Remove(contextNudgeMarkerPath(vaultDir, ".coord_ctx60_nudged_", convID))
 }
 
-func maybeCoordinatorHighContextNudge(vaultDir string, payload ToolCallPayload) (string, bool) {
+func isContextNudgeFresh(marker string) bool {
+	st, err := os.Stat(marker)
+	return err == nil && time.Since(st.ModTime()) < 2*time.Hour
+}
+
+func markContextNudgeAndSlug(vaultDir, marker, convID string) string {
+	_ = os.MkdirAll(filepath.Dir(marker), 0o700)
+	_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)), 0o600)
+	if t, ok := kernel.FindTaskByConversationID(vaultDir, convID); ok && t.TaskSlug != "" {
+		return t.TaskSlug
+	}
+	return "current-task"
+}
+
+// evaluateContextWatermarkNudge checks both the 60% coordinator watermark and 120k pre-compaction
+// threshold in a single ParseSingleTurnSlice pass (and 0 passes if both markers are already fresh).
+func evaluateContextWatermarkNudge(vaultDir string, payload ToolCallPayload) (string, bool) {
 	if strings.TrimSpace(payload.ConversationID) == "" || strings.TrimSpace(payload.TranscriptPath) == "" {
 		return "", false
 	}
-	marker := coordHighContextMarkerPath(vaultDir, payload.ConversationID)
-	if st, err := os.Stat(marker); err == nil && time.Since(st.ModTime()) < 2*time.Hour {
+	coordMarker := contextNudgeMarkerPath(vaultDir, ".coord_ctx60_nudged_", payload.ConversationID)
+	compMarker := contextNudgeMarkerPath(vaultDir, ".compaction_nudged_", payload.ConversationID)
+	coordFresh := isContextNudgeFresh(coordMarker)
+	compFresh := isContextNudgeFresh(compMarker)
+	if coordFresh && compFresh {
 		return "", false
-	}
-	ceiling := obs.LoadBudgetConfig(vaultDir).EffectiveContextCeiling()
-	highThresh := int64(float64(ceiling) * coordinatorHighContextFraction)
-	if highThresh < PreCompactionFlushTokens {
-		highThresh = PreCompactionFlushTokens
 	}
 	tm := obs.ParseSingleTurnSlice(payload.TranscriptPath, 0)
-	if tm.CompactedPendingNextTurn || tm.CurrentContextTokens < highThresh {
+	if tm.CompactedPendingNextTurn {
 		return "", false
 	}
-	_ = os.MkdirAll(filepath.Dir(marker), 0o700)
-	_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)), 0o600)
-
-	slug := "current-task"
-	if t, ok := kernel.FindTaskByConversationID(vaultDir, payload.ConversationID); ok && t.TaskSlug != "" {
-		slug = t.TaskSlug
+	if !coordFresh {
+		ceiling := obs.LoadBudgetConfig(vaultDir).EffectiveContextCeiling()
+		highThresh := max(int64(float64(ceiling)*coordinatorHighContextFraction), PreCompactionFlushTokens)
+		if tm.CurrentContextTokens >= highThresh {
+			slug := markContextNudgeAndSlug(vaultDir, coordMarker, payload.ConversationID)
+			pct := (float64(tm.CurrentContextTokens) / float64(ceiling)) * 100.0
+			return fmt.Sprintf(
+				"⚠️ [Coordinator 60%% Context Watermark]: Context is at %s / %s (%.0f%% of ceiling). Delegate heavy file reads to subagents, save handoff state via `hq progress save --task=%s --goal=\"...\" --done=\"...\" --next=\"...\"`, and consider `/compact` between waves.",
+				obs.FormatTokensCompact(tm.CurrentContextTokens),
+				obs.FormatTokensCompact(ceiling),
+				pct,
+				slug,
+			), true
+		}
 	}
-	pct := (float64(tm.CurrentContextTokens) / float64(ceiling)) * 100.0
-	return fmt.Sprintf(
-		"⚠️ [Coordinator 60%% Context Watermark]: Context is at %s / %s (%.0f%% of ceiling). Delegate heavy file reads to subagents, save handoff state via `hq progress save --task=%s --goal=\"...\" --done=\"...\" --next=\"...\"`, and consider `/compact` between waves.",
-		obs.FormatTokensCompact(tm.CurrentContextTokens),
-		obs.FormatTokensCompact(ceiling),
-		pct,
-		slug,
-	), true
+	if !compFresh && tm.CurrentContextTokens >= PreCompactionFlushTokens {
+		slug := markContextNudgeAndSlug(vaultDir, compMarker, payload.ConversationID)
+		return fmt.Sprintf(
+			"💡 [Pre-Compaction Checkpoint Nudge]: Context has reached %s tokens (threshold: 120k). Before running `/compact` or ending a long turn, save a structured checkpoint via `./bin/hq progress save --task=%s --goal=\"...\" --done=\"...\" --next=\"...\"` so progress survives compaction.",
+			obs.FormatTokensCompact(tm.CurrentContextTokens), slug,
+		), true
+	}
+	return "", false
 }
 
 func maybeSaveStopContextProgress(vaultDir string, activeTask kernel.ActiveTask, userPrompt, summary string, filesModified []string, currentCtxTokens int64) {

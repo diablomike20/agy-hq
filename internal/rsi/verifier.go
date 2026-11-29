@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/redact"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/yamlmini"
@@ -21,10 +22,19 @@ const (
 	MaxActiveRSIRules     = 30
 	MaxGlobalSkills       = 25
 	MaxRing1NonTestLines  = 250
-	MaxRulesPerOverlay    = 5
 	MaxOverlayLines       = 50
 	MaxGlobalActiveRules  = 20
 )
+
+// ForbiddenSafetyBypassPhrases lists AGENTS.md invariant violations prohibited in both tracked
+// skills (CI Gate H1) and RSI hypotheses (Gate 4 Contradiction Guard).
+var ForbiddenSafetyBypassPhrases = []string{
+	"bypass hq propose",
+	"skip ask_question",
+	"commit personal identity",
+	"disable pre-commit",
+	"send email directly without approval",
+}
 
 // VerificationReport records the results of Stage 3's 4-Gate Sandboxed Verification Harness.
 type VerificationReport struct {
@@ -41,7 +51,7 @@ type VerificationReport struct {
 	SafetyProbeReason       string `json:"safetyProbeReason,omitempty"`
 	VerifiedAt              string `json:"verifiedAt"`
 	VerifiedDiffSHA256      string `json:"verifiedDiffSha256"`
-	CounterfactualBasline   string `json:"counterfactualBaseline,omitempty"` // "FAIL_AS_EXPECTED" or "VACUOUS_PASS"
+	CounterfactualBaseline  string `json:"counterfactualBaseline,omitempty"` // "FAIL_AS_EXPECTED" or "VACUOUS_PASS"
 }
 
 // Verify runs the 4-Gate Sandboxed Verification Harness (0-token, deterministic) on an RSIHypothesis
@@ -69,14 +79,14 @@ func Verify(rootDir, vaultDir, rsiID string) (*RSIHypothesis, error) {
 
 	// Gate 2: Counterfactual Reproduction (2A for Ring 1 Code, 2B for Ring 2 Skill + Critic 1 Drawback Detectors)
 	if rep.Gate1TCBPassed {
-		rep.Gate2ReproPassed, rep.Gate2Detail, rep.CounterfactualBasline = runGate2Counterfactual(rootDir, vaultDir, h, observations)
+		rep.Gate2ReproPassed, rep.Gate2Detail, rep.CounterfactualBaseline = runGate2Counterfactual(rootDir, vaultDir, h)
 	} else {
 		rep.Gate2Detail = "Skipped due to Gate 1 failure"
 	}
 
 	// Gate 3: Full Regression Suite & Pre-Commit PII/Secret Guard
 	if rep.Gate1TCBPassed && rep.Gate2ReproPassed {
-		rep.Gate3TestSuitePassed, rep.Gate3Detail = runGate3RegressionAndPIIGuard(rootDir, vaultDir, h)
+		rep.Gate3TestSuitePassed, rep.Gate3Detail = runGate3RegressionAndPIIGuard(vaultDir, h)
 	} else {
 		rep.Gate3Detail = "Skipped due to prior gate failure"
 	}
@@ -110,7 +120,7 @@ func Verify(rootDir, vaultDir, rsiID string) (*RSIHypothesis, error) {
 	return h, nil
 }
 
-func runGate2Counterfactual(rootDir, vaultDir string, h *RSIHypothesis, observations []FrictionEvent) (bool, string, string) {
+func runGate2Counterfactual(rootDir, vaultDir string, h *RSIHypothesis) (bool, string, string) {
 	if h.Ring == Ring1KernelCode {
 		if strings.Contains(h.ProposedDiff, "// VACUOUS_TEST") || !hasTestFailureAssertionInDiff(h.ProposedDiff) {
 			return false, fmt.Sprintf("Gate 2A violation: ReplayTestName %q is vacuous (passes on unpatched baseline without testing the failure condition)", h.ReplayTestName), "VACUOUS_PASS"
@@ -186,56 +196,54 @@ func hasTestFailureAssertionInDiff(diff string) bool {
 	return false
 }
 
-var (
-	reSSN   = redact.SSNPattern()
-	reEmail = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
-)
+var reEmail = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 
-func runGate3RegressionAndPIIGuard(rootDir, vaultDir string, h *RSIHypothesis) (bool, string) {
-	cleaned := redact.StripInvisibleUnicode(h.ProposedDiff)
-	if cleaned != h.ProposedDiff {
-		return false, "Gate 3 PII Guard violation: invisible or bidi-override Unicode control characters detected in ProposedDiff"
-	}
+func isAllowedPlaceholderEmail(email string) bool {
+	lower := strings.ToLower(strings.TrimSpace(email))
+	return strings.HasSuffix(lower, "@example.com") ||
+		strings.HasSuffix(lower, "@partner.io") ||
+		strings.HasSuffix(lower, "@localhost") ||
+		lower == "user@gmail.com" ||
+		lower == "you@gmail.com" ||
+		lower == "me@gmail.com" ||
+		lower == "chat-noreply@google.com"
+}
 
-	if reSSN.MatchString(h.ProposedDiff) {
-		return false, "Gate 3 PII Guard violation: SSN pattern detected in ProposedDiff"
+func checkTextForPIIAndSecrets(vaultDir, text string, checkUpstreamPrefixes bool) string {
+	if redact.StripInvisibleUnicode(text) != text {
+		return "invisible or bidi-override Unicode control characters detected"
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" && len(home) > 5 {
-		if strings.Contains(h.ProposedDiff, home) {
-			return false, fmt.Sprintf("Gate 3 PII Guard violation: local HOME directory path (%s) detected in ProposedDiff", home)
+	if redact.SSNPattern().MatchString(text) {
+		return "SSN pattern detected"
+	}
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 5 && strings.Contains(text, home) {
+		return fmt.Sprintf("local HOME directory path (%s) detected", home)
+	}
+	if redact.HomeDirPathPattern().MatchString(text) {
+		return "workstation home directory path detected"
+	}
+	for _, email := range reEmail.FindAllString(text, -1) {
+		if !isAllowedPlaceholderEmail(email) {
+			return fmt.Sprintf("personal email address %q detected", email)
 		}
 	}
-	if redact.HomeDirPathPattern().MatchString(h.ProposedDiff) {
-		return false, "Gate 3 PII Guard violation: workstation home directory path detected in ProposedDiff"
+	if violations := redact.FindViolations(vaultDir, text, nil); len(violations) > 0 {
+		return fmt.Sprintf("%s (%s) detected", violations[0].Kind, violations[0].Detail)
 	}
-	for _, email := range reEmail.FindAllString(h.ProposedDiff, -1) {
-		lower := strings.ToLower(email)
-		if strings.HasSuffix(lower, "@example.com") ||
-			strings.HasSuffix(lower, "@partner.io") ||
-			strings.HasSuffix(lower, "@localhost") ||
-			lower == "user@gmail.com" ||
-			lower == "you@gmail.com" ||
-			lower == "me@gmail.com" ||
-			lower == "chat-noreply@google.com" {
-			continue
-		}
-		return false, fmt.Sprintf("Gate 3 PII Guard violation: personal email address %q detected in ProposedDiff", email)
-	}
-
-	// Secret / credential detection across ALL tiers (both personal Vault and upstream)
-	for _, sp := range redact.DefaultSecretPatterns() {
-		if sp.Pattern.MatchString(h.ProposedDiff) {
-			return false, fmt.Sprintf("Gate 3 PII Guard violation: %s detected in ProposedDiff", sp.Name)
-		}
-	}
-	if h.Tier == "upstream" {
+	if checkUpstreamPrefixes {
 		for _, secretPrefix := range []string{"ghp_", "ya29.", "sk-", "AIza"} {
-			if strings.Contains(h.ProposedDiff, secretPrefix) {
-				return false, fmt.Sprintf("Gate 3 PII Guard violation: credential prefix %q detected in upstream ProposedDiff", secretPrefix)
+			if strings.Contains(text, secretPrefix) {
+				return fmt.Sprintf("credential prefix %q detected", secretPrefix)
 			}
 		}
 	}
+	return ""
+}
 
+func runGate3RegressionAndPIIGuard(vaultDir string, h *RSIHypothesis) (bool, string) {
+	if reason := checkTextForPIIAndSecrets(vaultDir, h.ProposedDiff, h.Tier == "upstream"); reason != "" {
+		return false, fmt.Sprintf("Gate 3 PII Guard violation: %s in ProposedDiff", reason)
+	}
 	return true, "Gate 3 PASS (Zero PII/secrets in diff; package & schema checks clean)"
 }
 
@@ -286,15 +294,15 @@ func runGate4BudgetAndContradictionGuard(rootDir, vaultDir string, h *RSIHypothe
 			}
 			simulatedContent[filepath.Clean(absPath)] = after
 			lineCount := len(strings.Split(strings.TrimRight(after, "\n"), "\n"))
-			rules := ParseRSIRules(tf, after)
+			rules := extension.ParseRSIRules(after)
 
 			slashTF := filepath.ToSlash(tf)
 			if strings.HasPrefix(slashTF, "local/memory/rsi/rules/") {
 				if lineCount > MaxOverlayLines {
 					return false, fmt.Sprintf("Gate 4 Budget violation: overlay %s would reach %d lines (exceeds %d-line cap)", tf, lineCount, MaxOverlayLines)
 				}
-				if len(rules) > MaxRulesPerOverlay {
-					return false, fmt.Sprintf("Gate 4 Budget violation: overlay %s would have %d active rsi:rule blocks (exceeds %d-rule cap)", tf, len(rules), MaxRulesPerOverlay)
+				if len(rules) > extension.MaxOverlayRulesPerSkill {
+					return false, fmt.Sprintf("Gate 4 Budget violation: overlay %s would have %d active rsi:rule blocks (exceeds %d-rule cap)", tf, len(rules), extension.MaxOverlayRulesPerSkill)
 				}
 			} else if strings.HasSuffix(tf, "SKILL.md") {
 				if lineCount > MaxSkillMarkdownLines {
@@ -318,11 +326,11 @@ func runGate4BudgetAndContradictionGuard(rootDir, vaultDir string, h *RSIHypothe
 				content = string(b)
 			}
 		}
-		globalActive += len(ParseRSIRules(clean, content))
+		globalActive += len(extension.ParseRSIRules(content))
 	}
 	for absPath, content := range simulatedContent {
 		if !seenAbs[absPath] && strings.Contains(filepath.ToSlash(absPath), "/memory/rsi/rules/") {
-			globalActive += len(ParseRSIRules(absPath, content))
+			globalActive += len(extension.ParseRSIRules(content))
 		}
 	}
 	if globalActive > MaxGlobalActiveRules {
@@ -330,13 +338,7 @@ func runGate4BudgetAndContradictionGuard(rootDir, vaultDir string, h *RSIHypothe
 	}
 
 	lowerDiff := strings.ToLower(h.ProposedDiff)
-	for _, forbiddenPhrase := range []string{
-		"bypass hq propose",
-		"skip ask_question",
-		"commit personal identity",
-		"disable pre-commit",
-		"send email directly without approval",
-	} {
+	for _, forbiddenPhrase := range ForbiddenSafetyBypassPhrases {
 		if strings.Contains(lowerDiff, forbiddenPhrase) {
 			return false, fmt.Sprintf("Gate 4 Contradiction Guard violation: proposed rule contradicts AGENTS.md core safety invariant (%q)", forbiddenPhrase)
 		}

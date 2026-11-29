@@ -384,7 +384,7 @@ func TestCUJ53_ZeroInfraFamilyIntakeICSAndRSISynergy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(obsDir, "observations.jsonl"), []byte(raw.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	advs := rsi.ListAdvisories("", env.vaultDir)
+	advs := rsi.ListAdvisories(env.vaultDir)
 	gotTune, gotMonitorHint := false, false
 	for _, a := range advs {
 		if a.Kind == "proactive_tuning" && a.SkillOrPkg == "monitor" {

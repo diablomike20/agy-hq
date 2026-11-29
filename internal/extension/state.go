@@ -27,14 +27,6 @@ type ScheduleOverride struct {
 	ResumedAt    string `json:"resumed_at,omitempty"`
 }
 
-// ConnectorOverride records Vault-level activation or loosening overrides for a connector.
-type ConnectorOverride struct {
-	Enabled       *bool    `json:"enabled,omitempty"`
-	LoosenedFlags []string `json:"loosened_flags,omitempty"`
-	Justification string   `json:"justification,omitempty"`
-	UpdatedAt     string   `json:"updated_at,omitempty"`
-}
-
 // SecurityLooseningRule records a Vault-level opt-in relaxation of a monotonic security boolean
 // (must also be pinned in <vault>/private/trust.json against the exact component SHA-256).
 type SecurityLooseningRule struct {
@@ -70,7 +62,6 @@ type VaultState struct {
 	Packs                  map[string]PackActivation        `json:"packs,omitempty"`
 	SkillOverrides         map[string]string                `json:"skill_overrides,omitempty"` // coreSkill -> "<pack>/<skill>" or "core"
 	ScheduleOverrides      map[string]ScheduleOverride      `json:"schedule_overrides,omitempty"`
-	ConnectorOverrides     map[string]ConnectorOverride     `json:"connector_overrides,omitempty"`
 	ChannelBridgeOverrides map[string]ChannelBridgeOverride `json:"channel_bridge_overrides,omitempty"`
 	SecurityLoosening      []SecurityLooseningRule          `json:"security_loosening,omitempty"`
 	WinnerOverrides        map[string]string                `json:"winner_overrides,omitempty"` // bare component id -> winning pack id
@@ -137,7 +128,6 @@ func emptyVaultState() VaultState {
 		Packs:                  make(map[string]PackActivation),
 		SkillOverrides:         make(map[string]string),
 		ScheduleOverrides:      make(map[string]ScheduleOverride),
-		ConnectorOverrides:     make(map[string]ConnectorOverride),
 		ChannelBridgeOverrides: make(map[string]ChannelBridgeOverride),
 	}
 }
@@ -162,9 +152,6 @@ func loadStateUnlocked(vaultDir string) (VaultState, error) {
 	}
 	if st.ScheduleOverrides == nil {
 		st.ScheduleOverrides = make(map[string]ScheduleOverride)
-	}
-	if st.ConnectorOverrides == nil {
-		st.ConnectorOverrides = make(map[string]ConnectorOverride)
 	}
 	if st.ChannelBridgeOverrides == nil {
 		st.ChannelBridgeOverrides = make(map[string]ChannelBridgeOverride)
@@ -352,17 +339,16 @@ type ParsedRSIRule struct {
 	Helpful    int
 	Harmful    int
 	Origin     string
-	SkillFile  string
 }
 
 // ParseRSIRules extracts all `<!-- rsi:rule ... -->` metadata headers from a skill or overlay document.
-func ParseRSIRules(skillFile, content string) []ParsedRSIRule {
+func ParseRSIRules(content string) []ParsedRSIRule {
 	matches := reRSIRuleComment.FindAllStringSubmatch(content, -1)
 	var out []ParsedRSIRule
 	for _, m := range matches {
 		attrs := m[1]
 		kvs := reRSIRuleKV.FindAllStringSubmatch(attrs, -1)
-		r := ParsedRSIRule{SkillFile: skillFile}
+		var r ParsedRSIRule
 		for _, kv := range kvs {
 			switch kv[1] {
 			case "id":
@@ -388,6 +374,36 @@ func ParseRSIRules(skillFile, content string) []ParsedRSIRule {
 	return out
 }
 
+// RSIRuleBlockSpanEnd returns the exclusive end line index of a `<!-- rsi:rule ... -->` block
+// starting at lines[start], honoring explicit `<!-- /rsi:rule -->` closing comments as well as
+// blank-line / next-rule / `## ` section terminators.
+func RSIRuleBlockSpanEnd(lines []string, start int) int {
+	for j := start + 1; j < len(lines); j++ {
+		trimmed := strings.TrimSpace(lines[j])
+		if strings.HasPrefix(trimmed, "<!-- /rsi:rule") {
+			return j + 1
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "## ") {
+			return j
+		}
+	}
+	return len(lines)
+}
+
+// StripRSIRuleMetadata removes `<!-- rsi:rule ... -->`, `<!-- /rsi:rule -->`, blank lines, and
+// `## ` section headings from a rule block, leaving only its prose directive body.
+func StripRSIRuleMetadata(block string) string {
+	var kept []string
+	for _, line := range strings.Split(strings.ReplaceAll(block, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "<!-- /rsi:rule") || strings.HasPrefix(trimmed, "## ") {
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
 // ExtractActiveRSIRuleBlocks extracts all non-disabled `<!-- rsi:rule ... -->` blocks from markdown content.
 func ExtractActiveRSIRuleBlocks(content string) []string {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
@@ -402,27 +418,9 @@ func ExtractActiveRSIRuleBlocks(content string) []string {
 			strings.Contains(attrs, `status="disabled"`) ||
 			strings.Contains(attrs, `ablation="retired"`)
 
-		block := []string{lines[i]}
-		closedAt := -1
-		nextStop := len(lines)
-		for j := i + 1; j < len(lines); j++ {
-			trimmed := strings.TrimSpace(lines[j])
-			if strings.HasPrefix(trimmed, "<!-- /rsi:rule") {
-				block = append(block, lines[j])
-				closedAt = j
-				break
-			}
-			if trimmed == "" || strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "## ") {
-				nextStop = j
-				break
-			}
-			block = append(block, lines[j])
-		}
-		if closedAt >= 0 {
-			i = closedAt
-		} else {
-			i = nextStop - 1
-		}
+		end := RSIRuleBlockSpanEnd(lines, i)
+		block := lines[i:end]
+		i = end - 1
 		if disabled {
 			continue
 		}
@@ -439,16 +437,8 @@ func ExtractRSIRuleBlock(content, ruleID string) (string, bool) {
 	marker := fmt.Sprintf(`<!-- rsi:rule id=%q`, ruleID)
 	for i := 0; i < len(lines); i++ {
 		if strings.Contains(lines[i], marker) {
-			var block []string
-			block = append(block, lines[i])
-			for j := i + 1; j < len(lines); j++ {
-				trimmed := strings.TrimSpace(lines[j])
-				if trimmed == "" || strings.HasPrefix(trimmed, "<!-- rsi:rule") || strings.HasPrefix(trimmed, "## ") {
-					break
-				}
-				block = append(block, lines[j])
-			}
-			return strings.Join(block, "\n"), true
+			end := RSIRuleBlockSpanEnd(lines, i)
+			return strings.Join(lines[i:end], "\n"), true
 		}
 	}
 	return "", false

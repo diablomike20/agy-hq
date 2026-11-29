@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/approvals"
+	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/obs"
 	"github.com/zjshen14/agy-hq/internal/outbox"
 	"github.com/zjshen14/agy-hq/internal/store"
@@ -22,7 +23,6 @@ import (
 // post-apply canary window and negative-memory tombstone lifecycle.
 type RSIArchiveRecord struct {
 	ID                 string   `json:"id"`
-	ProposalID         string   `json:"proposalId,omitempty"`
 	RuleID             string   `json:"ruleId,omitempty"`
 	Origin             string   `json:"origin,omitempty"`
 	ModelScope         string   `json:"modelScope,omitempty"`
@@ -287,7 +287,7 @@ func Propose(rootDir, vaultDir, rsiID, convID, hqBin string) (*approvals.Proposa
 	if h.Verification.RequiresLiveSafetyProbe {
 		probeTag = " | Live Safety Probe: PASS"
 	}
-	gateSummary := fmt.Sprintf("Gate 1 (TCB/AST): PASS | Gate 2 (Counterfactual/Critic-1): PASS (%s) | Gate 3 (Tests/PII): PASS | Gate 4 (Budget): PASS%s", h.Verification.CounterfactualBasline, probeTag)
+	gateSummary := fmt.Sprintf("Gate 1 (TCB/AST): PASS | Gate 2 (Counterfactual/Critic-1): PASS (%s) | Gate 3 (Tests/PII): PASS | Gate 4 (Budget): PASS%s", h.Verification.CounterfactualBaseline, probeTag)
 
 	meta := map[string]string{
 		"rsiId":                h.ID,
@@ -353,22 +353,10 @@ func computeSkillPreApplyBaseline(vaultDir, skill string) (errRate float64, mean
 			return true
 		}
 		turns++
-		e := rec.TurnErrorCount
-		if e == 0 && rec.StepStartIdx == 0 && rec.TurnStepCount == 0 {
-			e = rec.ToolErrorCount
-		}
-		errs += e
-		if obsIdx != nil {
-			if cm, ok := obsIdx.Conversations[rec.ConversationID]; ok {
-				t := cm.Self.GrossTokens
-				if t == 0 {
-					t = cm.Self.InputTokens + cm.Self.OutputTokens
-				}
-				if t > 0 {
-					tokSum += t
-					tokTurns++
-				}
-			}
+		errs += turnErrorCount(rec)
+		if t := conversationGrossTokens(obsIdx, rec.ConversationID); t > 0 {
+			tokSum += t
+			tokTurns++
 		}
 		return true
 	})
@@ -593,7 +581,7 @@ func Ablate(rootDir, vaultDir, currentModel string) ([]RSIHypothesis, error) {
 		}
 		rel := targetRelativePath(rootDir, vaultDir, absPath)
 
-		rules := ParseRSIRules(rel, string(b))
+		rules := extension.ParseRSIRules(string(b))
 		for _, r := range rules {
 			helpful := r.Helpful
 			harmful := r.Harmful
@@ -783,7 +771,7 @@ func StageNightly(rootDir, vaultDir, convID, hqBin string, maxProposals int) (*S
 	}
 
 	// Emit up to 2 actionable 1-tap spawn advisories for Ring-1 CLI bugs, script compilations, or Tier-C graduations.
-	advisories := ListAdvisories(rootDir, vaultDir)
+	advisories := ListAdvisories(vaultDir)
 	for i := 0; i < len(advisories) && i < 2; i++ {
 		adv := advisories[i]
 		safeSlug := sanitizeAdvisorySlug(adv.SkillOrPkg)
@@ -959,7 +947,7 @@ func Compact(rootDir, vaultDir string, maxDraftAge time.Duration) (*CompactRepor
 			}
 			evCopy := ev
 			if evCopy.FailureClass == "" || evCopy.TargetSubstrate == "" {
-				fc, sub := classifyFailureAndSubstrate(evCopy.Category, evCopy.SkillOrPkg, evCopy.ToolName, evCopy.CommandPattern, evCopy.ErrorExcerpt)
+				fc, sub := classifyFailureAndSubstrate(evCopy.Category, evCopy.SkillOrPkg, evCopy.CommandPattern, evCopy.ErrorExcerpt)
 				evCopy.FailureClass = fc
 				evCopy.TargetSubstrate = sub
 			}
@@ -1003,9 +991,9 @@ type StatusSummary struct {
 // GetStatus computes the comprehensive RSI engine status summary.
 func GetStatus(rootDir, vaultDir string) StatusSummary {
 	obs, _ := LoadObservations(vaultDir)
-	hyps, _ := LoadHypothesesSafe(vaultDir)
+	hyps, _ := ListHypotheses(vaultDir)
 	arch, _ := LoadArchive(vaultDir)
-	advisories := ListAdvisories(rootDir, vaultDir)
+	advisories := ListAdvisories(vaultDir)
 	quotaOK, quotaMsg := CheckQuotaCircuitBreaker(vaultDir)
 
 	var openObs int
@@ -1036,7 +1024,7 @@ func GetStatus(rootDir, vaultDir string) StatusSummary {
 	activeRules := 0
 	for _, sp := range skills {
 		if b, err := os.ReadFile(sp); err == nil {
-			activeRules += len(ParseRSIRules(sp, string(b)))
+			activeRules += len(extension.ParseRSIRules(string(b)))
 		}
 	}
 
@@ -1067,9 +1055,4 @@ func isOverlayTargetList(targets []string) bool {
 		}
 	}
 	return false
-}
-
-// LoadHypothesesSafe returns all hypotheses without error if directory doesn't exist.
-func LoadHypothesesSafe(vaultDir string) ([]RSIHypothesis, error) {
-	return ListHypotheses(vaultDir)
 }

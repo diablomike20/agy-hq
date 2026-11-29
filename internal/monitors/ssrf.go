@@ -17,13 +17,7 @@ var (
 	// ErrHostNotAllowed is returned when a target host violates monitors.allowed_hosts policy.
 	ErrHostNotAllowed = errors.New("monitors: host not allowed")
 
-	cgnatCIDR   = mustParseCIDR("100.64.0.0/10")
-	rfc1918A    = mustParseCIDR("10.0.0.0/8")
-	rfc1918B    = mustParseCIDR("172.16.0.0/12")
-	rfc1918C    = mustParseCIDR("192.168.0.0/16")
-	ipv4LinkLoc = mustParseCIDR("169.254.0.0/16")
-	ipv6ULA     = mustParseCIDR("fc00::/7")
-	ipv6LinkLoc = mustParseCIDR("fe80::/10")
+	cgnatCIDR = mustParseCIDR("100.64.0.0/10")
 )
 
 func mustParseCIDR(s string) *net.IPNet {
@@ -47,9 +41,7 @@ func IsDisallowedIP(ip net.IP) bool {
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 		return true
 	}
-	return rfc1918A.Contains(ip) || rfc1918B.Contains(ip) || rfc1918C.Contains(ip) ||
-		ipv4LinkLoc.Contains(ip) || cgnatCIDR.Contains(ip) ||
-		ipv6ULA.Contains(ip) || ipv6LinkLoc.Contains(ip)
+	return cgnatCIDR.Contains(ip)
 }
 
 // ValidatePublicHTTPSURL validates URL scheme, absence of embedded credentials, and host syntax.

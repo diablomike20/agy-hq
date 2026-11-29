@@ -371,7 +371,7 @@ func ReverifyLive(ctx context.Context, vaultDir, monitorID string, allowTestLoop
 	return outbox.VerificationResult{
 		Verdict:           outbox.VerifyDeliver,
 		UpdatedTitle:      fmt.Sprintf("%s: %s", mon.Title, reason),
-		UpdatedSummary:    FormatMonitorSummary(mon, live, reason),
+		UpdatedSummary:    FormatMonitorSummary(live, reason),
 		ProvenanceNote:    prov,
 		DeliveredSnapshot: snapBytes,
 	}
@@ -540,7 +540,7 @@ func runMonitorsCore(ctx context.Context, vaultDir, onlyID string, opts RunOptio
 				Scope:          scope,
 				Tier:           outbox.TierInterrupt,
 				Title:          fmt.Sprintf("%s: %s", mon.Title, reason),
-				Summary:        FormatMonitorSummary(mon, live, reason),
+				Summary:        FormatMonitorSummary(live, reason),
 				IncidentKey:    "monitor:" + mon.ID,
 				EntityKey:      "monitor:" + mon.ID,
 				State:          fmt.Sprintf("%s|%s|%s", live.Status, live.ETA, live.Location),

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/zjshen14/agy-hq/internal/extension"
 )
 
 // Ring0ProtectedPaths lists paths inside the Immutable Trusted Computing Base (Ring 0)
@@ -141,7 +143,7 @@ func CheckTCBAndAntiGoodhart(rootDir, vaultDir string, h *RSIHypothesis, observa
 		if strings.TrimSpace(h.ReplayTestName) == "" || !strings.HasPrefix(h.ReplayTestName, "Test") {
 			return false, "Gate 1 violation: Ring 1 code patch must declare a valid ReplayTestName (Test*)"
 		}
-		if ok, reason := checkDiffAntiGoodhartAST(rootDir, h.ProposedDiff); !ok {
+		if ok, reason := checkDiffAntiGoodhartAST(h.ProposedDiff); !ok {
 			return false, reason
 		}
 		if ok, reason := checkAdditiveJSONStructTags(h.ProposedDiff); !ok {
@@ -178,7 +180,7 @@ func checkTierAndQuarantineTargets(h *RSIHypothesis) error {
 				return fmt.Errorf("Gate 1 violation: general.md overlay is retired; RSI rules must target a named skill")
 			}
 		}
-		for qSkill := range NonOverridableQuarantineSkills {
+		for qSkill := range extension.NonOverridableCoreSkills {
 			if strings.Contains(slash, "/"+qSkill+"/") || strings.HasSuffix(slash, "/"+qSkill+".md") || slash == qSkill {
 				return fmt.Errorf("Gate 1 violation: quarantine skill %q is non-overridable and cannot be modified via RSI", qSkill)
 			}
@@ -239,7 +241,7 @@ func checkSecurityDowngradeAndIPI(h *RSIHypothesis) (bool, string) {
 
 // checkDiffAntiGoodhartAST inspects unified diffs and any full Go test source snippets using go/parser & go/ast
 // to reject test deletion, t.Skip/t.SkipNow/t.Skipf injection, or os.Exit(0) short-circuiting.
-func checkDiffAntiGoodhartAST(rootDir, diff string) (bool, string) {
+func checkDiffAntiGoodhartAST(diff string) (bool, string) {
 	addedTestFuncs := make(map[string]bool)
 	deletedTestFuncs := make(map[string]bool)
 	var addedGoLines []string
