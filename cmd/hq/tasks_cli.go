@@ -560,7 +560,7 @@ func resolveSpawnModelAndTier(vaultDir, prompt, model, depth, tier string, orche
 	}
 	if strings.EqualFold(strings.TrimSpace(model), "inherit") {
 		resolvedModel := kernel.ResolveParentConversationModel(vaultDir, parentConv, depth)
-		return resolvedModel, routing.ParseModelID(resolvedModel).CanonicalTier()
+		return resolvedModel, routing.CanonicalTier(vaultDir, resolvedModel)
 	}
 	resolvedModel, resolvedTier, _ := kernel.ResolveVaultModelThrottled(vaultDir, prompt, model, depth, effectiveTier, isForced)
 	return resolvedModel, resolvedTier

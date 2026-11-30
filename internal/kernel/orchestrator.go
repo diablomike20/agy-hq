@@ -43,7 +43,7 @@ func saveModelsCatalogSnapshot(vaultDir string, configs []lsModelConfig) {
 	if strings.TrimSpace(vaultDir) == "" || len(configs) == 0 || LSEnvIsolationReason(vaultDir) != "" || isHookCLIProcess() {
 		return
 	}
-	entries := toCatalogEntries(configs)
+	entries := toCatalogEntries(vaultDir, configs)
 	if len(entries) == 0 {
 		return
 	}
@@ -54,7 +54,8 @@ func saveModelsCatalogSnapshot(vaultDir string, configs []lsModelConfig) {
 	_ = store.WriteJSONAtomic(modelsCatalogFilePath(vaultDir), snap, 0o600)
 }
 
-func toCatalogEntries(configs []lsModelConfig) []CatalogModelEntry {
+func toCatalogEntries(vaultDir string, configs []lsModelConfig) []CatalogModelEntry {
+	classifier := routing.NewTierClassifier(vaultDir)
 	seen := make(map[string]bool, len(configs))
 	out := make([]CatalogModelEntry, 0, len(configs))
 	for _, cfg := range configs {
@@ -80,7 +81,7 @@ func toCatalogEntries(configs []lsModelConfig) []CatalogModelEntry {
 			Label:   strings.TrimSpace(cfg.Label),
 			Enum:    enumVal,
 			Family:  parsed.UIFamily(),
-			Tier:    parsed.CanonicalTier(),
+			Tier:    classifier.CanonicalTier(id),
 		})
 	}
 	return out
@@ -124,14 +125,20 @@ func resolveCachedCatalogEnum(vaultDir, candidate string) (enumVal, resolvedID s
 // ListCatalogModels queries active models from the live Language Server when reachable (refreshing
 // `models_catalog.json`), falling back to the cached snapshot or built-in static table offline.
 func ListCatalogModels(vaultDir string) (models []CatalogModelEntry, source, updatedAt string) {
+	classifier := routing.NewTierClassifier(vaultDir)
 	if creds, ok := discoverLSCredentials(vaultDir); ok {
 		if activeConfigs, _, liveOK := fetchLiveModelConfigs(vaultDir, creds.BaseURL, creds.CSRFToken); liveOK {
-			if entries := toCatalogEntries(activeConfigs); len(entries) > 0 {
+			if entries := toCatalogEntries(vaultDir, activeConfigs); len(entries) > 0 {
 				return entries, "live_ls", time.Now().UTC().Format(time.RFC3339)
 			}
 		}
 	}
 	if snap, ok := loadModelsCatalogSnapshot(vaultDir); ok {
+		for i := range snap.Models {
+			p := routing.ParseModelID(snap.Models[i].ModelID)
+			snap.Models[i].Family = p.UIFamily()
+			snap.Models[i].Tier = classifier.CanonicalTier(snap.Models[i].ModelID)
+		}
 		return snap.Models, "cached_catalog", snap.UpdatedAt
 	}
 	keys := make([]string, 0, len(staticModelEnumMap))
@@ -146,7 +153,7 @@ func ListCatalogModels(vaultDir string) (models []CatalogModelEntry, source, upd
 			ModelID: k,
 			Enum:    staticModelEnumMap[k],
 			Family:  p.UIFamily(),
-			Tier:    p.CanonicalTier(),
+			Tier:    classifier.CanonicalTier(k),
 		})
 	}
 	return out, "builtin_static", ""
@@ -247,11 +254,14 @@ func lookupLatestJournalModel(vaultDir, convID string) string {
 
 // select429FallbackLadder returns ordered step-down models (`deep -> standard -> fallback_on_429`)
 // shared symmetrically across `SpawnTask` and `SpawnSubagent`.
+// For hydrogen/flash/quick-bucket models, an explicitly configured cross-model or cross-family
+// `routing.fallback_on_429` override is tried instead of returning nil, while avoiding retrying
+// the same model or stepping up from a low/quick hydrogen model to the unmodified default.
 func select429FallbackLadder(vaultDir, failedModel string) []string {
 	parsed := routing.ParseModelID(failedModel)
-	if parsed.UIFamily() == "hydrogen" || parsed.IsQuickClass() {
-		return nil
-	}
+	classifier := routing.NewTierClassifier(vaultDir)
+	canonTier := classifier.CanonicalTier(failedModel)
+
 	var out []string
 	seen := map[string]bool{parsed.Normalized: true}
 	add := func(m string) {
@@ -259,14 +269,35 @@ func select429FallbackLadder(vaultDir, failedModel string) []string {
 		if m == "" {
 			return
 		}
-		k := strings.ToLower(m)
+		k := routing.ParseModelID(m).Normalized
+		if k == "" {
+			k = strings.ToLower(m)
+		}
 		if seen[k] {
 			return
 		}
 		seen[k] = true
 		out = append(out, m)
 	}
-	if parsed.IsDeepClass() {
+
+	if parsed.UIFamily() == "hydrogen" || parsed.IsQuickClass() || canonTier == "quick" {
+		vaultCfg, hasVaultCfg := routing.LoadVaultRouting(vaultDir)
+		fb := strings.TrimSpace(vaultCfg.FallbackOn429)
+		if !hasVaultCfg || fb == "" {
+			return nil
+		}
+		fbParsed := routing.ParseModelID(fb)
+		if parsed.IsQuickClass() &&
+			fbParsed.Normalized == strings.ToLower(routing.BuiltinDefaultModel("fallback_on_429")) &&
+			parsed.Vendor != "" && parsed.Vendor == fbParsed.Vendor &&
+			parsed.Gen == fbParsed.Gen && parsed.Family == fbParsed.Family {
+			return nil
+		}
+		add(fb)
+		return out
+	}
+
+	if parsed.IsDeepClass() || canonTier == "deep" {
 		std := routing.Resolve(vaultDir, routing.Request{ExplicitTier: "standard"}).ModelID
 		add(std)
 	}

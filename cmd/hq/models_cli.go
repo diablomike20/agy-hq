@@ -47,6 +47,7 @@ func runModelsCLI(vaultDir string, args []string) {
 		_ = fs.Parse(rest)
 
 		vaultCfg, hasVaultCfg := routing.LoadVaultRouting(vaultDir)
+		classifier := routing.NewTierClassifier(vaultDir)
 		fdModel := routing.BuiltinDefaultModel("front_desk_model")
 		fdSource := "builtin"
 		if hasVaultCfg && strings.TrimSpace(vaultCfg.FrontDeskModel) != "" {
@@ -64,7 +65,7 @@ func runModelsCLI(vaultDir string, args []string) {
 			{
 				Target:        "front_desk_model",
 				ModelID:       fdModel,
-				CanonicalTier: routing.ParseModelID(fdModel).CanonicalTier(),
+				CanonicalTier: classifier.CanonicalTier(fdModel),
 				Source:        fdSource,
 				BuiltinModel:  routing.BuiltinDefaultModel("front_desk_model"),
 			},
@@ -82,7 +83,7 @@ func runModelsCLI(vaultDir string, args []string) {
 		tierRows = append(tierRows, modelTierStatusRow{
 			Target:        "fallback_on_429",
 			ModelID:       fbModel,
-			CanonicalTier: routing.ParseModelID(fbModel).CanonicalTier(),
+			CanonicalTier: classifier.CanonicalTier(fbModel),
 			Source:        fbSource,
 			BuiltinModel:  routing.BuiltinDefaultModel("fallback_on_429"),
 		})
@@ -102,7 +103,7 @@ func runModelsCLI(vaultDir string, args []string) {
 				Label:   c.Label,
 				Enum:    c.Enum,
 				Family:  c.Family,
-				Tier:    c.Tier,
+				Tier:    classifier.CanonicalTier(c.ModelID),
 			}
 			if b, ok := statsByModel[strings.ToLower(strings.TrimSpace(c.ModelID))]; ok {
 				row.Turns7d = b.Rollup.TurnCount

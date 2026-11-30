@@ -1158,3 +1158,137 @@ func TestRFC0030TokenCalibrationJournalSpansDisjointTreesAndCacheStamps(t *testi
 		t.Fatalf("expected 512k context ceiling in nudge banner, got %q", nudge)
 	}
 }
+
+func TestVaultAwareCanonicalTierObsAndDeepBudgetTracking(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "local")
+	brainDir := filepath.Join(tmp, "brain")
+	t.Setenv("HQ_BRAIN_DIR", brainDir)
+
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `routing:
+  front_desk_model: acme-flash-next
+  tiers:
+    quick: acme-lite-v1
+    routine: acme-flash-next
+    standard: auto
+    heavy: auto
+    deep_routine: acme-deep-v2-medium
+    deep: acme-deep-v2-high
+`
+	if err := os.WriteFile(filepath.Join(vaultDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveBudgetConfig(vaultDir, BudgetConfig{
+		DailyUncachedBudget:     10_000_000,
+		DailyDeepUncachedBudget: 1_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	jDir := filepath.Join(vaultDir, "memory", "journal", "2026-11-30")
+	if err := os.MkdirAll(jDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	deepConv := "aa000001-0000-4000-8000-000000000001"
+	quickConv := "aa000002-0000-4000-8000-000000000002"
+	opusConv := "aa000003-0000-4000-8000-000000000003"
+
+	deepPath := writeTranscriptFixture(t, brainDir, deepConv, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-11-30T10:00:00Z","content":"Deep RFC"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-11-30T10:00:05Z","input_tokens":840000,"cache_read_tokens":0,"output_tokens":10000,"content":"done"}`,
+	})
+	quickPath := writeTranscriptFixture(t, brainDir, quickConv, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-11-30T10:05:00Z","content":"Quick lookup"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-11-30T10:05:02Z","input_tokens":45000,"cache_read_tokens":0,"output_tokens":5000,"content":"ok"}`,
+	})
+	opusPath := writeTranscriptFixture(t, brainDir, opusConv, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-11-30T10:10:00Z","content":"Audit"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-11-30T10:10:05Z","input_tokens":40000,"cache_read_tokens":0,"output_tokens":10000,"content":"done"}`,
+	})
+
+	for _, rec := range []struct {
+		id, path, model string
+	}{
+		{deepConv, deepPath, "acme-deep-v2-high"},
+		{quickConv, quickPath, "acme-lite-v1"},
+		{opusConv, opusPath, "opus-4-6-max"},
+	} {
+		raw := fmt.Sprintf(`{"timestamp":"2026-11-30T10:15:00Z","conversationId":%q,"executionNum":1,"transcriptPath":%q,"modelName":%q,"stepStartIdx":0,"stepCount":2}`, rec.id, rec.path, rec.model)
+		if err := os.WriteFile(filepath.Join(jDir, rec.id+"-1.json"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	idx, err := LoadOrRefreshIndex(vaultDir)
+	if err != nil {
+		t.Fatalf("LoadOrRefreshIndex: %v", err)
+	}
+	if cm := idx.Conversations[deepConv]; cm.Tier != "deep" || len(cm.Turns) != 1 || cm.Turns[0].ModelTier != "deep" {
+		t.Fatalf("expected acme-deep-v2-high classified as deep, got tier=%q turns=%+v", cm.Tier, cm.Turns)
+	}
+	// Deep custom model pricing: 840k*$1.25/M ($1.05) + 10k*$10/M ($0.10) = $1.15
+	if gotCost := idx.Conversations[deepConv].Turns[0].EstCostUSD; !floatApproxEqual(gotCost, 1.15) {
+		t.Fatalf("expected deep pricing $1.15 for acme-deep-v2-high, got %v", gotCost)
+	}
+	if cm := idx.Conversations[quickConv]; cm.Tier != "quick" || len(cm.Turns) != 1 || cm.Turns[0].ModelTier != "quick" {
+		t.Fatalf("expected acme-lite-v1 classified as quick, got tier=%q turns=%+v", cm.Tier, cm.Turns)
+	}
+	// Opus unprefixed pricing: 40k*$5/M ($0.20) + 10k*$25/M ($0.25) = $0.45
+	if gotCost := idx.Conversations[opusConv].Turns[0].EstCostUSD; !floatApproxEqual(gotCost, 0.45) {
+		t.Fatalf("expected opus pricing $0.45 for opus-4-6-max, got %v", gotCost)
+	}
+
+	rep, err := BuildSummaryReport(vaultDir, "7d", "tier", now)
+	if err != nil {
+		t.Fatalf("BuildSummaryReport: %v", err)
+	}
+	if rep.TodayDeepUncached != 900_000 {
+		t.Fatalf("expected TodayDeepUncached=900000 (850k acme-deep + 50k opus-4-6-max), got %d", rep.TodayDeepUncached)
+	}
+
+	sum := BuildDashboardSummary(vaultDir, now)
+	if sum.TodayDeepUncachedTokens != 900_000 || !floatApproxEqual(sum.DeepBudgetPct, 90.0) {
+		t.Fatalf("expected dashboard deep=900000 (90%%), got tokens=%d pct=%v", sum.TodayDeepUncachedTokens, sum.DeepBudgetPct)
+	}
+	foundClaude := false
+	for _, fam := range sum.Windows["today"].ByFamily {
+		if fam.Family == "claude" && fam.UncachedTokens == 50_000 {
+			foundClaude = true
+		}
+		if fam.Family == "carbon" {
+			t.Fatalf("unprefixed opus-4-6-max must not be attributed to carbon family: %+v", sum.Windows["today"].ByFamily)
+		}
+	}
+	if !foundClaude {
+		t.Fatalf("expected opus-4-6-max attributed to claude family, got %+v", sum.Windows["today"].ByFamily)
+	}
+
+	_, deepPct, ok := CurrentDailyBudgetUsage(vaultDir, now)
+	if !ok || !floatApproxEqual(deepPct, 0.90) {
+		t.Fatalf("CurrentDailyBudgetUsage deepPct = (%v, %v), want (0.90, true)", deepPct, ok)
+	}
+
+	// Updating config.yaml immediately invalidates summary_cache.json and re-enriches index.json.
+	if _, hit := loadSummaryCache(vaultDir, brainDir, now.Add(5*time.Second), time.Minute); !hit {
+		t.Fatalf("expected summary cache hit before config.yaml edit")
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(vaultDir, "config.yaml"), []byte("routing:\n  tiers:\n    deep: gemini-4-carbon-high\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit := loadSummaryCache(vaultDir, brainDir, now.Add(6*time.Second), time.Minute); hit {
+		t.Fatalf("expected summary cache miss immediately after config.yaml routing change")
+	}
+	idxAfter, err := LoadOrRefreshIndex(vaultDir)
+	if err != nil {
+		t.Fatalf("LoadOrRefreshIndex after config change: %v", err)
+	}
+	if idxAfter.Conversations[deepConv].Tier != "standard" {
+		t.Fatalf("expected acme-deep-v2-high to re-enrich back to standard after unmapping from config.yaml, got %q", idxAfter.Conversations[deepConv].Tier)
+	}
+}

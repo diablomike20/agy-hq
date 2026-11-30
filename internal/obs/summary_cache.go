@@ -26,6 +26,10 @@ type summaryCacheRecord struct {
 	ObsIndexModNano      int64            `json:"obsIndexModNano"`
 	TasksFileSize        int64            `json:"tasksFileSize"`
 	TasksModTimeNano     int64            `json:"tasksModTimeNano"`
+	ConfigFileSize       int64            `json:"configFileSize"`
+	ConfigModTimeNano    int64            `json:"configModTimeNano"`
+	ExtFileSize          int64            `json:"extFileSize"`
+	ExtModTimeNano       int64            `json:"extModTimeNano"`
 	Summary              DashboardSummary `json:"summary"`
 }
 
@@ -84,12 +88,14 @@ func InvalidateSummaryCache(vaultDir string) {
 	obsCacheMu.Unlock()
 }
 
-func currentNonFDActivityStamps(vaultDir string, dateStr string) (jStamp, idxStamp, tasksStamp fileStatStamp) {
+func currentNonFDActivityStamps(vaultDir string, dateStr string) (jStamp, idxStamp, tasksStamp, cfgStamp, extStamp fileStatStamp) {
 	memDir := filepath.Join(vaultDir, "memory")
 	jStamp = statFileStamp(filepath.Join(memDir, "journal", dateStr))
 	idxStamp = statFileStamp(obsIndexFilePath(vaultDir))
 	tasksStamp = statFileStamp(filepath.Join(memDir, "tasks.json"))
-	return jStamp, idxStamp, tasksStamp
+	cfgStamp = statFileStamp(filepath.Join(vaultDir, "config.yaml"))
+	extStamp = statFileStamp(filepath.Join(vaultDir, "extensions.json"))
+	return jStamp, idxStamp, tasksStamp, cfgStamp, extStamp
 }
 
 func saveSummaryCache(vaultDir, brainDir string, now time.Time, sum DashboardSummary) {
@@ -101,7 +107,7 @@ func saveSummaryCache(vaultDir, brainDir string, now time.Time, sum DashboardSum
 	}
 	dateStr := now.Format("2006-01-02")
 	fdConvID, fdPath, fdSize, fdMod := currentFrontDeskTranscriptStamp(vaultDir, brainDir)
-	jStamp, idxStamp, tasksStamp := currentNonFDActivityStamps(vaultDir, dateStr)
+	jStamp, idxStamp, tasksStamp, cfgStamp, extStamp := currentNonFDActivityStamps(vaultDir, dateStr)
 	rec := summaryCacheRecord{
 		Version:              currentObsIndexVersion,
 		Date:                 dateStr,
@@ -117,6 +123,10 @@ func saveSummaryCache(vaultDir, brainDir string, now time.Time, sum DashboardSum
 		ObsIndexModNano:      idxStamp.modNano,
 		TasksFileSize:        tasksStamp.size,
 		TasksModTimeNano:     tasksStamp.modNano,
+		ConfigFileSize:       cfgStamp.size,
+		ConfigModTimeNano:    cfgStamp.modNano,
+		ExtFileSize:          extStamp.size,
+		ExtModTimeNano:       extStamp.modNano,
 		Summary:              sum,
 	}
 	data, err := json.Marshal(rec)
@@ -149,10 +159,12 @@ func loadSummaryCache(vaultDir, brainDir string, now time.Time, maxAge time.Dura
 	if rec.FrontDeskConvID != fdConvID || rec.FrontDeskTranscript != fdPath || rec.FrontDeskFileSize != fdSize || rec.FrontDeskModTimeNano != fdMod {
 		return DashboardSummary{}, false
 	}
-	jStamp, idxStamp, tasksStamp := currentNonFDActivityStamps(vaultDir, dateStr)
+	jStamp, idxStamp, tasksStamp, cfgStamp, extStamp := currentNonFDActivityStamps(vaultDir, dateStr)
 	if rec.TodayJournalSize != jStamp.size || rec.TodayJournalModNano != jStamp.modNano ||
 		rec.ObsIndexSize != idxStamp.size || rec.ObsIndexModNano != idxStamp.modNano ||
-		rec.TasksFileSize != tasksStamp.size || rec.TasksModTimeNano != tasksStamp.modNano {
+		rec.TasksFileSize != tasksStamp.size || rec.TasksModTimeNano != tasksStamp.modNano ||
+		rec.ConfigFileSize != cfgStamp.size || rec.ConfigModTimeNano != cfgStamp.modNano ||
+		rec.ExtFileSize != extStamp.size || rec.ExtModTimeNano != extStamp.modNano {
 		return DashboardSummary{}, false
 	}
 	writtenAt, err := time.Parse(time.RFC3339Nano, rec.WrittenAt)

@@ -30,6 +30,13 @@ func TestParseModelIDGrammarAndPricing(t *testing.T) {
 		{"gemini-3.5-flash-lite", ModelKindStandard, "gemini", "3.5", "flash-lite", "", "low", "quick", "hydrogen", 0.10},
 		{"claude-opus-5-5-high", ModelKindStandard, "claude", "5.5", "opus", "", "high", "deep", "claude", 5.00},
 		{"claude-sonnet-5-5-medium", ModelKindStandard, "claude", "5.5", "sonnet", "", "medium", "deep", "claude", 3.00},
+		{"opus-4-6-high", ModelKindStandard, "claude", "4.6", "opus", "", "high", "deep", "claude", 5.00},
+		{"opus-4-6-max", ModelKindStandard, "claude", "4.6", "opus", "", "max", "deep", "claude", 5.00},
+		{"opus-4.6-medium", ModelKindStandard, "claude", "4.6", "opus", "", "medium", "deep", "claude", 5.00},
+		{"sonnet-4-6-medium", ModelKindStandard, "claude", "4.6", "sonnet", "", "medium", "deep", "claude", 3.00},
+		{"sonnet-4.6-high", ModelKindStandard, "claude", "4.6", "sonnet", "", "high", "deep", "claude", 3.00},
+		{"opus-high", ModelKindStandard, "claude", "", "opus", "", "high", "deep", "claude", 5.00},
+		{"sonnet-low", ModelKindStandard, "claude", "", "sonnet", "", "low", "deep", "claude", 3.00},
 		{"gpt-oss-120b-medium", ModelKindStandard, "gpt", "", "gpt-oss-120b", "", "medium", "standard", "gpt-oss-120b", 0.50},
 		{"acme-custom-fast-v2", ModelKindOpaque, "", "", "acme-custom-fast-v2", "", "", "standard", "other", 0.30},
 		{"retired-low-model", ModelKindOpaque, "", "", "retired-low-model", "", "", "quick", "other", 0.10},
@@ -142,5 +149,63 @@ func TestSurgicalPinUnpinPreservesCommentsAndStepDown(t *testing.T) {
 	stepped3, _ := StepDown(vaultDir, inferredStd, false, 0.96, 0.20)
 	if stepped3.LogicalTier != "routine" || stepped3.ModelID != "gemini-4-hydrogen-medium" {
 		t.Fatalf("expected 96%% daily budget to step standard down to routine, got %+v", stepped3)
+	}
+}
+
+func TestApplyExplicitDepthPreservesSuffixlessAndStripsMax(t *testing.T) {
+	cases := []struct {
+		model string
+		depth string
+		want  string
+	}{
+		// Suffixless single-variant/alias models are preserved verbatim
+		{"auto", "high", "auto"},
+		{"inherit", "high", "inherit"},
+		{"acme-flash-next", "high", "acme-flash-next"},
+		{"acme-custom-fast-v2", "medium", "acme-custom-fast-v2"},
+		{"gemini-3.5-flash-lite", "high", "gemini-3.5-flash-lite"},
+		{"gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon"},
+		// Existing depth suffixes (including -max) are stripped and replaced
+		{"opus-4-6-max", "high", "opus-4-6-high"},
+		{"acme-deep-v2-max", "medium", "acme-deep-v2-medium"},
+		{"gemini-4-neon-xhigh", "low", "gemini-4-neon-low"},
+		{"claude-opus-5-5-high", "max", "claude-opus-5-5-max"},
+		// Known multi-depth base stems append -<depth>
+		{"gemini-4-neon", "high", "gemini-4-neon-high"},
+		{"gemini-4-carbon", "medium", "gemini-4-carbon-medium"},
+		{"gemini-4-hydrogen", "low", "gemini-4-hydrogen-low"},
+		{"claude-opus-5-5", "high", "claude-opus-5-5-high"},
+		{"claude-sonnet-5-5", "medium", "claude-sonnet-5-5-medium"},
+		// Empty explicit depth preserves input verbatim
+		{"gemini-4-neon-high", "", "gemini-4-neon-high"},
+	}
+	for _, tc := range cases {
+		if got := ApplyExplicitDepth(tc.model, tc.depth); got != tc.want {
+			t.Fatalf("ApplyExplicitDepth(%q, %q) = %q, want %q", tc.model, tc.depth, got, tc.want)
+		}
+	}
+
+	// Vault tiers configured with suffixless aliases or -max models preserve/replace depth accurately on Resolve
+	vaultDir := t.TempDir()
+	cfgYAML := `routing:
+  tiers:
+    routine: acme-flash-next
+    standard: auto
+    deep: acme-deep-v2-max
+`
+	if err := os.WriteFile(filepath.Join(vaultDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := Resolve(vaultDir, Request{ExplicitTier: "standard", ExplicitDepth: "high"}); r.ModelID != "auto" {
+		t.Fatalf("expected standard=auto with --depth=high to stay auto, got %+v", r)
+	}
+	if r := Resolve(vaultDir, Request{ExplicitTier: "routine", ExplicitDepth: "high"}); r.ModelID != "acme-flash-next" {
+		t.Fatalf("expected routine=acme-flash-next with --depth=high to stay acme-flash-next, got %+v", r)
+	}
+	if r := Resolve(vaultDir, Request{ExplicitTier: "deep", ExplicitDepth: "medium"}); r.ModelID != "acme-deep-v2-medium" {
+		t.Fatalf("expected deep=acme-deep-v2-max with --depth=medium to swap -max -> -medium, got %+v", r)
+	}
+	if r := Resolve(vaultDir, Request{ExplicitModel: "auto", ExplicitDepth: "high"}); r.ModelID != "auto" {
+		t.Fatalf("expected explicit --model=auto --depth=high to stay auto, got %+v", r)
 	}
 }

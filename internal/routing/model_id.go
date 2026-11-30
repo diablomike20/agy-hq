@@ -92,9 +92,9 @@ func ParseModelID(raw string) ParsedModel {
 		return out
 	}
 
-	// 3. Strip trailing thinking depth (-xhigh, -high, -medium, -low)
+	// 3. Strip trailing thinking depth (-xhigh, -high, -medium, -low, -max)
 	stem := norm
-	for _, d := range []string{"xhigh", "high", "medium", "low"} {
+	for _, d := range []string{"xhigh", "high", "medium", "low", "max"} {
 		suf := "-" + d
 		if strings.HasSuffix(stem, suf) && len(stem) > len(suf) {
 			out.Depth = d
@@ -106,26 +106,13 @@ func ParseModelID(raw string) ParsedModel {
 	// 4. Per-vendor stem grammars
 	switch {
 	case strings.HasPrefix(stem, "claude-"):
-		out.Vendor = "claude"
 		rest := strings.TrimPrefix(stem, "claude-")
-		parts := strings.Split(rest, "-")
-		if len(parts) >= 1 && parts[0] != "" {
-			out.Family = parts[0]
-			if len(parts) > 1 {
-				allNum := true
-				for _, p := range parts[1:] {
-					if !isNumericToken(p) {
-						allNum = false
-						break
-					}
-				}
-				if allNum {
-					out.Gen = strings.Join(parts[1:], ".")
-				} else {
-					out.Gen = strings.Join(parts[1:], "-")
-				}
-			}
-			out.Kind = ModelKindStandard
+		if parseClaudeStem(&out, rest) {
+			return out
+		}
+
+	case stem == "opus" || stem == "sonnet" || strings.HasPrefix(stem, "opus-") || strings.HasPrefix(stem, "sonnet-"):
+		if parseClaudeStem(&out, stem) {
 			return out
 		}
 
@@ -178,6 +165,31 @@ func ParseModelID(raw string) ParsedModel {
 		out.Kind = ModelKindStandard
 	}
 	return out
+}
+
+func parseClaudeStem(out *ParsedModel, rest string) bool {
+	parts := strings.Split(rest, "-")
+	if len(parts) < 1 || parts[0] == "" {
+		return false
+	}
+	out.Vendor = "claude"
+	out.Family = parts[0]
+	if len(parts) > 1 {
+		allNum := true
+		for _, p := range parts[1:] {
+			if !isNumericToken(p) {
+				allNum = false
+				break
+			}
+		}
+		if allNum {
+			out.Gen = strings.Join(parts[1:], ".")
+		} else {
+			out.Gen = strings.Join(parts[1:], "-")
+		}
+	}
+	out.Kind = ModelKindStandard
+	return true
 }
 
 func isDigitsOnly(s string) bool {
@@ -295,7 +307,7 @@ func (p ParsedModel) RatesPerMillion(normalizedFallbackTier string) (inPerM, cac
 		return 5.00, 0.50, 25.00
 	case p.Family == "sonnet" || p.Family == "orchestrator-sonnet":
 		return 3.00, 0.30, 15.00
-	case p.IsDeepClass():
+	case p.IsDeepClass() || (normalizedFallbackTier == "deep" && p.Kind == ModelKindOpaque):
 		return 1.25, 0.3125, 10.00
 	case p.Family == "neon" || p.Family == "orchestrator-neon":
 		return 0.50, 0.125, 3.00
@@ -307,12 +319,23 @@ func (p ParsedModel) RatesPerMillion(normalizedFallbackTier string) (inPerM, cac
 		strings.Contains(p.Normalized, "hydrogen") || strings.Contains(p.Normalized, "flash"):
 		return 0.30, 0.075, 2.50
 	case p.Kind == ModelKindStandard:
-		if normalizedFallbackTier == "deep" {
+		switch normalizedFallbackTier {
+		case "deep":
 			return 1.25, 0.3125, 10.00
+		case "quick":
+			return 0.10, 0.025, 0.40
+		default:
+			return 0.50, 0.125, 3.00
 		}
-		return 0.50, 0.125, 3.00
 	default:
-		return 0.30, 0.075, 2.50
+		switch normalizedFallbackTier {
+		case "deep":
+			return 1.25, 0.3125, 10.00
+		case "quick":
+			return 0.10, 0.025, 0.40
+		default:
+			return 0.30, 0.075, 2.50
+		}
 	}
 }
 

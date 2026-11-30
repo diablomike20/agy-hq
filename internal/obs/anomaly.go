@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
@@ -152,6 +153,7 @@ func EvaluateAnomaliesSince(vaultDir string, idx *ObsIndex, cfg BudgetConfig, no
 
 	var anomalies []TokenAnomaly
 	todayStr := now.Format("2006-01-02")
+	classifier := routing.NewTierClassifier(vaultDir)
 	var todayUncached, todayDeepUncached int64
 	ceilingStr := FormatTokensCompact(cfg.EffectiveContextCeiling())
 
@@ -211,7 +213,7 @@ func EvaluateAnomaliesSince(vaultDir string, idx *ObsIndex, cfg BudgetConfig, no
 			if t.HasWriteOrEdit {
 				hasAnyWriteEdit = true
 			}
-			tTier := turnModelTier(t, cm)
+			tTier := turnModelTier(t, cm, classifier)
 			if turnLocalDateStr(t, now.Location()) == todayStr {
 				todayUncached += t.UncachedTokens
 				if tTier == "deep" {
@@ -447,13 +449,14 @@ func init() {
 	kernel.RegisteredBudgetUsageProvider = CurrentDailyBudgetUsage
 }
 
-func sumTodayUncached(idx *ObsIndex, now time.Time) (todayUncached, todayDeepUncached int64) {
+func sumTodayUncached(vaultDir string, idx *ObsIndex, now time.Time) (todayUncached, todayDeepUncached int64) {
+	classifier := routing.NewTierClassifier(vaultDir)
 	todayStr := now.Format("2006-01-02")
 	for _, cm := range idx.Conversations {
 		for _, t := range cm.Turns {
 			if turnLocalDateStr(t, now.Location()) == todayStr {
 				todayUncached += t.UncachedTokens
-				if turnModelTier(t, cm) == "deep" {
+				if turnModelTier(t, cm, classifier) == "deep" {
 					todayDeepUncached += t.UncachedTokens
 				}
 			}
@@ -475,7 +478,7 @@ func CurrentDailyBudgetUsage(vaultDir string, now time.Time) (dailyPct, deepPct 
 	if err != nil || idx == nil {
 		return 0, 0, false
 	}
-	todayUncached, todayDeepUncached := sumTodayUncached(idx, now)
+	todayUncached, todayDeepUncached := sumTodayUncached(vaultDir, idx, now)
 	if cfg.DailyUncachedBudget > 0 {
 		dailyPct = float64(todayUncached) / float64(cfg.DailyUncachedBudget)
 	}
@@ -497,7 +500,7 @@ func SyncDailyBudgetCircuitBreaker(vaultDir string, now time.Time) (tripped bool
 	if err != nil || idx == nil {
 		return false, ""
 	}
-	todayUncached, todayDeepUncached := sumTodayUncached(idx, now)
+	todayUncached, todayDeepUncached := sumTodayUncached(vaultDir, idx, now)
 
 	if !cfg.TokenCircuitDisabled {
 		if cfg.DailyUncachedBudget > 0 && todayUncached >= cfg.DailyUncachedBudget {

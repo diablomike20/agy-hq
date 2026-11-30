@@ -190,7 +190,7 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 		return model, tier, parsed.SubagentAlias(tier)
 	}
 
-	isMultiDepthBase := model == "gemini-4-hydrogen" || model == "gemini-4-carbon" || model == "gemini-4-neon"
+	isMultiDepthBase := isKnownMultiDepthBaseStem(model)
 	switch model {
 	case "neon", "gemini-4-neon":
 		model = "gemini-4-neon"
@@ -231,10 +231,11 @@ func ResolveBuiltin(prompt, explicitModel, explicitDepth, explicitTier string) (
 		model = "claude-opus-5-5"
 		subagentModel = "pro"
 		isMultiDepthBase = true
-	case "gemini-4-argon", "claude-sonnet-5-5", "claude-opus-5-5", "gemini-3.8-flash":
-		isMultiDepthBase = true
 	}
 
+	if model == "auto" {
+		return model, tier, ParseModelID(model).SubagentAlias(tier)
+	}
 	if parsed := ParseModelID(model); parsed.Depth != "" {
 		if strings.TrimSpace(explicitTier) == "" && parsed.Family != "opus" && parsed.Family != "sonnet" {
 			tier = parsed.CanonicalTier()
@@ -343,19 +344,178 @@ func LoadVaultRouting(vaultDir string) (VaultRoutingConfig, bool) {
 	return cfg, len(cfg.Tiers) > 0 || cfg.FrontDeskModel != "" || cfg.FallbackOn429 != ""
 }
 
-// ApplyExplicitDepth replaces or appends `-<depth>` on standard multi-depth model IDs,
-// preserving `inherit` and composite router IDs verbatim.
-func ApplyExplicitDepth(modelID, explicitDepth string) string {
-	d := strings.ToLower(strings.TrimSpace(explicitDepth))
-	if d == "" || strings.EqualFold(strings.TrimSpace(modelID), "inherit") || ParseModelID(modelID).Kind == ModelKindComposite {
-		return modelID
-	}
-	for _, suf := range []string{"-low", "-medium", "-high", "-xhigh"} {
-		if strings.HasSuffix(modelID, suf) {
-			return strings.TrimSuffix(modelID, suf) + "-" + d
+var (
+	depthSuffixes   = []string{"-xhigh", "-high", "-medium", "-low", "-max"}
+	allLogicalTiers = []string{"quick", "routine", "standard", "heavy", "deep_routine", "deep"}
+)
+
+func stripKnownDepthSuffix(norm string) string {
+	for _, suf := range depthSuffixes {
+		if strings.HasSuffix(norm, suf) && len(norm) > len(suf) {
+			return norm[:len(norm)-len(suf)]
 		}
 	}
-	return modelID + "-" + d
+	return norm
+}
+
+func isKnownMultiDepthBaseStem(modelID string) bool {
+	switch strings.ToLower(strings.TrimSpace(modelID)) {
+	case "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon",
+		"gemini-3.8-flash", "claude-sonnet-5-5", "claude-opus-5-5":
+		return true
+	default:
+		return false
+	}
+}
+
+// ApplyExplicitDepth replaces `-<depth>` on depth-suffixed model IDs (including `-max`),
+// or appends `-<depth>` on known multi-depth base stems. Suffixless single-variant/alias
+// IDs (e.g. `auto`, `inherit`, `acme-flash-next`) and composite router IDs are preserved verbatim.
+func ApplyExplicitDepth(modelID, explicitDepth string) string {
+	d := strings.ToLower(strings.TrimSpace(explicitDepth))
+	trimmed := strings.TrimSpace(modelID)
+	if d == "" || trimmed == "" {
+		return modelID
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "inherit" || lower == "auto" || ParseModelID(trimmed).Kind == ModelKindComposite {
+		return modelID
+	}
+	for _, suf := range depthSuffixes {
+		if strings.HasSuffix(lower, suf) && len(trimmed) > len(suf) {
+			return trimmed[:len(trimmed)-len(suf)] + "-" + d
+		}
+	}
+	if isKnownMultiDepthBaseStem(lower) {
+		return trimmed + "-" + d
+	}
+	return modelID
+}
+
+// TierClassifier resolves canonical observability tiers ("quick", "standard", "deep")
+// using ParseModelID supplemented by effective Vault and opted-in trusted pack tier mappings.
+type TierClassifier struct {
+	exactExclusive map[string]string
+	stemExclusive  map[string]string
+}
+
+func newTierClassifierFromLoaded(vaultCfg VaultRoutingConfig, hasVaultCfg bool, packs []optedInPackRouting) *TierClassifier {
+	if !hasVaultCfg && len(packs) == 0 {
+		return nil
+	}
+	exactBuckets := make(map[string]map[string]bool)
+	stemBuckets := make(map[string]map[string]bool)
+
+	addVote := func(rawModel, bucket string) {
+		norm := ParseModelID(rawModel).Normalized
+		if norm == "" || norm == "auto" || norm == "inherit" {
+			return
+		}
+		if exactBuckets[norm] == nil {
+			exactBuckets[norm] = make(map[string]bool)
+		}
+		exactBuckets[norm][bucket] = true
+
+		if stem := stripKnownDepthSuffix(norm); stem != "" {
+			if stemBuckets[stem] == nil {
+				stemBuckets[stem] = make(map[string]bool)
+			}
+			stemBuckets[stem][bucket] = true
+		}
+	}
+
+	for _, logical := range allLogicalTiers {
+		packModel, _ := lookupPackRoutingModel(packs, logical)
+		effective := ""
+		if hasVaultCfg {
+			if target, ok := vaultCfg.Tiers[logical]; ok && strings.TrimSpace(target.Model) != "" {
+				rawV := strings.TrimSpace(target.Model)
+				if packModel == "" || rawV != builtinDefaultModelForLogical(logical) {
+					effective = rawV
+				}
+			}
+		}
+		if effective == "" && packModel != "" {
+			effective = packModel
+		}
+		if effective == "" {
+			effective = builtinDefaultModelForLogical(logical)
+		}
+		addVote(effective, canonicalBucketForLogical(logical))
+	}
+
+	tc := &TierClassifier{
+		exactExclusive: make(map[string]string),
+		stemExclusive:  make(map[string]string),
+	}
+	for m, buckets := range exactBuckets {
+		if len(buckets) == 1 {
+			for b := range buckets {
+				if b == "deep" || b == "quick" {
+					tc.exactExclusive[m] = b
+				}
+			}
+		}
+	}
+	for s, buckets := range stemBuckets {
+		if len(buckets) == 1 {
+			for b := range buckets {
+				if b == "deep" {
+					tc.stemExclusive[s] = b
+				}
+			}
+		}
+	}
+	return tc
+}
+
+// NewTierClassifier loads Vault and opted-in trusted pack routing tiers once for repeated
+// zero-I/O canonical tier lookups (e.g. across observability turns or catalog entries).
+func NewTierClassifier(vaultDir string) *TierClassifier {
+	if strings.TrimSpace(vaultDir) == "" {
+		return nil
+	}
+	vaultCfg, hasVaultCfg := LoadVaultRouting(vaultDir)
+	packs := loadOptedInPackRoutings(vaultDir)
+	return newTierClassifierFromLoaded(vaultCfg, hasVaultCfg, packs)
+}
+
+func (c *TierClassifier) configuredTier(modelID string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	norm := ParseModelID(modelID).Normalized
+	if norm == "" || norm == "auto" || norm == "inherit" {
+		return "", false
+	}
+	if b, ok := c.exactExclusive[norm]; ok {
+		return b, true
+	}
+	if stem := stripKnownDepthSuffix(norm); stem != "" {
+		if b, ok := c.stemExclusive[stem]; ok {
+			return b, true
+		}
+	}
+	return "", false
+}
+
+// CanonicalTier returns "quick", "standard", or "deep" for modelID, honoring intrinsic deep-class
+// models and exclusive Vault/pack tier mappings before falling back to ParseModelID.
+func (c *TierClassifier) CanonicalTier(modelID string) string {
+	parsed := ParseModelID(modelID)
+	if parsed.IsDeepClass() {
+		return "deep"
+	}
+	if tier, ok := c.configuredTier(modelID); ok {
+		return tier
+	}
+	return parsed.CanonicalTier()
+}
+
+// CanonicalTier resolves the canonical observability tier ("quick", "standard", or "deep")
+// for modelID using Vault and opted-in pack tier mappings alongside ParseModelID.
+func CanonicalTier(vaultDir, modelID string) string {
+	return NewTierClassifier(vaultDir).CanonicalTier(modelID)
 }
 
 // BuiltinDefaultModel returns the built-in default model ID for a logical tier or routing target.
@@ -479,14 +639,16 @@ func CustomFallbackCandidates(vaultDir, requestedModel string) []string {
 		return nil
 	}
 	vaultCfg, hasVaultCfg := LoadVaultRouting(vaultDir)
+	packs := loadOptedInPackRoutings(vaultDir)
 	reqNorm := strings.ToLower(strings.TrimSpace(requestedModel))
 
 	var tierOrder []string
 	parsedReq := ParseModelID(reqNorm)
+	reqTier := newTierClassifierFromLoaded(vaultCfg, hasVaultCfg, packs).CanonicalTier(reqNorm)
 	switch {
-	case parsedReq.IsDeepClass():
+	case reqTier == "deep":
 		tierOrder = []string{"deep", "deep_routine", "heavy", "standard", "routine", "quick"}
-	case parsedReq.IsQuickClass() || parsedReq.Family == "flash" || parsedReq.Family == "hydrogen":
+	case reqTier == "quick" || parsedReq.Family == "flash" || parsedReq.Family == "hydrogen":
 		tierOrder = []string{"quick", "routine", "standard"}
 	default:
 		tierOrder = []string{"heavy", "standard", "routine", "quick", "deep_routine"}
@@ -507,7 +669,6 @@ func CustomFallbackCandidates(vaultDir, requestedModel string) []string {
 		out = append(out, c)
 	}
 
-	packs := loadOptedInPackRoutings(vaultDir)
 	for _, t := range tierOrder {
 		packM, _ := lookupPackRoutingModel(packs, t)
 		if hasVaultCfg {
@@ -578,6 +739,14 @@ func Resolve(vaultDir string, req Request) Result {
 
 	if hasHint {
 		m, cTier, sub := ResolveBuiltin(req.Prompt, req.ExplicitModel, req.ExplicitDepth, req.ExplicitTier)
+		if strings.TrimSpace(req.ExplicitTier) == "" {
+			if tc := newTierClassifierFromLoaded(vaultCfg, hasVaultCfg, packs); tc != nil {
+				if vt, ok := tc.configuredTier(m); ok {
+					cTier = vt
+					sub = ParseModelID(m).SubagentAlias(vt)
+				}
+			}
+		}
 		return Result{
 			ModelID:       m,
 			CanonicalTier: cTier,

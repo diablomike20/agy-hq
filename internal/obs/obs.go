@@ -475,6 +475,8 @@ type obsMetaStamps struct {
 	fd           fileStatStamp
 	fdTranscript fileStatStamp
 	todayJournal fileStatStamp
+	configYAML   fileStatStamp
+	extensions   fileStatStamp
 }
 
 func currentObsMetaStamps(vaultDir, brainDir string) obsMetaStamps {
@@ -487,6 +489,8 @@ func currentObsMetaStamps(vaultDir, brainDir string) obsMetaStamps {
 		fd:           statFileStamp(filepath.Join(memDir, "front_desk.json")),
 		fdTranscript: fileStatStamp{size: fdSize, modNano: fdMod},
 		todayJournal: statFileStamp(filepath.Join(memDir, "journal", time.Now().Format("2006-01-02"))),
+		configYAML:   statFileStamp(filepath.Join(vaultDir, "config.yaml")),
+		extensions:   statFileStamp(filepath.Join(vaultDir, "extensions.json")),
 	}
 }
 
@@ -1022,15 +1026,15 @@ func turnModel(t TurnMetrics, cm ConversationMetrics) string {
 	return "unknown"
 }
 
-func turnModelTier(t TurnMetrics, cm ConversationMetrics) string {
+func turnModelTier(t TurnMetrics, cm ConversationMetrics, classifier *routing.TierClassifier) string {
+	if tm := strings.TrimSpace(t.Model); tm != "" && !strings.EqualFold(tm, "auto") && !strings.EqualFold(tm, "inherit") && !strings.EqualFold(tm, "unknown") {
+		return classifier.CanonicalTier(tm)
+	}
 	if t.ModelTier != "" {
 		return t.ModelTier
 	}
-	if t.Model != "" {
-		return routing.ParseModelID(t.Model).CanonicalTier()
-	}
-	if cm.Model != "" {
-		return routing.ParseModelID(cm.Model).CanonicalTier()
+	if cmM := strings.TrimSpace(cm.Model); cmM != "" && !strings.EqualFold(cmM, "auto") && !strings.EqualFold(cmM, "inherit") && !strings.EqualFold(cmM, "unknown") {
+		return classifier.CanonicalTier(cmM)
 	}
 	return normalizeTier(cm.Tier, "")
 }
@@ -1108,11 +1112,12 @@ func BuildSummaryReport(vaultDir, sinceFilter, groupBy string, now time.Time) (*
 		}
 	}
 
+	classifier := routing.NewTierClassifier(vaultDir)
 	convsSeen := make(map[string]bool)
 	for cid, cm := range idx.Conversations {
 		for _, t := range cm.Turns {
 			tModel := turnModel(t, cm)
-			tTier := turnModelTier(t, cm)
+			tTier := turnModelTier(t, cm, classifier)
 			if turnMatchesCutoff(t, todayCutoff) {
 				rep.TodayUncached += t.UncachedTokens
 				if tTier == "deep" {
@@ -1247,6 +1252,7 @@ func BuildTopReportWithOptions(vaultDir, sortBy, kindFilter string, treeMode, tu
 	}
 
 	if turnsMode {
+		classifier := routing.NewTierClassifier(vaultDir)
 		var turnItems []TopTurnItem
 		for _, cm := range idx.Conversations {
 			if !matchesKind(cm) {
@@ -1261,7 +1267,7 @@ func BuildTopReportWithOptions(vaultDir, sortBy, kindFilter string, treeMode, tu
 					TaskSlug:       cm.TaskSlug,
 					Title:          cm.Title,
 					Kind:           cm.Kind,
-					Tier:           turnModelTier(t, cm),
+					Tier:           turnModelTier(t, cm, classifier),
 					Model:          turnModel(t, cm),
 					Turn:           t,
 				})
@@ -1474,7 +1480,7 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 		}
 	}
 
-	populateDashboardWindows(&sum, idx, now)
+	populateDashboardWindows(vaultDir, &sum, idx, now)
 
 	if fd, ok := kernel.GetFrontDesk(vaultDir); ok && fd.ConversationID != "" {
 		sum.FrontDeskConvID = fd.ConversationID

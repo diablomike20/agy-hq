@@ -375,10 +375,11 @@ func (wa *windowAcc) finalize() WindowBreakdown {
 	return wb
 }
 
-func populateDashboardWindows(sum *DashboardSummary, idx *ObsIndex, now time.Time) {
+func populateDashboardWindows(vaultDir string, sum *DashboardSummary, idx *ObsIndex, now time.Time) {
 	if sum == nil || idx == nil {
 		return
 	}
+	classifier := routing.NewTierClassifier(vaultDir)
 	loc := now.Location()
 
 	// 1. Prepare 7-day DailyTrend, 24h HourlyTrend, TierBreakdown, and 4 window accumulators in one pass
@@ -442,7 +443,7 @@ func populateDashboardWindows(sum *DashboardSummary, idx *ObsIndex, now time.Tim
 
 		for _, t := range cm.Turns {
 			tModel := turnModel(t, cm)
-			tTier := turnModelTier(t, cm)
+			tTier := turnModelTier(t, cm, classifier)
 			tFam := routing.ParseModelID(tModel).UIFamily()
 
 			tb := tierBuckets[tTier]

@@ -794,3 +794,142 @@ func TestDay0ShorthandMatchNoCarbonUpwardLeakAndSubagent429Retry(t *testing.T) {
 		t.Fatalf("expected 2 StartCascade attempts ending on gemini-4-neon-medium (fallback), got len=%d out=%q", len(startModels), out)
 	}
 }
+
+func TestSelect429FallbackLadderHydrogenCatalogAndInheritSuffixless(t *testing.T) {
+	// 1. Empty vault: hydrogen/quick models return nil; standard/deep step down cleanly.
+	emptyVault := t.TempDir()
+	for _, m := range []string{"gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "acme-flash-next"} {
+		if got := select429FallbackLadder(emptyVault, m); len(got) != 0 {
+			t.Fatalf("empty vault select429FallbackLadder(%q) = %v, want nil", m, got)
+		}
+	}
+	if got := select429FallbackLadder(emptyVault, "gemini-4-carbon-high"); len(got) != 2 || got[0] != "gemini-4-neon-medium" || got[1] != "gemini-4-hydrogen-medium" {
+		t.Fatalf("empty vault deep ladder = %v, want [gemini-4-neon-medium gemini-4-hydrogen-medium]", got)
+	}
+
+	// 2. Configured cross-model/cross-family fallback_on_429 applies to hydrogen/flash-bucket models.
+	customVault := t.TempDir()
+	cfgCross := `routing:
+  fallback_on_429: acme-backup-v1
+  tiers:
+    quick: acme-lite-v1
+    routine: acme-flash-next
+    standard: auto
+    deep: acme-deep-v2-high
+`
+	if err := os.WriteFile(filepath.Join(customVault, "config.yaml"), []byte(cfgCross), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"acme-flash-next", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "acme-lite-v1"} {
+		got := select429FallbackLadder(customVault, m)
+		if len(got) != 1 || got[0] != "acme-backup-v1" {
+			t.Fatalf("select429FallbackLadder(%q) = %v, want [acme-backup-v1]", m, got)
+		}
+	}
+	// Never loop back onto the same model that already 429'd.
+	if got := select429FallbackLadder(customVault, "acme-backup-v1"); len(got) != 0 {
+		t.Fatalf("select429FallbackLadder(same fallback) = %v, want nil", got)
+	}
+	// Vault-classified custom deep model gets full deep -> standard -> fallback_on_429 ladder.
+	if got := select429FallbackLadder(customVault, "acme-deep-v2-high"); len(got) != 2 || got[0] != "auto" || got[1] != "acme-backup-v1" {
+		t.Fatalf("custom deep ladder = %v, want [auto acme-backup-v1]", got)
+	}
+
+	// 3. Configured fallback_on_429: gemini-4-hydrogen-medium allows cross-model acme-flash-next fallback,
+	//    dedups gemini-4-hydrogen-medium, and avoids low->medium step-up inside gemini-4-hydrogen.
+	flashVault := t.TempDir()
+	if err := os.WriteFile(filepath.Join(flashVault, "config.yaml"), []byte("routing:\n  fallback_on_429: gemini-4-hydrogen-medium\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := select429FallbackLadder(flashVault, "acme-flash-next"); len(got) != 1 || got[0] != "gemini-4-hydrogen-medium" {
+		t.Fatalf("acme-flash-next fallback ladder = %v, want [gemini-4-hydrogen-medium]", got)
+	}
+	if got := select429FallbackLadder(flashVault, "gemini-4-hydrogen-medium"); len(got) != 0 {
+		t.Fatalf("same-model hydrogen-medium fallback = %v, want nil", got)
+	}
+	if got := select429FallbackLadder(flashVault, "gemini-4-hydrogen-low"); len(got) != 0 {
+		t.Fatalf("hydrogen-low should not step up to default hydrogen-medium, got %v", got)
+	}
+
+	// 4. End-to-end SpawnSubagent 429 retry: acme-flash-next hits 429 -> succeeds on configured acme-backup-v1.
+	parentConv := "22222222-3333-4444-8555-666666666666"
+	childConv := "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+	var cascadeCalls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"clientModelConfigs": []map[string]interface{}{
+					{"modelId": "acme-flash-next", "modelOrAlias": map[string]interface{}{"model": "MODEL_ACME_FLASH_NEXT"}},
+					{"modelId": "acme-backup-v1", "modelOrAlias": map[string]interface{}{"model": "MODEL_ACME_BACKUP_V1"}},
+					{"modelId": "acme-deep-v2-high", "modelOrAlias": map[string]interface{}{"model": "MODEL_ACME_DEEP_HIGH"}},
+					{"modelId": "acme-lite-v1", "modelOrAlias": map[string]interface{}{"model": "MODEL_ACME_LITE_V1"}},
+					{"modelId": "opus-4-6-max", "modelOrAlias": map[string]interface{}{"model": "MODEL_OPUS_46_MAX"}},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/StartCascade":
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			raw, _ := json.Marshal(body)
+			s := string(raw)
+			cascadeCalls = append(cascadeCalls, s)
+			if strings.Contains(s, "MODEL_ACME_FLASH_NEXT") {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"code":"resource_exhausted","message":"429 Too Many Requests"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"cascadeId": childConv})
+		case "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{})
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("HQ_ALLOW_LIVE_LS_DISCOVERY", "1")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", srv.URL)
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-flash-429")
+	out, subErr := SpawnSubagent(customVault, parentConv, "[routine] agy-hq: Summarizer", "Summarize logs", "acme-flash-next", "", false)
+	if subErr != nil {
+		t.Fatalf("expected SpawnSubagent 429 retry from acme-flash-next -> acme-backup-v1, got err: %v", subErr)
+	}
+	if !strings.Contains(out, "acme-backup-v1 (fallback)") || len(cascadeCalls) != 2 {
+		t.Fatalf("expected 2 StartCascade attempts ending on acme-backup-v1 (fallback), got calls=%d out=%q", len(cascadeCalls), out)
+	}
+
+	// 5. ListCatalogModels classifies unprefixed opus-4-6-max as claude/deep and Vault-mapped custom models accurately.
+	catEntries, src, _ := ListCatalogModels(customVault)
+	if src != "live_ls" {
+		t.Fatalf("expected live_ls catalog source, got %q", src)
+	}
+	byID := make(map[string]CatalogModelEntry, len(catEntries))
+	for _, e := range catEntries {
+		byID[e.ModelID] = e
+	}
+	if e := byID["opus-4-6-max"]; e.Family != "claude" || e.Tier != "deep" {
+		t.Fatalf("expected opus-4-6-max -> claude/deep, got %+v", e)
+	}
+	if e := byID["acme-deep-v2-high"]; e.Tier != "deep" {
+		t.Fatalf("expected Vault-mapped acme-deep-v2-high -> deep, got %+v", e)
+	}
+	if e := byID["acme-lite-v1"]; e.Tier != "quick" {
+		t.Fatalf("expected Vault-mapped acme-lite-v1 -> quick, got %+v", e)
+	}
+
+	// 6. ResolveParentConversationModel preserves suffixless parent model and replaces -max cleanly.
+	jDir := filepath.Join(customVault, "memory", "journal", "2026-11-30")
+	if err := os.MkdirAll(jDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(jDir, parentConv+"-1.json"), []byte(`{"modelName":"acme-flash-next"}`), 0o600)
+	if got := ResolveParentConversationModel(customVault, parentConv, "medium"); got != "acme-flash-next" {
+		t.Fatalf("expected suffixless parent acme-flash-next preserved with --depth=medium, got %q", got)
+	}
+	_ = os.WriteFile(filepath.Join(jDir, parentConv+"-2.json"), []byte(`{"modelName":"opus-4-6-max"}`), 0o600)
+	if got := ResolveParentConversationModel(customVault, parentConv, "medium"); got != "opus-4-6-medium" {
+		t.Fatalf("expected opus-4-6-max parent with --depth=medium -> opus-4-6-medium, got %q", got)
+	}
+}

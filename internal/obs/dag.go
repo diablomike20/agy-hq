@@ -116,7 +116,7 @@ func collectKnownFrontDeskIDs(vaultDir string, idx *ObsIndex, taskByConv map[str
 	return knownFDs
 }
 
-func collectWinningSpawnEdges(vaultDir string, idx *ObsIndex, taskByConv map[string]kernel.ActiveTask) (parentIDs []string, edgeByChild map[string]SubagentSpawnEdge) {
+func collectWinningSpawnEdges(vaultDir string, idx *ObsIndex, taskByConv map[string]kernel.ActiveTask, classifier *routing.TierClassifier) (parentIDs []string, edgeByChild map[string]SubagentSpawnEdge) {
 	parentIDs = make([]string, 0, len(idx.Conversations))
 	for pid := range idx.Conversations {
 		parentIDs = append(parentIDs, pid)
@@ -166,7 +166,7 @@ func collectWinningSpawnEdges(vaultDir string, idx *ObsIndex, taskByConv map[str
 		if parentCM, ok := idx.Conversations[swarmParent]; ok && strings.TrimSpace(parentCM.Scope) != "" && parentCM.Scope != "general" {
 			parentScope = parentCM.Scope
 		}
-		tier := routing.ParseModelID(cm.Model).CanonicalTier()
+		tier := classifier.CanonicalTier(cm.Model)
 		edgeByChild[normChild] = SubagentSpawnEdge{
 			ChildConversationID:  normChild,
 			ParentConversationID: swarmParent,
@@ -241,9 +241,10 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 		}
 	}
 
+	classifier := routing.NewTierClassifier(vaultDir)
 	knownFDs := collectKnownFrontDeskIDs(vaultDir, idx, taskByConv)
 	nestedParents := kernel.LoadNestedConversationParents(vaultDir)
-	parentIDs, edgeByChild := collectWinningSpawnEdges(vaultDir, idx, taskByConv)
+	parentIDs, edgeByChild := collectWinningSpawnEdges(vaultDir, idx, taskByConv, classifier)
 
 	// 2. Enrich each conversation's metadata (Ground-truth SpawnEdge > Journal > tasks.json > transcript fallback)
 	for _, cid := range parentIDs {
@@ -276,7 +277,7 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 				cm.Model = routing.BuiltinDefaultModel("routine")
 				cm.ModelSource = "fallback"
 			}
-			cm.Tier = routing.ParseModelID(cm.Model).CanonicalTier()
+			cm.Tier = classifier.CanonicalTier(cm.Model)
 			cm.Status = "active"
 		} else {
 			if t, ok := taskByConv[cid]; ok {
@@ -407,13 +408,13 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 		} else if cm.ModelSource == "" {
 			cm.ModelSource = "journal"
 		}
-		cm.Tier = routing.ParseModelID(cm.Model).CanonicalTier()
+		cm.Tier = classifier.CanonicalTier(cm.Model)
 
 		// Recompute per-turn model, cost, and cache savings on a cloned Turns slice if changed
 		turnsChanged := false
 		for ti := range cm.Turns {
 			tModel := resolveTurnModelFromSpans(cm.Turns[ti], cm.JournalSpans, cm.Model)
-			tTier := routing.ParseModelID(tModel).CanonicalTier()
+			tTier := classifier.CanonicalTier(tModel)
 			q, c, s := ComputeQuotaCostAndSavings(cm.Turns[ti].InputTokens, cm.Turns[ti].CacheReadTokens, cm.Turns[ti].OutputTokens, tModel, tTier)
 			if cm.Turns[ti].Model != tModel || cm.Turns[ti].ModelTier != tTier ||
 				!floatApproxEqual(cm.Turns[ti].QuotaUnits, q) ||
@@ -563,7 +564,7 @@ func ReconcileSubagentAttribution(vaultDir string) (int, error) {
 		}
 	}
 
-	parentIDs, edgeByChild := collectWinningSpawnEdges(vaultDir, idx, nil)
+	parentIDs, edgeByChild := collectWinningSpawnEdges(vaultDir, idx, nil, routing.NewTierClassifier(vaultDir))
 	if len(edgeByChild) == 0 {
 		return 0, nil
 	}
