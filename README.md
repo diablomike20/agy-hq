@@ -24,6 +24,12 @@
   <a href="docs/README.md">Documentation Hub</a>
 </p>
 
+<p align="center">
+  <img src="assets/screenshots/hq-console-demo.png" width="880" alt="agy-hq Console running with synthetic --demo data showing 1-tap SHA-256 approval, active work, and memory tabs" />
+  <br />
+  <sub><em>The 0-token HQ Console (<code>hq webui</code> / Antigravity Sidecar) running on synthetic <code>--demo</code> data—1-tap SHA-256 approvals, active worktrees, living memory, and token telemetry.</em></sub>
+</p>
+
 ---
 
 ## How `agy-hq` Works
