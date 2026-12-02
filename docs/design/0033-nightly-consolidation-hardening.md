@@ -9,7 +9,16 @@
 
 ## 1. One-Page Summary
 
-On `2026-12-02` one nightly `sleep-consolidate` event became four overlapping `[Auto]` workers. Three waited more than eight hours on a host approval prompt, then woke together and wrote to the Vault from stale plans. [Research 28](../research/28_nightly_consolidation_cascade_and_auto_sandbox_lease_audit.md) traces this to seven defects. This RFC fixes them with four small pillars, each of which reuses a mechanism the kernel already has.
+On `2026-12-02` one nightly `sleep-consolidate` event became four overlapping `[Auto]` workers. Three waited more than eight hours on a host approval prompt, then woke together and wrote to the Vault from stale plans.
+
+**Root-cause chain ([Research 28](../research/28_nightly_consolidation_cascade_and_auto_sandbox_lease_audit.md) §3):**
+
+1. **Sandbox hides sibling transcripts:** The kernel places `[Auto]` workers in the host `default_sandbox` preset (`events_dispatch.go`, `authz.BuildUnattendedAuto`), which hides other conversations' brain directories, so `hq memory verify-transcript` fails with `ENOENT`.
+2. **Compound `BypassSandbox` call blocks on a human:** Because `verify-transcript` dumps whole conversations (`~160 KB`), workers pipe or loop it (`bash -c` / `| jq`) and set `BypassSandbox: true`. `PreToolUse` (`pre_tool.go:511-520`) ignores `BypassSandbox` and emits `auto_approve` only for a single unpiped `hq` command (`isSingleHQCommand`), so compound calls fall through to plain `allow` and pause on an interactive host approval prompt.
+3. **Timer-only lease reaping spawns unfenced duplicates:** Leases (`DefaultLeaseTTL = 15m`) renew only on `PreToolUse` tool calls. A prompt-blocked worker makes none, so the reaper re-queues the event every `~15m` and spawns a new worker without revoking the old one (attempts 1–3 stalled; attempt 4 only finished because it piped without `BypassSandbox`, silently skipping verification).
+4. **No single-committer guard on wake-up:** When the pending prompts were cleared ~8.5–9 hours later, attempts 1–3 resumed with full `[Auto]` write rights and concurrently mutated `MEMORY.md`, `facts.jsonl`, outbox, and Vault git.
+
+The audit also surfaced three related defects — `hq memory commit` advances `dream_cursor.json` for *any* caller (so the Morning Brief skips ~8h of journals daily), `hq rsi mine` degrades silently inside the sandbox, and `triggers.yaml` is outside the `[Auto]` self-tamper guard. This RFC fixes all seven with four small pillars, each reusing a mechanism the kernel already has.
 
 | # | Problem today | What RFC-0033 proposes | LLM tokens |
 |---|---|---|---|
