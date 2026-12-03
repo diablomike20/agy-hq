@@ -450,3 +450,27 @@
 ## CUJ-55: Gated Front Desk `CompactThenContinue` for Morning Brief & Post-Compaction Priority Reload ([RFC-0017c §3.3](../design/0017c-lease-based-morning-brief-and-extensions.md))
 1. **Opt-In Dual-Condition Gate (`hq triggers fire core/morning-brief --scheduled`, `hq obs budget`):** `morning-brief` (`mode: front_desk_cron`, `compact_before_run: true`) skips compaction when Front Desk context is below `autoCompactContextTokens` (`warnContextTokens` = `120k`) or when uncompacted planner activity after the latest `DONE` `CHECKPOINT` is below `2` (`PlannerResponsesSinceCheckpoint < 2`, ignoring incomplete `RUNNING`/`ERROR` checkpoints), and triggers `CompactThenContinue` (`Connect-Protocol-Version: 1`, `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE`, omitted `cascadeConfig`, `slashCommand: {name: "compact", type: "SLASH_COMMAND_TYPE_SYSTEM"}` + prompt) only when both conditions hold.
 2. **Safe Fallbacks, Non-Opt-In Isolation & Priority Reload (`hq brief collect`):** Falls back cleanly to plain `SendUserCascadeMessage` if the Language Server rejects `slashCommand` and to plain prompt text if falling back to `agentapi`, never compacts regular alerts or timers, and reloads bounded `active_priorities` (`MEMORY.md`) directly inside `hq brief collect --json` even though `SessionStart` does not re-run after `/compact`.
+
+---
+
+## CUJ-56: Unattended No-Prompt Invariant (`NI-5`), `strict_hq_only` & `triggers.yaml` Self-Tamper Guard ([RFC-0033](../design/0033-nightly-consolidation-hardening.md))
+1. **Cross-Profile `BypassSandbox` Denial (`TestCUJ56_UnattendedNoPromptBypassSandboxMatrix`, `hq hook pre-tool`):** Denies any tool call carrying truthy `BypassSandbox` (including nested/stringified variants) across all non-interactive profiles (`unattended_auto`, `classifier`, `quarantined_reader`, `scoped_delegate`, and subagents descended from `[Auto]`/`tainted` ancestors) for single and compound commands alike, while leaving interactive owner tasks unchanged.
+2. **`sleep-consolidate` `strict_hq_only`, Identity Pinning & Schedule Integrity:** Restricts `[Auto]` `sleep-consolidate` `run_command` calls to single unpiped `hq` verbs with pinned `ANTIGRAVITY_CONVERSATION_ID`, blocks `hq adopt` self-promotion, enforces case-insensitive UUID fencing, and blocks `[Auto]`/`tainted` writes to `<vault>/triggers.yaml` (`RC-7`).
+
+---
+
+## CUJ-57: Nightly Cascade Replay, Lease Fencing Before Respawn & Single-Committer Enforcement ([RFC-0033](../design/0033-nightly-consolidation-hardening.md))
+1. **Fence-Before-Respawn & CLI-Wide Fail-Closed Gate (`TestCUJ57_NightlyCascadeReplayFencingAndSingleCommitter`, `DispatchPendingEvents`, `hq hook pre-tool`):** Fences expired/reaped `[Auto]` attempts and their child subagents (`fail_closed:superseded:<reason>`) strictly before leasing a replacement, blocking every post-wake `hq` CLI verb and `PreToolUse` write from superseded workers while keeping `[HQ] Front Desk` unrestricted even after archived `SessionID` events.
+2. **Single Consolidation Commit & Bounded Retries (`max_attempts: 2`):** Restricts `hq memory dream begin` to `sleep-consolidate` attempts (ignoring `--conv` spoofing and non-holder subagents), ensures only the active dream-run holder (`W2`) commits and advances `dream_cursor.json`, and drops + fences attempts after exhausting `max_attempts: 2`.
+
+---
+
+## CUJ-58: In-Process Dream Packet, Bounded `verify-transcript` & `SANDBOX_DEGRADED` Telemetry ([RFC-0033](../design/0033-nightly-consolidation-hardening.md))
+1. **Per-Event Dream Packet & Holder-Scoped Verification (`TestCUJ58_DreamPacketStagingBoundedVerifyAndSandboxDegraded`, `hq memory dream-stage`, `hq memory verify-transcript`):** Stages bounded, scrubbed delta digests (`<= 16 KB`/digest, `<= 128 KB`/packet) while excluding tainted and ephemeral conversations up front, serves unpiped `[Auto]` holder `verify-transcript` reads strictly `<= 8 KB` JSON (`"source": "staged"`, denying `--full`, raw paths, and non-holders), and exits `3` (`VERIFY_UNAVAILABLE`) when unavailable.
+2. **Loud Sandbox Degradation & In-Process Pre-Stage Fallback (`hq rsi mine`, `RegisteredDreamPrestage`):** Reports `degraded: true` and `SANDBOX_DEGRADED` when transcripts are unreadable from a sandboxed session, and degrades cleanly to `packet_status=unavailable` + `brief_rollup` health note (`IncidentKey: eventID`) when in-process pre-staging fails.
+
+---
+
+## CUJ-59: Dream Cursor Protection, Compare-and-Set Commit, Silent Delivery Ceiling & Two-Layer Trigger Display ([RFC-0033](../design/0033-nightly-consolidation-hardening.md))
+1. **Cursor Ownership & CAS Commit (`TestCUJ59_DreamCursorProtectionCASAndSilentDeliveryCeiling`, `hq memory dream begin`, `hq memory commit`):** Keeps non-holder commits (e.g. Morning Brief) from moving `dream_cursor.json`, rejects stale holder commits with exit `5` (`DREAM_STALE_PLAN`) and zero git commit, and advances `dream_cursor.json` strictly to `planGeneratedAt` on fresh holder commit.
+2. **Go-Enforced Silent Delivery Ceiling & Two-Layer Trigger Overrides (`hq outbox add`, `hq events`, `hq timers`, `hq triggers list`):** Clamps `outbox add` calls from `delivery=silent_ledger` `[Auto]` workers (including post-`Stop` and child subagents) to `silent_ledger` (`--critical` to `brief_rollup`) with `downgradedBy: "silent_delivery_ceiling"`, blocks `[Auto]` `events drop` / cross-session `events enqueue` / `timers set`, and displays `(override; declared: disabled|enabled)` in `hq triggers list`.

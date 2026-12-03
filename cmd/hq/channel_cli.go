@@ -14,6 +14,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/channels"
 	"github.com/zjshen14/agy-hq/internal/events"
 	"github.com/zjshen14/agy-hq/internal/extension"
+	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/webui"
 )
@@ -102,6 +103,11 @@ func runChannelCLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "test":
+		denyIfCallerTainted(vaultDir, "channel test")
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintln(os.Stderr, "hq channel test denied: autonomous [Auto] workers cannot send live external bridge pings")
+			os.Exit(1)
+		}
 		pos, fl := splitPositionalAndFlags(rest)
 		fs := flag.NewFlagSet("channel test", flag.ExitOnError)
 		asJSON := fs.Bool("json", false, "Output JSON")

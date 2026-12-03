@@ -143,7 +143,7 @@ type Event struct {
 - **Deterministic Completion & Crash Reaper:**
   - `HandlePreToolUse` extends `LeaseExpiresAt` (`+15m`) for any active lease bound to `conversation_id`.
   - `HandleStop` (`internal/hooks/hooks.go`) marks all `StatusLeased` events with `LeaseConvID == conversation_id` as `StatusDone` (`0` tokens).
-  - If an agent process crashes without firing `Stop` and `now > LeaseExpiresAt`, the reaper resets the event to `StatusPending` with exponential backoff (`30s`, `2m`, `10m`, up to `MaxAttempts = 5`, after which it transitions to `StatusDropped` and logs an `outbox` `brief_rollup` diagnostic).
+  - If an agent process crashes without firing `Stop` and `now > LeaseExpiresAt`, the reaper resets the event to `StatusPending` with exponential backoff (`5s`, `30s`, `2m`, `10m`, up to `MaxAttempts = 5`, after which it transitions to `StatusDropped` and logs an `outbox` `brief_rollup` diagnostic).
 
 #### D. CLI & Authenticated Loopback Ingress
 - **CLI:** `hq events enqueue --source=<src> --scope=<key> [--session=<convId>] [--dedup=<key>] --title="..." --prompt="..."`, `hq events list [--status=pending|leased]`, `hq events retry <id>`, `hq events drop <id>`.

@@ -389,6 +389,14 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 				clearCompactionNudgeMarkers(vaultDir, payload.ConversationID)
 				obs.InvalidateSummaryCache(vaultDir)
 			}
+			silentDeliveryWorker := false
+			if !isFrontDesk && kernel.IsAutoAttempt(vaultDir, payload.ConversationID) {
+				if _, isSilent := kernel.HasSilentDeliveryAutoAttempt(vaultDir, payload.ConversationID); isSilent {
+					silentDeliveryWorker = true
+				} else if dr, ok := vault.LoadDreamRun(vaultDir); ok && strings.EqualFold(strings.TrimSpace(dr.HolderConvID), payload.ConversationID) {
+					silentDeliveryWorker = true
+				}
+			}
 
 			if !awaitingBackgroundTurn && !attemptSuperseded {
 				_, _ = kernel.CompleteConversationEvents(vaultDir, payload.ConversationID, time.Now())
@@ -401,7 +409,11 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 				replyText = strings.TrimSpace(tm.CurrentTurnFullResponse)
 			}
 			if replyText != "" {
-				if enqCount, _ := channels.EnqueueTurnReplyIfCorrelated(vaultDir, payload.ConversationID, execNum, replyText, tm.CurrentTurnStartedAt, time.Now()); enqCount > 0 {
+				if silentDeliveryWorker {
+					// RFC-0033 §3.5: silent-delivery workers keep replies in the ledger only
+					// and record a measurable silentViolations count on the dream run.
+					_ = vault.RecordDreamSilentViolation(vaultDir, payload.ConversationID)
+				} else if enqCount, _ := channels.EnqueueTurnReplyIfCorrelated(vaultDir, payload.ConversationID, execNum, replyText, tm.CurrentTurnStartedAt, time.Now()); enqCount > 0 {
 					channels.BestEffortFlushLoopback(vaultDir, 150*time.Millisecond)
 				}
 			}

@@ -86,7 +86,7 @@ This file is the **single source of truth** for tracking what is done, what is i
 
 ### M3: Production Integrations, Platform Extensibility, Security Lattice & Proactive v3
 *Goal: Scale `agy-hq` with hybrid Google Chat transport, tiered task board management, embedded sidecar console, recursive self-improvement, CI defense-in-depth, global plugin packaging, modular connectors/bridges/workspaces, Memory v2, unified `authz` & scoped delegates, and Muse proactive actions.*
-- **Specs:** [RFC-0008](design/0008-gchat-integration.md)–[RFC-0032](design/0032-neon-orchestrator-mode.md) (`RFC-0020` superseded by `RFC-0027`)
+- **Specs:** [RFC-0008](design/0008-gchat-integration.md)–[RFC-0033](design/0033-nightly-consolidation-hardening.md) (`RFC-0020` superseded by `RFC-0027`)
 
 - [x] **M3.1 (Decoupled Google Chat Integration — RFC-0008):**
   - Hybrid transport in `internal/gchat/`: Workspace OAuth REST API v1 + personal `@gmail.com` `--headless=new` Chrome CDP WebSocket transport (`127.0.0.1:9222`) with network jail and isolated profile in `local/private/gchat/chrome-profile`.
@@ -154,6 +154,8 @@ This file is the **single source of truth** for tracking what is done, what is i
   - Travel-aware `hq tz` (`CRON_TZ=ACTIVE` + `quiet_hours.follow_active_tz`), SSRF-firewalled `internal/monitors/` (`hq monitor`, `hq goals watch`), Phase B `Verify-Before-Interrupt` connector corroboration & late-arrival auto-reconciliation, and 1-step `hq goals update-leg` / `hq space note` family intake.
 - [x] **M3.25 (Model-Agnostic Multi-Agent Routing & Round-4 Compaction — RFC-0032, `CUJ-54`):**
   - Unified `routing.ParseModelID`, `hq models [list|pin|unpin]`, streamlined `heavy` coordinator tier, `0`-hook `/swarm` lineage, `--model=inherit`, `80%/95%` `StepDown` + `60%` context watermark guards, and Round-4 codebase compaction across `56` `TestCUJ*` tests (`CUJs 1–54`).
+- [x] **M3.26 (Nightly Consolidation Hardening & `[Auto]` Sandbox/Lease Safety — RFC-0033, `CUJ-56`–`CUJ-59`):**
+  - Unattended No-Prompt invariant (`NI-5` denying `BypassSandbox` across all non-interactive profiles) + `strict_hq_only` on `[Auto]` `sleep-consolidate`, pre-spawn fence-before-respawn (`NI-6`, `fail_closed:superseded:*`, recursive child fencing, hard `max_runtime` reaping, CLI-wide fail-closed gate), single-committer `DreamRun` + CAS `hq memory commit` (`planGeneratedAt` cursor), in-process `RegisteredDreamPrestage` Dream Packet + unified bounded `verify-transcript` + `SANDBOX_DEGRADED` telemetry, silent delivery ceiling + nightly health line + `hq triggers` two-layer display, and schema `v13` migration (`61` `TestCUJ*` tests across `CUJs 1–59`).
 
 ---
 

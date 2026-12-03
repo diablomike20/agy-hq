@@ -114,6 +114,16 @@ func runOutboxCLI(vaultDir string, args []string) {
 				HoldWindow:     outbox.DefaultCorroborationHoldWindow.String(),
 			}
 		}
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" {
+			if evID, isSilent := kernel.HasSilentDeliveryAutoAttempt(vaultDir, callerConv); isSilent {
+				if evID == "sleep-consolidate" {
+					if dr, ok := vault.LoadDreamRun(vaultDir); ok && strings.TrimSpace(dr.EventID) != "" {
+						evID = strings.TrimSpace(dr.EventID)
+					}
+				}
+				outbox.ApplySilentDeliveryCeiling(&obItem, "silent_ledger", evID)
+			}
+		}
 		item, cooledDown, err := outbox.Add(vaultDir, obItem, now)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq outbox add failed: %v\n", err)
@@ -262,6 +272,11 @@ func runIdeasCLI(vaultDir string, args []string) {
 		}
 		var spawnOut string
 		if *spawn {
+			denyIfCallerTainted(vaultDir, "ideas promote --spawn")
+			if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+				fmt.Fprintln(os.Stderr, "hq ideas promote --spawn denied: autonomous [Auto] workers cannot spawn interactive task conversations")
+				os.Exit(1)
+			}
 			slug := item.SuggestedSlug
 			if slug == "" {
 				slug = item.Scope + "-" + strings.ToLower(item.ID)
@@ -850,6 +865,16 @@ func runEventsCLI(vaultDir string, args []string) {
 			fmt.Fprintln(os.Stderr, "usage: hq events enqueue --title=\"...\" --prompt=\"...\" [--scope=...] [--session=...] [--skill=...] [--dedup=...]")
 			os.Exit(1)
 		}
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			if _, isSilent := kernel.HasSilentDeliveryAutoAttempt(vaultDir, callerConv); isSilent {
+				fmt.Fprintln(os.Stderr, "hq events enqueue denied: silent-delivery [Auto] worker cannot enqueue background events")
+				os.Exit(1)
+			}
+			if targetSess := strings.TrimSpace(*session); targetSess != "" && !strings.EqualFold(targetSess, callerConv) {
+				fmt.Fprintf(os.Stderr, "hq events enqueue denied: [Auto] worker %s cannot target another conversation %s\n", callerConv, targetSess)
+				os.Exit(1)
+			}
+		}
 		now := parseOptionalNowFlag(*nowStr)
 		ev, deduped, err := events.Enqueue(vaultDir, events.Event{
 			Source:      *source,
@@ -939,6 +964,10 @@ func runEventsCLI(vaultDir string, args []string) {
 
 	case "drop":
 		denyIfCallerTainted(vaultDir, "events drop")
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintf(os.Stderr, "hq events drop denied: [Auto] worker %s cannot drop durable inbox events\n", callerConv)
+			os.Exit(1)
+		}
 		id, flagArgs := splitFirstPositionalAndFlags(rest)
 		fs := flag.NewFlagSet("events drop", flag.ExitOnError)
 		reason := fs.String("reason", "Dropped via CLI", "Drop reason")
@@ -1092,8 +1121,22 @@ func runTimersCLI(vaultDir string, args []string) {
 				CreatedByConvID: taintRec.ConvID,
 			}, now)
 		} else if strings.ToLower(strings.TrimSpace(*kind)) == string(timers.TimerSchedule) {
+			if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+				fmt.Fprintf(os.Stderr, "hq timers set denied: [Auto] worker %s cannot upsert cron schedules\n", callerConv)
+				os.Exit(1)
+			}
 			tm, err = timers.UpsertSchedule(vaultDir, *id, *cronExpr, *scope, *skill, *model, *title, *prompt, now)
 		} else {
+			if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+				if _, isSilent := kernel.HasSilentDeliveryAutoAttempt(vaultDir, callerConv); isSilent {
+					fmt.Fprintln(os.Stderr, "hq timers set denied: silent-delivery [Auto] worker cannot arm follow-up timers")
+					os.Exit(1)
+				}
+				if targetSess := strings.TrimSpace(*session); targetSess != "" && !strings.EqualFold(targetSess, callerConv) {
+					fmt.Fprintf(os.Stderr, "hq timers set denied: [Auto] worker %s cannot target another conversation %s\n", callerConv, targetSess)
+					os.Exit(1)
+				}
+			}
 			var dur time.Duration
 			if strings.TrimSpace(*inDur) != "" {
 				dur, err = time.ParseDuration(strings.TrimSpace(*inDur))
@@ -1413,6 +1456,14 @@ func runTriggersCLI(vaultDir string, args []string) {
 				if !s.IsEnabled() {
 					state = "PAUSED"
 				}
+				label := s.FQID()
+				if s.HasScheduleOverride && s.DeclaredEnabled != nil && *s.DeclaredEnabled != s.IsEnabled() {
+					declLabel := "enabled"
+					if !*s.DeclaredEnabled {
+						declLabel = "disabled"
+					}
+					label += fmt.Sprintf(" (override; declared: %s)", declLabel)
+				}
 				tier := s.Tier
 				if tier == "" {
 					tier = "-"
@@ -1422,7 +1473,7 @@ func runTriggersCLI(vaultDir string, args []string) {
 					src = "core"
 				}
 				fmt.Printf("- [%s] %-24s  mode=%-17s  tier=%-12s  cron=%q  source=%s\n",
-					state, s.FQID(), s.EffectiveMode(), tier, s.Cron, src)
+					state, label, s.EffectiveMode(), tier, s.Cron, src)
 			}
 		}
 		if fd, ok := kernel.GetFrontDesk(vaultDir); ok && len(fd.AdHocCrons) > 0 {
@@ -1442,6 +1493,11 @@ func runTriggersCLI(vaultDir string, args []string) {
 		}
 
 	case "pause", "resume":
+		denyIfCallerTainted(vaultDir, "triggers "+sub)
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintf(os.Stderr, "hq triggers %s denied: autonomous [Auto] workers cannot mutate schedule state\n", sub)
+			os.Exit(1)
+		}
 		targetID, flagArgs := splitFirstPositionalAndFlags(rest)
 		fs := flag.NewFlagSet("triggers "+sub, flag.ExitOnError)
 		reason := fs.String("reason", "", "Optional pause reason")
@@ -1484,6 +1540,11 @@ func runTriggersCLI(vaultDir string, args []string) {
 		}
 
 	case "fire":
+		denyIfCallerTainted(vaultDir, "triggers fire")
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintln(os.Stderr, "hq triggers fire denied: autonomous [Auto] workers cannot manually trigger schedules")
+			os.Exit(1)
+		}
 		targetID, flagArgs := splitFirstPositionalAndFlags(rest)
 		fs := flag.NewFlagSet("triggers fire", flag.ExitOnError)
 		bypassPrecheck := fs.Bool("bypass-precheck", false, "Bypass 0-token precheck and enqueue immediately")
@@ -1533,6 +1594,11 @@ func runTriggersCLI(vaultDir string, args []string) {
 		}
 
 	case "remove", "delete", "dismiss":
+		denyIfCallerTainted(vaultDir, "triggers "+sub)
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintf(os.Stderr, "hq triggers %s denied: autonomous [Auto] workers cannot modify Front Desk triggers\n", sub)
+			os.Exit(1)
+		}
 		var ids []string
 		var flagArgs []string
 		for _, a := range rest {

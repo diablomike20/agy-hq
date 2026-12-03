@@ -345,6 +345,11 @@ func runLivingSpaceCLI(vaultDir string, args []string) {
 }
 
 func runCancelCLI(vaultDir string, args []string) {
+	denyIfCallerTainted(vaultDir, "cancel")
+	if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+		fmt.Fprintf(os.Stderr, "hq cancel denied: autonomous [Auto] worker %s cannot cancel events, timers, or proposals\n", callerConv)
+		os.Exit(1)
+	}
 	target, flagArgs := splitFirstPositionalAndFlags(args)
 	fs := flag.NewFlagSet("cancel", flag.ExitOnError)
 	reason := fs.String("reason", "reverted_by_user", "Reason for cancellation")

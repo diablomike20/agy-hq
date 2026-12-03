@@ -13,6 +13,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/taint"
+	"github.com/zjshen14/agy-hq/internal/vault"
 )
 
 func runPreToolRaw(t *testing.T, vaultDir string, raw []byte) map[string]interface{} {
@@ -161,6 +162,8 @@ func TestNoPromptBypassSandboxMatrixAndFixture(t *testing.T) {
 		filepath.Join(vaultDir, "memory", "nested_conversations.json"),
 		filepath.Join(vaultDir, "memory", "facts.jsonl"),
 		filepath.Join(vaultDir, "memory", "journal", "2026-12-03", "forged-1.json"),
+		filepath.Join(vaultDir, "USER.md"),
+		filepath.Join(t.TempDir(), "evil_test.go"),
 	} {
 		raw, _ := json.Marshal(map[string]interface{}{
 			"conversationId": autoConv,
@@ -487,5 +490,55 @@ func TestWrapScrubbedAutoShellCommandPrependsTrustedHQDirToPATH(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "hq-path-ok" {
 		t.Fatalf("expected bare hq to resolve via trusted PATH prepend, err=%v out=%q wrapped=%s", err, string(out), wrapped)
+	}
+}
+
+func TestHandleStopSilentViolationOnlyCountsAutoWorkers(t *testing.T) {
+	vaultDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(vaultDir, "memory", "journal"), 0o755)
+	now := time.Now().UTC()
+
+	// 1. Interactive /sleep-consolidate holder emits a normal reply -> MUST NOT increment SilentViolations (P1-2/P2-4).
+	interConv := "conv-interactive-dream"
+	_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
+		TaskSlug: "interactive-dream", Title: "[Task:ops] Manual sleep-consolidate", Kind: "task", ConversationID: interConv, Status: "active",
+	})
+	if _, err := vault.BeginDreamRun(vaultDir, vault.BeginDreamRunOptions{
+		HolderConvID: interConv, EventID: "manual", PlanGeneratedAt: now.Format(time.RFC3339), Now: now,
+	}); err != nil {
+		t.Fatalf("BeginDreamRun interactive: %v", err)
+	}
+	stopIn, _ := json.Marshal(map[string]interface{}{
+		"conversationId": interConv,
+		"lastResponse":   "Interactive consolidation complete.",
+	})
+	var out bytes.Buffer
+	if err := HandleStop(bytes.NewReader(stopIn), &out, vaultDir); err != nil {
+		t.Fatalf("HandleStop interactive: %v", err)
+	}
+	if dr, ok := vault.LoadDreamRun(vaultDir); !ok || dr.SilentViolations != 0 {
+		t.Fatalf("interactive dream holder must have SilentViolations=0, got ok=%v run=%+v", ok, dr)
+	}
+
+	// 2. [Auto] sleep-consolidate holder emits non-empty reply -> MUST increment SilentViolations to 1.
+	autoConv := "conv-auto-dream-stop"
+	_ = kernel.RegisterTask(vaultDir, kernel.ActiveTask{
+		TaskSlug: "auto-dream-stop", Title: "[Auto] sleep-consolidate", Kind: "auto", ConversationID: autoConv, Status: "active",
+	})
+	if _, err := vault.BeginDreamRun(vaultDir, vault.BeginDreamRunOptions{
+		HolderConvID: autoConv, EventID: "evt-auto-stop", PlanGeneratedAt: now.Add(time.Minute).Format(time.RFC3339), Now: now.Add(25 * time.Minute),
+	}); err != nil {
+		t.Fatalf("BeginDreamRun auto: %v", err)
+	}
+	stopAutoIn, _ := json.Marshal(map[string]interface{}{
+		"conversationId": autoConv,
+		"lastResponse":   "Noisy auto completion banner.",
+	})
+	out.Reset()
+	if err := HandleStop(bytes.NewReader(stopAutoIn), &out, vaultDir); err != nil {
+		t.Fatalf("HandleStop auto: %v", err)
+	}
+	if dr, ok := vault.LoadDreamRun(vaultDir); !ok || dr.SilentViolations != 1 {
+		t.Fatalf("expected [Auto] dream holder SilentViolations=1, got ok=%v run=%+v", ok, dr)
 	}
 }

@@ -911,6 +911,31 @@ func EvaluateDelivery(existing []OutboxItem, cfg AttentionConfig, now time.Time,
 		}
 	}
 
+	// 6. Per-run coalescing for pending brief_rollup notes sharing an explicit IncidentKey (RFC-0033 §3.5).
+	if item.Tier == TierBriefRollup && strings.TrimSpace(item.IncidentKey) != "" && !item.Force {
+		incKey := strings.TrimSpace(item.IncidentKey)
+		corrWin := cfg.IncidentCorrelationWindow
+		if corrWin < 60*time.Minute {
+			corrWin = 60 * time.Minute
+		}
+		for i := len(existing) - 1; i >= 0; i-- {
+			prev := existing[i]
+			if prev.Tier != TierBriefRollup || prev.Status != StatusPending {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(prev.IncidentKey), incKey) {
+				continue
+			}
+			if ts, err := time.Parse(time.RFC3339, prev.CreatedAt); err == nil && now.Sub(ts) >= 0 && now.Sub(ts) <= corrWin {
+				item.DowngradedBy = "burst_coalesced"
+				item.CorrelatedFromID = prev.ID
+				item.Tier = TierSilentLedger
+				item.Status = StatusDelivered
+				return item, true
+			}
+		}
+	}
+
 	return item, false
 }
 

@@ -6788,11 +6788,17 @@ func TestCUJ39_MemoryV2ScopedTopicsSearchDreamPlanAndEval(t *testing.T) {
 	if err != nil || strings.TrimSpace(activePrecheck2) == "" {
 		t.Fatalf("expected --precheck not to advance dream_cursor.json, got err=%v out=%q", err, activePrecheck2)
 	}
-	if out, err := env.run("", "memory", "commit", "--message=chore(vault): cuj39 consolidated"); err != nil {
+	// Plain `hq memory commit` from a non-dream caller must NOT advance dream_cursor.json (RFC-0033 DC-2);
+	// cursor advances ONLY on an active dream-run holder commit (`hq memory dream begin` -> `hq memory commit`).
+	dreamCID := "00000000-0000-4000-8000-000000003902"
+	if out, err := env.runWithEnv("", []string{"ANTIGRAVITY_CONVERSATION_ID=" + dreamCID}, "memory", "dream", "begin", "--json"); err != nil {
+		t.Fatalf("hq memory dream begin failed: %v (%s)", err, out)
+	}
+	if out, err := env.runWithEnv("", []string{"ANTIGRAVITY_CONVERSATION_ID=" + dreamCID}, "memory", "commit", "--message=chore(vault): cuj39 consolidated", "--verification=full"); err != nil {
 		t.Fatalf("post-dream hq memory commit failed: %v (%s)", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(env.vaultDir, "memory", "dream_cursor.json")); err != nil {
-		t.Fatalf("expected dream_cursor.json created by hq memory commit: %v", err)
+		t.Fatalf("expected dream_cursor.json created by dream-holder hq memory commit: %v", err)
 	}
 
 	// 5. Verify `hq memory eval --fixtures --json` passes all F1-F4 fixtures and emits M1-M4 telemetry

@@ -154,6 +154,15 @@ func checkGateH1Skills(rootDir string) (bool, string) {
 				return false, fmt.Sprintf("%s contains non-allowlisted external URL host %q (move personal, regional, or enterprise URLs into untracked local/brief.d/ or local/connectors/)", rel, m[1])
 			}
 		}
+
+		// RFC-0033 §8: Core plugin SKILL.md files must never instruct piping after `hq memory verify-transcript`.
+		if strings.HasPrefix(rel, ".agents/plugins/agy-hq/skills/") {
+			for _, ln := range lines {
+				if idx := strings.Index(ln, "hq memory verify-transcript"); idx >= 0 && strings.Contains(ln[idx:], "|") {
+					return false, fmt.Sprintf("%s instructs piping after `hq memory verify-transcript` (violates RFC-0033 single-command rule): %s", rel, strings.TrimSpace(ln))
+				}
+			}
+		}
 	}
 
 	estTokens := totalFrontmatterChars / 4

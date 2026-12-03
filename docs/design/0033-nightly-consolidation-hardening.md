@@ -1,6 +1,6 @@
 # RFC-0033: Nightly Consolidation Hardening — Fenced Leases, No-Prompt `[Auto]` Execution, Single-Committer Dream Runs & Sandbox-Clean Transcript Digests
 
-- **Status:** Draft — Phase 1 (Research + RFC complete; awaiting approval before any Phase 2 code)
+- **Status:** Implemented (Phase 2A–2D complete; CUJ-56–CUJ-59 verified)
 - **Authors:** `agy-hq` Architecture
 - **Related Research:** [Research 28 — Nightly Consolidation Cascade, `[Auto]` Sandbox Approval Stalls, Lease Reaping Without Fencing & Dream-Cursor Drift](../research/28_nightly_consolidation_cascade_and_auto_sandbox_lease_audit.md)
 - **Builds On:** [RFC-0006](0006-memory-engine-upgrade.md), [RFC-0018](0018-always-on-agent-runtime-hardening.md), [RFC-0024](0024-memory-v2-prediction-and-eval.md), [RFC-0026](0026-declarative-scoped-delegates.md), [RFC-0029](0029-rsi-v2-trace-eval-and-heldout-ratchet.md)
@@ -22,10 +22,10 @@ The audit also surfaced three related defects — `hq memory commit` advances `d
 
 | # | Problem today | What RFC-0033 proposes | LLM tokens |
 |---|---|---|---|
-| **A. Zombie workers** | A lease expires after `15m` without a tool call. The event is re-queued and a duplicate is spawned while the original stays alive with full `[Auto]` rights. | **Fence before respawn.** Reaping a lease marks the old conversation `fail_closed` before a replacement can start. Every tool call and every `hq` verb from it is then denied by code paths that exist today. The reaper also asks the host whether the worker is still working before it reaps, and a stall watchdog fences a worker stuck on a prompt within minutes. | `0` |
+| **A. Zombie workers** | A lease expires after `15m` without a tool call. The event is re-queued and a duplicate is spawned while the original stays alive with full `[Auto]` rights. | **Fence before respawn.** Reaping a lease (on TTL expiry or `max_runtime`) marks the old conversation and its subagent descendants `fail_closed` strictly before a replacement can start. Every tool call and every `hq` verb from it is then denied by code paths that exist today. *(Optional host LS RPC liveness probing is deferred to a follow-up PR.)* | `0` |
 | **A′. Many committers** | Any `[Auto]` conversation titled `sleep-consolidate` can add facts, rewrite `MEMORY.md`, and commit. Every `hq memory commit`, including the Morning Brief's, moves the dream cursor to wall-clock `now`. | **One dream run, one commit.** A run record names the single conversation allowed to mutate memory for this plan. `hq memory commit` becomes compare-and-set against the cursor the plan was built on, and sets the cursor to the plan's snapshot time. Commits by anyone else leave the cursor alone. | `0` |
-| **B. Unattended prompts** | A compound command with `BypassSandbox: true` gets `allow` from the hook, and the host then waits for a human who is asleep. | **No-Prompt invariant.** In sessions with no human present, a sandbox-bypass request is denied in milliseconds with a remediation message. | `0` |
-| **C. Verifier blind in the sandbox** | `hq memory verify-transcript` reads other conversations' transcripts, which the worker's sandbox hides. Its output is unbounded, so workers pipe it and lose `auto_approve`. `hq rsi mine` silently mines nothing. | **Dream packet.** The daemon, which already runs outside the sandbox, stages bounded per-conversation delta digests into the Vault before it spawns the worker. `verify-transcript` serves the staged copy. Host-wide readers move to the same pre-stage step and report loudly if run where they cannot see. | `0` |
+| **B. Unattended prompts** | A compound command with `BypassSandbox: true` gets `allow` from the hook, and the host then waits for a human who is asleep. | **No-Prompt invariant + `strict_hq_only`.** In sessions with no human present, any sandbox-bypass request is denied in milliseconds with a remediation message, and `[Auto]` `sleep-consolidate` restricts `run_command` to single unpiped `hq` verbs with pinned `ANTIGRAVITY_CONVERSATION_ID`. | `0` |
+| **C. Verifier blind in the sandbox** | `hq memory verify-transcript` reads other conversations' transcripts, which the worker's sandbox hides. Its output is unbounded, so workers pipe it and lose `auto_approve`. `hq rsi mine` silently mines nothing. | **Dream packet.** The daemon, which already runs outside the sandbox, stages bounded per-conversation delta digests in-process (`RegisteredDreamPrestage`) into the Vault before spawning the worker. `verify-transcript` serves the staged copy (`<= 8 KB` compact JSON). Host-wide readers run during staging and report `SANDBOX_DEGRADED` loudly if run where they cannot see. | `0` |
 | **D. "Silent" is advisory** | One night produced at least 8 outbox items and 4 chat replies from a workflow whose contract is zero output. | **Silent delivery enforced in Go.** Tier ceiling and per-run coalescing in `hq outbox add`, plus a structured run-status field that the Morning Brief renders, so the worker has nothing to say in chat. | `0` |
 
 **What does not change:** `[Auto]` workers stay in `default_sandbox`. The `.system_generated` integrity hook stays. `go.mod` stays dependency-free. No new lock rank is introduced.
@@ -90,34 +90,27 @@ func FenceAutoAttempt(vaultDir, convID, reason string, now time.Time) error {
 
 Residual window: one shell command already executing when the fence lands can finish. With `NI-5` in place no command sits behind a prompt, so that window is the length of one command.
 
-#### 3.1.2 The reaper asks the host before it reaps
+#### 3.1.2 Hard `max_runtime` reaping (host liveness prober deferred)
 
-Lease renewal today is tied to tool-call cadence. A healthy worker inside one long command looks dead; a worker stuck on a prompt looks the same. The dispatcher adds a probe, outside the events lock:
+`events.LeaseNextBatchesWithReaped` enforces two deterministic reaping criteria on background `[Auto]` events (`SessionID == ""`):
 
-1. `events.ListLeasesExpiringBy(now + tick)` returns the bound conversations.
-2. `kernel.ProbeAutoWorkers(convIDs)` reads `GetAllCascadeTrajectories` once and maps each conversation to a verdict.
-3. The dispatcher applies the table, then calls `LeaseNextBatches` as today.
+1. **Lease TTL expiry (`lease_expired`):** reaped when `now > LeaseExpiresAt` (renewed non-blockingly on valid unfenced `PreToolUse` tool calls).
+2. **Hard runtime ceiling (`max_runtime`):** reaped once `now - LeasedAt >= max_runtime` (default `45m`, honoring custom per-schedule values such as `90m`), even if tool calls keep renewing the short lease TTL.
 
-| Host state of the bound conversation | Action |
-|---|---|
-| Working (running, no waiting steps), attempt age below `max_runtime` | Extend the lease by one TTL. No new worker. |
-| Waiting on user interaction for longer than `2m` | Fence (`interactive_wait`), count the attempt, re-queue. One `brief_rollup` health note per event. |
-| Attempt age at or above `max_runtime` | Fence (`max_runtime`), count the attempt, re-queue. |
-| Idle, errored, or unknown to the host | Fence, re-queue (today's path plus the fence). |
-| Host unreachable | Today's TTL behaviour plus the fence. |
+`DispatchPendingEvents` verifies and fences every reaped conversation (and its subagent descendants) **before** `SpawnTaskWithOptions`, deferring the batch fail-closed if fencing itself fails.
 
-The waiting-on-user check runs every dispatch tick for all leased `[Auto]` conversations, not only at expiry. It is the catch-all for any host prompt that `NI-5` does not anticipate, and it cuts detection from `15m` to about `2m`.
+> **Deferred to a follow-up PR:** Direct host Language Server RPC liveness probing (`GetAllCascadeTrajectories` `interactive_wait` stall watchdog) is deferred so this RFC ships zero new LS RPC coupling; `NI-5` prevents unattended prompt stalls up front, and `max_runtime` + `NI-6` fence-before-respawn contain any residual stall.
 
 #### 3.1.3 Bounded retries
 
-Two optional schedule keys in `triggers.yaml`:
+Two optional schedule keys in `triggers.yaml` (defaulted in Go for `sleep-consolidate` when omitted):
 
-| Key | Default | Core `sleep-consolidate` template |
+| Key | Default | Core `sleep-consolidate` template / fallback |
 |---|---|---|
 | `max_attempts` | `5` (unchanged) | `2` |
 | `max_runtime` | `45m` | `45m` |
 
-A retry's prompt gets one kernel-written line: `Attempt 2 of 2. The previous attempt was fenced: interactive_wait.` The retry then does not repeat the same move.
+A retry's prompt gets one kernel-written line: `Attempt 2 of 2. The previous attempt was fenced: <reason>.` The retry then does not repeat the same move.
 
 ### 3.2 Pillar A′ — Single-Committer Dream Runs
 
@@ -133,7 +126,7 @@ type DreamRun struct {
     PlanGeneratedAt string `json:"planGeneratedAt"`
     BaseCursor      string `json:"baseCursor"`      // cursor.LastCommittedAt at begin
     PacketDir       string `json:"packetDir,omitempty"`
-    State           string `json:"state"`           // active | committed | abandoned
+    State           string `json:"state"`           // active | committed
     HeartbeatAt     string `json:"heartbeatAt"`
     Verification    string `json:"verification,omitempty"` // full | partial | skipped
     Note            string `json:"note,omitempty"`
@@ -172,77 +165,70 @@ if !authzPol.Exec.AllowSandboxBypass && truthy(payload.ToolCall.Args["BypassSand
 }
 ```
 
-- The check is on the argument, so no quoting or wrapping of the command text changes the outcome. `truthy` accepts `true` and `"true"`.
-- It applies to every tool that carries the argument, not only `run_command`.
-- A subagent with an `[Auto]` or tainted ancestor inherits the restriction through the existing `hasAutoOrTaintedAncestor` walk.
-- Sandboxed compound commands keep working under `allow`, as they do today.
-- The same change makes the `[Auto]` branch consult `Exec.PreToolAutoApproveHQ`, which it currently ignores.
-
-Two friction fixes remove the reasons workers reach for compound commands in the first place:
-
-- `wrapScrubbedAutoShellCommand` prepends the directory of the trusted `hq` executable to `PATH`. Bare `hq …` then works, and workers stop writing `export PATH=…;` prefixes that forfeit `auto_approve`.
-- `[Auto]` and tainted sessions can no longer modify `<vault>/triggers.yaml` (same guard as `config.yaml`, for file tools and shell redirects). This closes RC-7 without changing what `precheck_cmd` may run. The new `prestage_cmd` (§3.4.1) is stricter from the start: it accepts only the `hq` binary itself or a trust-pinned pack binary.
+- The check inspects arguments recursively (depth ≤ 4, normalizing `_`/`-`), so no quoting, nesting, or wrapping of the command text changes the outcome.
+- It applies to every tool that carries the argument, not only `run_command`, and checks `NI-5` in `authz.ValidateProfile`.
+- A subagent with an `[Auto]` or tainted ancestor inherits all unattended restrictions (`isUnattendedOrDescendant`).
+- **`strict_hq_only` on `[Auto]` `sleep-consolidate`:** `run_command` for `[Auto]` `sleep-consolidate` attempts accepts only a single unpiped `hq` argv (parsed via `strictArgv`, rewritten with scrubbed env + pinned `ANTIGRAVITY_CONVERSATION_ID`), blocking shell-write bypasses (`echo ... > MEMORY.md`, `git commit`, `python`), pipes, env unsets, and control-plane verbs (`adopt`, `spawn`, `subagent`, `events`, `exec-sandboxed`, `claim-desk`, `approve`).
+- Non-dream `[Auto]` sessions also cannot run `hq adopt`, non-subagent `hq spawn`, `hq events drop`, cross-session `events enqueue`/`timers set`, or `ANTIGRAVITY_CONVERSATION_ID` shell mutation.
+- `[Auto]` and tainted sessions cannot modify `<vault>/triggers.yaml` (same guard as `config.yaml`, for file tools and shell redirects), and `ParseTriggersFile` uses `O_NOFOLLOW`.
+- `wrapScrubbedAutoShellCommand` prepends the directory of the trusted `hq` executable to `PATH` so bare `hq …` commands never need `export PATH=…;` prefixes.
 
 ### 3.4 Pillar C — The Dream Packet
 
-#### 3.4.1 A generic pre-stage step in the daemon
+#### 3.4.1 In-process pre-stage hook in the daemon
 
-A new optional schedule key, parallel to `precheck_cmd`:
+Rather than introducing a new YAML subprocess runner (`prestage_cmd`), `DispatchPendingEvents` invokes an in-process callback (`kernel.RegisteredDreamPrestage`, wired at startup in `cmd/hq/dream_cli.go`, matching `RegisteredPulsePrecheck`) for `sleep-consolidate` gatekeeper events:
 
 ```yaml
   - id: sleep-consolidate
     mode: daemon_gatekeeper
     precheck_cmd: ["hq", "memory", "dream-plan", "--precheck"]
-    prestage_cmd: ["hq", "memory", "dream-stage"]   # new
-    prestage_timeout_ms: 60000                      # new, default 60s
     max_attempts: 2
     max_runtime: 45m
     delivery: silent_ledger
     skill: sleep-consolidate
 ```
 
-- `DispatchPendingEvents` runs `prestage_cmd` for a gatekeeper event immediately before the first spawn, with `HQ_EVENT_ID` set, no shell, sanitized environment, and a timeout. Retries reuse the result; the packet is immutable per event, so every attempt sees the same snapshot.
-- If pre-staging fails or times out, the worker is still spawned, with `Packet: unavailable (<reason>)` in its prompt and a `brief_rollup` health note. It consolidates from journals and commits with `--verification=skipped`. It does not bypass the sandbox, and `NI-5` would stop it if it tried.
-- `hq memory dream-stage` is refused for `[Auto]` and tainted callers. The daemon and interactive owner sessions may run it.
+- `DispatchPendingEvents` runs `RegisteredDreamPrestage` immediately before the first spawn. Retries reuse the persisted `packet_dir` / `packet_status` metadata; the packet is immutable per event, so every attempt sees the same snapshot (and `dream begin` pins `planNow` to `manifest.StagedAt`).
+- If pre-staging fails, the worker is still spawned, with `Packet: unavailable (<reason>)` in its prompt and a `brief_rollup` health note (`IncidentKey: event.ID`). It consolidates from journals and commits with `--verification=skipped`.
+- `hq memory dream-stage` remains available as an explicit CLI command for operators and tests, refused for `[Auto]` and tainted callers.
 
-#### 3.4.2 What `hq memory dream-stage` writes
+#### 3.4.2 What `StageDreamPacket` writes
 
 ```
 <vault>/memory/dream/packets/<eventId>/
-  manifest.json            # plan snapshot, per-conversation entries, sha256, byte counts
+  manifest.json            # plan snapshot, per-conversation entries, byte counts
   digests/<convId>.json    # bounded delta digest
 ```
 
 | Property | Value |
 |---|---|
-| Which conversations | The plan's salient set. Tainted and ephemeral conversations are excluded, as `dream-plan` already does. |
-| Delta bound | Steps from the first turn journaled after the cursor (`stepStartIdx`), not the whole conversation. |
-| Per-digest caps | Newest 30 user inputs (303 runes each), newest 40 errors, newest 60 commands, 60 files, final response, discrepancy warnings, and `truncated` counters. At most `16 KB`. |
+| Which conversations | The plan's salient set. `BuildDreamPlan` excludes tainted (including cold-archived tainted journals) and ephemeral conversations up front. |
+| Delta bound | Steps from the first turn journaled after the cursor (`stepStartIdx`), never leaking pre-cursor `FinalResponse`. |
+| Per-digest caps | Newest 30 user inputs (303 runes each), newest 40 errors, newest 60 commands, 60 files, final response, discrepancy warnings, and `truncated` counters. Strictly `<= 16 KB` JSON. |
 | Packet cap | `128 KB`. |
-| Scrubbing | `internal/redact` secret patterns and invisible-Unicode stripping on every text field. |
-| Host-wide readers | `dream-stage` also runs subagent attribution reconcile and RSI mining since the watermark, and records their counts in the manifest. |
-| Permissions | Directories `0700`, files `0600`. |
+| Scrubbing | `internal/redact` secret patterns and invisible-Unicode stripping on every text field (including `FilesModified`). |
+| Host-wide readers | `StageDreamPacket` also runs subagent attribution reconcile and RSI mining since the watermark, recording their counts in the manifest. |
+| Permissions | Directories `0700`, files `0600`, symlink-safe path containment under `DreamPacketsRoot`. |
 | Git | `memory/dream/packets/` is added to the Vault `.gitignore`. Packets are derived data. |
 | Retention | `hq memory compact` removes packets older than 7 days. |
 | Tamper protection | `memory/dream/` joins `protectedStores`, so no LLM session can write the packet or the run record directly. |
 
 #### 3.4.3 A verifier that is safe to call unpiped
 
-`hq memory verify-transcript <convId> [--section=summary|inputs|errors|commands] [--max-bytes=N] [--full]`
+`hq memory verify-transcript <convId> [--max-bytes=N] [--full]` (built on the unified `vault.BuildTranscriptDigest` engine, also backing `hooks.VerifyTranscript`):
 
 Resolution order:
 
-1. **Live transcript readable** (interactive, unsandboxed): compute the same bounded delta digest live. `--full` restores today's unbounded output.
-2. **Staged digest**: from the caller's dream-run packet, else the newest packet containing that conversation. The output carries `"source": "staged"` and `stagedAt`.
-3. **Neither**: exit `3` with one line: `VERIFY_UNAVAILABLE: transcript not readable from this session and no staged digest; do not retry with BypassSandbox; continue and commit with --verification=partial`.
+1. **Interactive callers (live transcript readable):** compute the bounded delta digest live (strictly `<= maxBytes` JSON, default `8 KB`). `--full` restores unbounded output.
+2. **`[Auto]` callers (strict holder-only):** must hold the active dream run (`DREAM_NOT_HOLDER` exit `4`), may pass only a conversation ID (no raw paths, no `--full`), refuse tainted/ephemeral conversations, and read strictly from the active `run.PacketDir` (no fallback to unrelated older packets). Output carries `"source": "staged"` and `stagedAt`.
+3. **Neither available:** exit `3` with one line: `VERIFY_UNAVAILABLE: transcript not readable from this session and no staged digest; do not retry with BypassSandbox; continue and commit with --verification=partial`.
 
-Default output is at most `8 KB`. Flags are parsed, so `--help` prints usage. For an `[Auto]` caller the verb refuses tainted and ephemeral conversations.
-
-`hq memory dream-plan --json` becomes compact by default: `filesModifiedCount` instead of the path list, plus the packet summary. `--full` keeps the current shape.
+`hq memory dream-plan --json` becomes compact by default (`filesModifiedCount` instead of the path list); `--full` keeps the full list.
 
 #### 3.4.4 Loud degradation instead of silent
 
-`hostpaths` gains a cheap probe for whether the conversation root is visible. `hq rsi mine`, `hq rsi context`, and `hq obs reconcile` use it: when transcripts are not readable they print `SANDBOX_DEGRADED: <n> transcript(s) not readable from this session` and set `"degraded": true` in JSON output. `mineTranscript` stops returning silently on an open error and counts it.
+`hq rsi mine`, `hq rsi context`, and `hq obs reconcile` detect unreadable sibling transcripts (`os.Stat` / open errors), print `SANDBOX_DEGRADED: <n> transcript(s) not readable from this session`, and set `"degraded": true` in JSON output. `mineTranscript` counts unreadable transcripts instead of returning silently.
 
 ### 3.5 Pillar D — Silent Delivery Enforced
 
@@ -258,7 +244,7 @@ Default output is at most `8 KB`. Flags are parsed, so `--help` prints usage. Fo
 |---|---|---|
 | 0 | `hq dispatch resolve …` | Unchanged, then `hq memory dream begin --json`. On `DREAM_NOT_HOLDER` or a refused begin: stop with no output. |
 | 1 | `hq obs reconcile`, `hq memory dream-plan --json` | The plan and packet manifest come back from `dream begin`. Reconcile and RSI mining are already done by pre-stage; run them only if the manifest says they were not. |
-| 2 | `hq memory verify-transcript <id>` | Same verb, with `--section` as needed. One command per call, never piped, never with `BypassSandbox`. On `VERIFY_UNAVAILABLE`, mark the claim unverified and move on. |
+| 2 | `hq memory verify-transcript <id>` | Same verb (`<= 8 KB` JSON). One command per call under `strict_hq_only`, never piped, never with `BypassSandbox`. On `VERIFY_UNAVAILABLE`, mark the claim unverified and move on. |
 | 3 | Mutations | Unchanged. |
 | 4 | `hq memory commit --message=…` | Add `--verification=<full\|partial\|skipped>`. On `DREAM_STALE_PLAN`: stop with no output. |
 
@@ -273,13 +259,12 @@ sequenceDiagram
     participant V as Vault memory
 
     D->>E: precheck says delta, enqueue event
-    D->>V: prestage_cmd writes dream packet
+    D->>V: RegisteredDreamPrestage writes dream packet
     D->>W1: lease + spawn
     W1->>V: hq memory dream begin (run holder = W1)
     W1->>V: verify-transcript (served from packet)
-    Note over W1: stalls (any cause)
-    D->>D: probe host: waiting or over max_runtime
-    D->>W1: FENCE (fail_closed) before re-lease
+    Note over W1: stalls (TTL or max_runtime)
+    D->>W1: FENCE (fail_closed + descendants) before re-lease
     D->>W2: lease + spawn (attempt 2 of 2)
     W2->>V: dream begin (takeover, epoch 2)
     W2->>V: mutate, commit (CAS on base cursor)
@@ -311,7 +296,7 @@ sequenceDiagram
 - **The packet narrows read exposure.** Today `verify-transcript` will digest any conversation ID for any untainted caller. After this RFC an `[Auto]` caller gets only staged digests for the plan's untainted conversations.
 - **Residual risk: untrusted text inside digests.** Error summaries and command lines can contain text that originated outside the owner. That exposure exists today. The packet caps and scrubs it and excludes tainted sessions; it does not eliminate it. The consolidation worker's existing rule against codifying behavioural overrides remains the control.
 - **Packets hold excerpts of private conversations.** They live only in the private Vault, are git-ignored, are `0600`, and expire in 7 days. Nothing from them enters this repository; CI gates `P1`–`P6` are unaffected.
-- **`prestage_cmd` runs unsandboxed**, like `precheck_cmd`. Section 3.3 closes the path by which an unattended worker could edit `triggers.yaml` to choose what the daemon runs, and limits `prestage_cmd` to `hq` or a pinned pack binary.
+- **In-process dream staging** replaces any YAML `prestage_cmd` subprocess runner (`RegisteredDreamPrestage` in `cmd/hq/dream_cli.go`), avoiding an extra subprocess-launch surface while §3.3 closes `[Auto]`/tainted `triggers.yaml` self-tampering (`O_NOFOLLOW` + write/shell guards).
 
 ---
 
@@ -320,14 +305,14 @@ sequenceDiagram
 Vault schema `v12 → v13`, all additive:
 
 1. Merge `memory/dream/packets/` into the Vault `.gitignore`; create `memory/dream/` (`0700`).
-2. Add `prestage_cmd`, `max_attempts: 2`, and `max_runtime: 45m` to the core `sleep-consolidate` block **only if that block is unmodified** from a known template. Customized blocks are left alone and `hq doctor` prints the suggested keys.
+2. Leave existing `triggers.yaml` untouched (zero YAML surgery); the gatekeeper defaults `sleep-consolidate` to `max_attempts: 2` and `max_runtime: 45m` when unset, and new Vaults receive both keys from `templates/triggers.yaml`.
 3. Leave `dream_cursor.json` as it is. The first run under the new rules covers from the current cursor.
 
 Compatibility:
 
 - New event fields (`leasedAt`, `delivery` metadata) are optional. An older binary ignores them.
-- A schedule without `prestage_cmd` behaves as today. A skill that never calls `dream begin` can still add facts from an interactive session.
-- `verify-transcript --full` and `dream-plan --full` keep today's output for scripts.
+- A skill that never calls `dream begin` can still add facts from an interactive session.
+- `verify-transcript --full` and `dream-plan --full` keep today's output for interactive scripts.
 - `hq triggers` shows both layers when they differ, for example `[enabled] core/sleep-consolidate (override; declared: disabled)`. This is the confusion behind the "migration paused it" report.
 - [RFC-0018](0018-always-on-agent-runtime-hardening.md) is corrected to the implemented backoff (`5s`, `30s`, `2m`, `10m`).
 
@@ -335,16 +320,13 @@ Compatibility:
 
 ## 7. Implementation Plan
 
-Increments are ordered so that the first one alone would have contained the incident. All new logic goes into new files; `events.go`, `pre_tool.go`, `memory_cli.go`, and `kernel.go` stay under their `H5-F` ceilings.
+Shipped as three focused, independently compilable commits so increment `2A` alone contains the incident. All new logic respects the `H5-F` monolith ceilings.
 
-| Increment | Priority | Scope | New or touched files | Est. LOC |
-|---|---|---|---|---|
-| **2A — Contain** | `P0` | `NI-5` deny and `AllowSandboxBypass`; `NI-6` fence-before-respawn with the CLI-wide fenced-caller gate; `PATH` fix; `triggers.yaml` tamper guard; interim cursor rule (only a `sleep-consolidate` lease holder or an explicit interactive flag advances it) | `internal/kernel/fence.go`, `internal/hooks/noprompt.go`, `internal/authz/authz.go`, `internal/events/reap.go`, `internal/kernel/events_dispatch.go`, `cmd/hq/cli_helpers.go` | `~350` |
-| **2B — Single committer** | `P0` | `DreamRun` record, `dream begin`, holder checks on mutating verbs, `PreToolUse` write guard, compare-and-set commit, cursor = plan snapshot | `internal/vault/dream_run.go`, `cmd/hq/dream_cli.go`, `internal/hooks/dream_guard.go` | `~400` |
-| **2C — Sandbox-clean verification** | `P1` | `prestage_cmd`, `dream-stage`, packet format, staged and bounded `verify-transcript`, compact `dream-plan`, `SANDBOX_DEGRADED`, `SKILL.md`, schema `v13` | `internal/vault/dream_packet.go`, `internal/kernel/prestage.go`, `internal/hostpaths/visibility.go`, `internal/hooks/transcript.go`, `internal/rsi/miner.go`, `internal/vault/migrate.go`, `templates/triggers.yaml` | `~550` |
-| **2D — Liveness and silence** | `P1` | Host liveness probe, stall watchdog, `max_runtime` / `max_attempts`, retry-context line, silent tier ceiling and coalescing, health line, `hq triggers` two-layer display | `internal/kernel/lease_liveness.go`, `internal/outbox/ceiling.go`, `internal/kernel/health_summary.go`, `cmd/hq/proactive_cli.go` | `~400` |
-
-First task of `2A`: capture one real `PreToolUse` payload for a `run_command` carrying `BypassSandbox` and commit it as a test fixture. The design assumes the argument reaches the hook in `toolCall.args` (the transcript records it next to `CommandLine`, and hook overwrites already replace `CommandLine` in that map). If it does not, `2A` falls back to the stall watchdog from `2D` as the primary control and that item moves up.
+| Commit | Priority | Scope | Key files |
+|---|---|---|---|
+| **2A — Contain & Fence** | `P0` | `NI-5` (`AllowSandboxBypass` + recursive map/slice check), `strict_hq_only` positive allowlist & tool confinement for `[Auto]` `sleep-consolidate`, `NI-6` pre-spawn fence-before-respawn + transitive child fencing + `max_runtime` reaping, canonical case-insensitive `taint.Check` & UUID matching, `hq adopt`/`spawn`/`claim-desk`/`release-desk` & `ANTIGRAVITY_CONVERSATION_ID` confinement, CLI-wide fail-closed gate, `PATH` fix, kernel-ledger & `triggers.yaml` tamper guards | `internal/authz/authz.go`, `internal/taint/taint.go`, `internal/events/reap.go`, `internal/kernel/fence.go`, `internal/kernel/events_dispatch.go`, `internal/hooks/noprompt.go`, `internal/hooks/pre_tool.go`, `cmd/hq/main.go`, `cmd/hq/cli_helpers.go`, `cmd/hq/tasks_cli.go` |
+| **2B+2C — Single Committer & Dream Packet** | `P0`/`P1` | `DreamRun` record, `dream begin` (sleep-consolidate top-level `[Auto]` only, env-first caller ID, stale-manifest check), holder checks on all memory/RSI mutators, `PreToolUse` `dream_guard` + write confinement, monotonic CAS `CommitDreamRunCAS` with conditional rollback, cursor = `planGeneratedAt`, in-process `RegisteredDreamPrestage`, unified `BuildTranscriptDigest` (`<= 8 KB` JSON, holder-only staged verify, `VERIFY_UNAVAILABLE` exit `3`, foreign-conv & quarantined-cmd exclusion), `SANDBOX_DEGRADED` telemetry, single-source `FormatDreamRunHealth`, schema `v13` | `internal/vault/dream_run.go`, `internal/vault/dream_packet.go`, `internal/hooks/dream_guard.go`, `internal/hooks/transcript.go`, `internal/kernel/health_summary.go`, `internal/brief/brief.go`, `internal/rsi/miner.go`, `internal/vault/migrate.go`, `cmd/hq/dream_cli.go`, `cmd/hq/memory_cli.go`, `cmd/hq/rsi_cli.go`, `cmd/hq/ops_cli.go` |
+| **2D — Silent Delivery, Skills & E2E** | `P1` | Generic `delivery: silent_ledger` tier ceiling (`SD-1`) across ancestors & post-`Stop`, `events`/`timers`/`triggers`/`channel`/`ideas --spawn` `[Auto]` containment, `Stop` auto-only violation metric, `hq triggers` two-layer display, `SKILL.md` updates, CI pipe guard, `CUJ-56`–`CUJ-59` | `internal/outbox/ceiling.go`, `internal/outbox/outbox.go`, `internal/hooks/stop.go`, `cmd/hq/proactive_cli.go`, `cmd/hq/channel_cli.go`, `internal/ci/harness.go`, `internal/e2e/cuj56_nightly_consolidation_hardening_test.go` |
 
 ---
 
@@ -363,20 +345,11 @@ Unit tests accompany each increment. Four new end-to-end journeys are added to [
 
 ---
 
-## 9. Open Questions for Review
+## 9. Resolved Decisions
 
-1. **Retry budget.** Is `max_attempts: 2` right for the nightly run, or should a failed night simply wait for the next one (`1`)?
-2. **Runtime cap.** Recent healthy runs took 5 to 7 minutes. Is `45m` a sensible default cap, or should it be tighter?
-3. **Pre-stage failure.** The draft degrades to journal-only consolidation marked `skipped`. The alternative is to defer the run until staging succeeds. Which is preferred?
-4. **Historical cursor gaps.** The Morning Brief has been moving the cursor daily, so roughly 8 hours of journals per day were never consolidated. Should rollout include a one-time catch-up run with an explicit `--since`, and from what date?
-5. **Interactive subagents.** The draft leaves `BypassSandbox` available to subagents of an interactive task, since a human is present. Should subagents be no-prompt too?
-6. **Packet retention.** Seven days, git-ignored. Longer would help post-incident forensics; shorter keeps less derived private text on disk.
-
----
-
-## 10. Interim Operator Mitigation (No Code)
-
-Until increment `2A` ships, the same stall can recur on any night: on `2026-12-02`, three of four workers chose the bypass path. Two options:
-
-- **Pause and run by hand.** `hq triggers pause core/sleep-consolidate`, then run `/sleep-consolidate` from an interactive session that is not sandboxed, where the verifier can read transcripts.
-- **Leave it enabled and accept the risk.** If an `[Auto]` consolidation run is found waiting on a prompt in the morning, stop that conversation instead of answering the prompt. Answering it either way is expected to resume the worker against a stale plan.
+1. **Retry budget:** `max_attempts: 2` for `sleep-consolidate` (defaulted in Go when omitted in `triggers.yaml`).
+2. **Runtime cap:** `max_runtime: 45m` default for background `[Auto]` attempts, honoring custom per-schedule durations.
+3. **Pre-stage failure:** Degrades cleanly to journal-only consolidation with `Packet: unavailable`, a `brief_rollup` health note (`IncidentKey: event.ID`), and `--verification=skipped`.
+4. **Interactive subagents:** Retain `AllowSandboxBypass` when their parent is interactive; subagents with an `[Auto]` or tainted ancestor inherit full unattended `NI-5`/`NI-6` containment.
+5. **Packet retention:** Seven days (`memory/dream/packets/`, `0700`/`0600`, git-ignored, pruned by `hq memory compact`).
+6. **Host LS RPC liveness prober:** Deferred to a follow-up PR; `NI-5` prevents prompt stalls up front and `max_runtime` + `NI-6` fence-before-respawn contain residual stalls.
