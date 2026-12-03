@@ -159,7 +159,7 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 			if !isFrontDesk {
 				alreadyTracked := false
 				for i := range existingTasks {
-					if existingTasks[i].ConversationID == payload.ConversationID {
+					if strings.EqualFold(strings.TrimSpace(existingTasks[i].ConversationID), strings.TrimSpace(payload.ConversationID)) {
 						alreadyTracked = true
 						matchedTask = &existingTasks[i]
 						break
@@ -292,6 +292,8 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 							ArchivedAt:                archivedAt,
 							SidebarArchived:           matchedTask.SidebarArchived,
 							SidebarSyncedAt:           matchedTask.SidebarSyncedAt,
+							FencedAt:                  matchedTask.FencedAt,
+							FenceReason:               matchedTask.FenceReason,
 							LastSummary:               newSummary,
 						}
 						_ = kernel.RegisterTask(vaultDir, updatedTask)
@@ -387,6 +389,7 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 				clearCompactionNudgeMarkers(vaultDir, payload.ConversationID)
 				obs.InvalidateSummaryCache(vaultDir)
 			}
+
 			if !awaitingBackgroundTurn && !attemptSuperseded {
 				_, _ = kernel.CompleteConversationEvents(vaultDir, payload.ConversationID, time.Now())
 			}

@@ -11,7 +11,6 @@ import (
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/store"
-	"github.com/zjshen14/agy-hq/internal/taint"
 )
 
 const PreCompactionFlushTokens int64 = 120000
@@ -291,16 +290,14 @@ func isAutoConversation(vaultDir, convID string) bool {
 	if convID == "" {
 		return false
 	}
-	if t, _, _, ok := kernel.FindTaskAttemptAnywhere(vaultDir, convID); ok {
-		return t.EffectiveKind() == "auto"
+	// Active [HQ] Front Desk is NEVER an [Auto] worker (RFC-0033 P0-5).
+	if kernel.IsFrontDeskConversation(vaultDir, convID) {
+		return false
 	}
-	if hasSpawnMarker(vaultDir, convID) {
+	if kernel.IsAutoAttempt(vaultDir, convID) {
 		return true
 	}
-	if rec, ok := taint.Check(vaultDir, convID); ok && strings.HasPrefix(rec.Source, "spawn_batch") {
-		return true
-	}
-	return false
+	return hasSpawnMarker(vaultDir, convID)
 }
 
 func resetFrontDeskTurnState(vaultDir, convID string) {

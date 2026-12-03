@@ -265,6 +265,26 @@ func TickScheduleOnce(vaultDir, targetID string, dryRun bool, now time.Time) (ac
 	return acts, "", evalErr
 }
 
+func applyScheduleRuntimePolicy(s ScheduleTrigger, effSkill string, meta map[string]string) int {
+	if deliv := strings.TrimSpace(s.EffectiveDelivery()); deliv != "" {
+		meta["delivery"] = deliv
+	}
+	maxAtt := s.MaxAttempts
+	maxRT := strings.TrimSpace(s.MaxRuntime)
+	if strings.EqualFold(strings.TrimSpace(s.ID), "sleep-consolidate") || strings.EqualFold(strings.TrimSpace(effSkill), "sleep-consolidate") {
+		if maxAtt <= 0 {
+			maxAtt = 2
+		}
+		if maxRT == "" {
+			maxRT = events.DefaultAutoMaxRuntime.String()
+		}
+	}
+	if maxRT != "" {
+		meta["max_runtime"] = maxRT
+	}
+	return maxAtt
+}
+
 // FireScheduleOnce immediately evaluates or enqueues a single schedule by bare ID or FQID (`hq triggers fire <id>`),
 // acting as an explicit manual override (honoring its precheck unless bypassPrecheck is true).
 func FireScheduleOnce(vaultDir, targetID string, bypassPrecheck bool, dryRun bool, now time.Time) ([]string, error) {
@@ -287,19 +307,22 @@ func FireScheduleOnce(vaultDir, targetID string, bypassPrecheck bool, dryRun boo
 				modelID, effSkill, prompt := resolveScheduleDispatch(vaultDir, s, "")
 				title := fmt.Sprintf("[Auto] %s (/%s)", s.ID, effSkill)
 				slotKey := now.UTC().Format("2006-01-02T15:04:05Z")
+				meta := map[string]string{
+					"trigger":      "gatekeeper:" + s.ID,
+					"action_label": fmt.Sprintf("fire:%s -> /%s", s.ID, effSkill),
+					"schedule_id":  s.ID,
+				}
+				maxAtt := applyScheduleRuntimePolicy(s, effSkill, meta)
 				_, _, enqErr := events.Enqueue(vaultDir, events.Event{
-					Source:   "gatekeeper",
-					DedupKey: fmt.Sprintf("manual-fire:%s:%s", s.FQID(), slotKey),
-					ScopeKey: "gatekeeper:" + s.ID,
-					Skill:    effSkill,
-					Model:    modelID,
-					Title:    title,
-					Prompt:   prompt,
-					Metadata: map[string]string{
-						"trigger":      "gatekeeper:" + s.ID,
-						"action_label": fmt.Sprintf("fire:%s -> /%s", s.ID, effSkill),
-						"schedule_id":  s.ID,
-					},
+					Source:      "gatekeeper",
+					DedupKey:    fmt.Sprintf("manual-fire:%s:%s", s.FQID(), slotKey),
+					ScopeKey:    "gatekeeper:" + s.ID,
+					Skill:       effSkill,
+					Model:       modelID,
+					Title:       title,
+					Prompt:      prompt,
+					MaxAttempts: maxAtt,
+					Metadata:    meta,
 				}, now)
 				if enqErr != nil {
 					return nil, enqErr
@@ -458,19 +481,15 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 			if strings.HasPrefix(s.Source, "pack:") && isExternalPrecheck {
 				bin0, binResolveErr = extension.VerifyTrustedBinary(vaultDir, s.Source, bin0)
 			} else if isSelfHQ {
-				candBin := filepath.Join(rootDir, bin0)
-				if bin0 != "hq" {
-					if st, sErr := os.Stat(candBin); sErr == nil && !st.IsDir() {
-						bin0 = candBin
-					} else if exe, eErr := os.Executable(); eErr == nil && exe != "" && strings.HasPrefix(filepath.Base(exe), "hq") {
-						bin0 = exe
+				// Always prefer the running verified hq executable over an unverified relative ./bin/hq path.
+				if exe, eErr := os.Executable(); eErr == nil && exe != "" && strings.HasPrefix(filepath.Base(exe), "hq") {
+					bin0 = exe
+				} else if bin0 != "hq" {
+					if st, sErr := os.Stat(filepath.Join(rootDir, bin0)); sErr == nil && !st.IsDir() {
+						bin0 = filepath.Join(rootDir, bin0)
 					} else if lp, lErr := exec.LookPath("hq"); lErr == nil && lp != "" {
 						bin0 = lp
 					}
-				} else if exe, eErr := os.Executable(); eErr == nil && exe != "" && strings.HasPrefix(filepath.Base(exe), "hq") {
-					bin0 = exe
-				} else if st, sErr := os.Stat(filepath.Join(rootDir, "bin", "hq")); sErr == nil && !st.IsDir() {
-					bin0 = filepath.Join(rootDir, "bin", "hq")
 				} else if lp, lErr := exec.LookPath("hq"); lErr == nil && lp != "" {
 					bin0 = lp
 				}
@@ -512,7 +531,14 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				cmd := exec.CommandContext(ctx, bin0, s.PrecheckCmd[1:]...)
 				cmd.Dir = rootDir
-				env := append(sanitizedGitCmd().Env, "HQ_ROOT_DIR="+rootDir, "HQ_VAULT_DIR="+vaultDir)
+				env := make([]string, 0, len(sanitizedGitCmd().Env)+2)
+				for _, kv := range sanitizedGitCmd().Env {
+					if strings.HasPrefix(kv, "ANTIGRAVITY_CONVERSATION_ID=") {
+						continue
+					}
+					env = append(env, kv)
+				}
+				env = append(env, "HQ_ROOT_DIR="+rootDir, "HQ_VAULT_DIR="+vaultDir)
 				if isExternalPrecheck {
 					env = scrubExternalPrecheckEnv(env)
 				}
@@ -653,6 +679,7 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 				"schedule_mode":  s.EffectiveMode(),
 				"scheduled_tick": schedTickVal,
 			}
+			maxAtt := applyScheduleRuntimePolicy(s, effSkill, meta)
 			if s.EffectiveMode() == "front_desk_cron" && s.CompactBeforeRun {
 				meta["compact_before_run"] = "1"
 				if s.CompactContextTokens > 0 {
@@ -671,6 +698,7 @@ func evaluateGatekeepersCore(vaultDir, onlyFQID string, now time.Time, forceChec
 				Model:        modelID,
 				Title:        title,
 				Prompt:       prompt,
+				MaxAttempts:  maxAtt,
 				TaintOnSpawn: isExternalPrecheck,
 				Metadata:     meta,
 			}, now)

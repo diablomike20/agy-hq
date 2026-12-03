@@ -200,6 +200,7 @@ func runHeartbeatCLI(vaultDir string, args []string) {
 }
 
 func runClaimDeskCLI(vaultDir string, args []string) {
+	denyIfCallerTainted(vaultDir, "claim-desk")
 	fs := flag.NewFlagSet("claim-desk", flag.ExitOnError)
 	convID := fs.String("conv", "", "Conversation ID to set as the single active Front Desk")
 	artDir := fs.String("artifact-dir", "", "Optional artifact directory for the Front Desk")
@@ -211,13 +212,13 @@ func runClaimDeskCLI(vaultDir string, args []string) {
 		fmt.Fprintln(os.Stderr, "usage: hq claim-desk --conv=<conversation-id> [--artifact-dir=...]")
 		os.Exit(1)
 	}
-	if kernel.IsSubagentConversation(vaultDir, *convID) {
-		fmt.Fprintln(os.Stderr, "error: cannot claim Front Desk lease for a child subagent")
+	if kernel.IsSubagentConversation(vaultDir, *convID) || kernel.IsAutoAttempt(vaultDir, *convID) {
+		fmt.Fprintln(os.Stderr, "error: cannot claim Front Desk lease for a child subagent or [Auto] worker")
 		os.Exit(1)
 	}
 	currentConv := vault.ResolveConversationID()
-	if currentConv != "" && kernel.IsSubagentConversation(vaultDir, currentConv) {
-		fmt.Fprintln(os.Stderr, "error: cannot claim Front Desk lease for a child subagent")
+	if currentConv != "" && (kernel.IsSubagentConversation(vaultDir, currentConv) || kernel.IsAutoAttempt(vaultDir, currentConv)) {
+		fmt.Fprintln(os.Stderr, "error: cannot claim Front Desk lease from a child subagent or [Auto] worker")
 		os.Exit(1)
 	}
 	if *artDir == "" {
@@ -258,6 +259,12 @@ func runClaimDeskCLI(vaultDir string, args []string) {
 }
 
 func runReleaseDeskCLI(vaultDir string) {
+	denyIfCallerTainted(vaultDir, "release-desk")
+	if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" &&
+		(kernel.IsAutoAttempt(vaultDir, callerConv) || kernel.IsSubagentConversation(vaultDir, callerConv)) {
+		fmt.Fprintln(os.Stderr, "hq release-desk blocked: autonomous [Auto] workers and subagents cannot release the Front Desk lease")
+		os.Exit(1)
+	}
 	prev, hadPrev := kernel.GetFrontDesk(vaultDir)
 	if err := kernel.ReleaseFrontDesk(vaultDir); err != nil {
 		fmt.Fprintf(os.Stderr, "hq release-desk error: %v\n", err)
@@ -272,6 +279,12 @@ func runReleaseDeskCLI(vaultDir string) {
 }
 
 func runAdoptCLI(vaultDir string, args []string) {
+	denyIfCallerTainted(vaultDir, "adopt")
+	callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+	if callerConv != "" && (kernel.IsAutoAttempt(vaultDir, callerConv) || kernel.IsSubagentConversation(vaultDir, callerConv)) {
+		fmt.Fprintf(os.Stderr, "hq adopt blocked: autonomous [Auto] workers and subagents cannot adopt or promote sessions\n")
+		os.Exit(1)
+	}
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	convID := fs.String("conv", "", "Existing conversation ID to adopt into headquarter orchestration")
 	taskSlug := fs.String("task", "", "Short task slug")
@@ -281,6 +294,10 @@ func runAdoptCLI(vaultDir string, args []string) {
 	_ = fs.Parse(args)
 	if *convID == "" || *taskSlug == "" {
 		fmt.Fprintln(os.Stderr, "usage: hq adopt --conv=<conversation-id> --task=<slug> [--title=\"...\"] [--summary=\"...\"] [--status=active|completed]")
+		os.Exit(1)
+	}
+	if kernel.IsAutoAttempt(vaultDir, *convID) {
+		fmt.Fprintf(os.Stderr, "hq adopt blocked: cannot promote [Auto] attempt %s to an interactive task\n", *convID)
 		os.Exit(1)
 	}
 	if *title == "" {
@@ -293,7 +310,11 @@ func runAdoptCLI(vaultDir string, args []string) {
 		}
 		*title = fmt.Sprintf("[Task:%s] %s", scope, *title)
 	}
-	if fd, ok := kernel.GetFrontDesk(vaultDir); ok && fd.ConversationID == *convID {
+	if fd, ok := kernel.GetFrontDesk(vaultDir); ok && strings.EqualFold(strings.TrimSpace(fd.ConversationID), strings.TrimSpace(*convID)) {
+		if callerConv != "" && !strings.EqualFold(callerConv, strings.TrimSpace(fd.ConversationID)) {
+			fmt.Fprintf(os.Stderr, "hq adopt blocked: only the active Front Desk or an interactive terminal CLI may release the Front Desk lease\n")
+			os.Exit(1)
+		}
 		armedCount := len(fd.ArmedTriggers)
 		_ = kernel.ReleaseFrontDesk(vaultDir)
 		fmt.Printf("Released Front Desk lease from %s (next new conversation will automatically claim [HQ] Front Desk).\n", *convID)
@@ -415,6 +436,14 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 		os.Exit(1)
 	}
 	isForced := *force || *ignoreBudget
+	callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+	if callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+		if !*asSubagent {
+			fmt.Fprintln(os.Stderr, "hq spawn blocked: autonomous [Auto] workers cannot spawn interactive top-level tasks")
+			os.Exit(1)
+		}
+		*parentConv = callerConv
+	}
 	resolvedModel, resolvedTier := resolveSpawnModelAndTier(vaultDir, *prompt, *model, *depth, *tier, *orchestrator, isForced, *parentConv)
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
 	if *asSubagent {
@@ -548,6 +577,9 @@ func runSubagentCLI(rootDir, vaultDir string, args []string) {
 		os.Exit(1)
 	}
 	isForced := *force || *ignoreBudget
+	if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+		*parentConv = callerConv
+	}
 	resolvedModel, resolvedTier := resolveSpawnModelAndTier(vaultDir, *prompt, *model, *depth, *tier, *orchestrator, isForced, *parentConv)
 	scope := resolveTaskScope(*scopeOverride, *repoSpec, *taskName)
 	runSubagentSpawnCLI(rootDir, vaultDir, "hq subagent", *parentConv, *role, scope, *repoSpec, *workspaceSpec, *shareFrom, *taskName, *prompt, resolvedModel, resolvedTier, *dryRun, isForced)

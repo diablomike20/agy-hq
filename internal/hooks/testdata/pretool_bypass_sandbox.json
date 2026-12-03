@@ -1,0 +1,16 @@
+{
+  "conversationId": "00000000-0000-4000-8000-0000000000a1",
+  "workspacePaths": [
+    "/tmp/example-workspace"
+  ],
+  "stepIdx": 27,
+  "toolCall": {
+    "name": "run_command",
+    "args": {
+      "BypassSandbox": true,
+      "CommandLine": "hq memory verify-transcript 00000000-0000-4000-8000-0000000000b1 | jq '.finalResponse'",
+      "WaitMsBeforeAsync": 10000,
+      "toolSummary": "Verify transcripts"
+    }
+  }
+}

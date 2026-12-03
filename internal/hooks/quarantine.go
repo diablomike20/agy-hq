@@ -28,7 +28,7 @@ var (
 )
 
 func spawnCheckMarkerPath(vaultDir, convID string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(convID)))
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(convID))))
 	return filepath.Join(vaultDir, "private", "taint", ".checked-"+hex.EncodeToString(sum[:16]))
 }
 
@@ -281,11 +281,17 @@ func resolveTrustedHQExecutable(fallback string) string {
 			return exe
 		}
 	}
+	if envDir := strings.TrimSpace(os.Getenv("HQ_BIN_DIR")); envDir != "" {
+		cand := filepath.Join(envDir, "hq")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
 	return fallback
 }
 
-func wrapScrubbedArgvCommand(argv []string) string {
-	quoted := make([]string, 0, len(argv)+6)
+func wrapScrubbedArgvCommand(argv []string, pinConvID ...string) string {
+	quoted := make([]string, 0, len(argv)+7)
 	quoted = append(quoted,
 		"env",
 		"-u", "ANTIGRAVITY_CSRF_TOKEN",
@@ -293,6 +299,9 @@ func wrapScrubbedArgvCommand(argv []string) string {
 		"-u", "ANTIGRAVITY_AGENTAPI_EXE",
 		"ANTIGRAVITY_PLUGIN_SHIM_DIR=/nonexistent-hq-sentinel",
 	)
+	if len(pinConvID) > 0 && strings.TrimSpace(pinConvID[0]) != "" {
+		quoted = append(quoted, "ANTIGRAVITY_CONVERSATION_ID="+shellQuoteSingle(strings.TrimSpace(pinConvID[0])))
+	}
 	if len(argv) > 0 {
 		quoted = append(quoted, shellQuoteSingle(resolveTrustedHQExecutable(argv[0])))
 		for _, a := range argv[1:] {
@@ -302,9 +311,39 @@ func wrapScrubbedArgvCommand(argv []string) string {
 	return strings.Join(quoted, " ")
 }
 
-func wrapScrubbedAutoShellCommand(cmdLine string) string {
+func resolveTrustedHQBinDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("HQ_BIN_DIR")); envDir != "" {
+		return envDir
+	}
+	if exe := resolveTrustedHQExecutable(""); exe != "" {
+		return filepath.Dir(exe)
+	}
+	if rootDir := strings.TrimSpace(os.Getenv("HQ_ROOT_DIR")); rootDir != "" {
+		cand := filepath.Join(rootDir, "bin", "hq")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return filepath.Dir(cand)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cand := filepath.Join(home, ".local", "bin", "hq")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return filepath.Dir(cand)
+		}
+	}
+	return ""
+}
+
+func wrapScrubbedAutoShellCommand(cmdLine string, pinConvID ...string) string {
+	var prefix strings.Builder
+	if binDir := resolveTrustedHQBinDir(); binDir != "" {
+		prefix.WriteString("PATH=" + shellQuoteSingle(binDir) + ":\"$PATH\"; export PATH; ")
+	}
+	if len(pinConvID) > 0 && strings.TrimSpace(pinConvID[0]) != "" {
+		prefix.WriteString("ANTIGRAVITY_CONVERSATION_ID=" + shellQuoteSingle(strings.TrimSpace(pinConvID[0])) + "; export ANTIGRAVITY_CONVERSATION_ID; readonly ANTIGRAVITY_CONVERSATION_ID; ")
+	}
+	body := prefix.String() + cmdLine
 	return "env -u ANTIGRAVITY_CSRF_TOKEN -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_AGENTAPI_EXE " +
-		"ANTIGRAVITY_PLUGIN_SHIM_DIR=/nonexistent-hq-sentinel sh -c " + shellQuoteSingle(cmdLine)
+		"ANTIGRAVITY_PLUGIN_SHIM_DIR=/nonexistent-hq-sentinel sh -c " + shellQuoteSingle(body)
 }
 
 func parseCanonicalHQApprove(cmdLine string) (bin, propID, shaPrefix string, err error) {

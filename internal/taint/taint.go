@@ -167,7 +167,22 @@ func legacyTaintedSessionsPath(vaultDir string) string {
 	return filepath.Join(vaultDir, "memory", "tainted_sessions.json")
 }
 
+// IsFailClosed reports whether this taint record clamps the session to the bottom of the lattice.
+func (r Record) IsFailClosed() bool {
+	return strings.HasPrefix(strings.TrimSpace(r.Source), "fail_closed:") ||
+		(r.Grant != nil && strings.TrimSpace(r.Grant.Profile) == ProfileFailClosed)
+}
+
+func canonicalConvID(convID string) string {
+	return strings.ToLower(strings.TrimSpace(convID))
+}
+
 func convHashHex(convID string) string {
+	sum := sha256.Sum256([]byte(canonicalConvID(convID)))
+	return hex.EncodeToString(sum[:])
+}
+
+func rawConvHashHex(convID string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(convID)))
 	return hex.EncodeToString(sum[:])
 }
@@ -234,6 +249,9 @@ func Mark(ctx context.Context, vaultDir string, rec Record) (Record, error) {
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	if strings.TrimSpace(rec.TaintedAt) == "" {
 		rec.TaintedAt = nowStr
+	}
+	if strings.HasPrefix(rec.Source, "fail_closed:") && rec.Grant == nil {
+		rec.Grant = &SessionGrant{Profile: ProfileFailClosed}
 	}
 	if rec.Grant != nil {
 		rec.SchemaVersion = SchemaVersion
@@ -302,7 +320,37 @@ func Mark(ctx context.Context, vaultDir string, rec Record) (Record, error) {
 				return fmt.Errorf("taint: corrupt existing marker %s: %w", mp, uErr)
 			}
 			existing.ConvID = convID
-			if existing.Grant != nil {
+			// Monotonic downward clamp to bottom of lattice (fail_closed:*) is always permitted
+			// so fenced/superseded workers lose all prior grant or quarantined_reader capabilities (RFC-0033 NI-6).
+			if rec.IsFailClosed() {
+				if existing.IsFailClosed() && existing.Grant != nil && existing.Grant.Profile == ProfileFailClosed {
+					persisted = existing
+					return nil
+				}
+				existing.SchemaVersion = SchemaVersion
+				existing.Source = rec.Source
+				if !strings.HasPrefix(existing.Source, "fail_closed:") {
+					existing.Source = "fail_closed:" + strings.TrimSpace(existing.Source)
+				}
+				grantID := ""
+				if existing.Grant != nil {
+					grantID = existing.Grant.GrantID
+				}
+				existing.Grant = &SessionGrant{
+					GrantID: grantID,
+					Profile: ProfileFailClosed,
+				}
+				existing.UpdatedAt = nowStr
+				updBytes, mErr := json.MarshalIndent(existing, "", "  ")
+				if mErr != nil {
+					return mErr
+				}
+				if wErr := store.WriteAtomic(mp, append(updBytes, '\n'), 0o600); wErr != nil {
+					return wErr
+				}
+				persisted = existing
+				shouldAppendLedger = true
+			} else if existing.Grant != nil {
 				if rec.Grant != nil && rec.Grant.GrantID != existing.Grant.GrantID {
 					return fmt.Errorf("taint: refusing to overwrite immutable session grant %q with %q", existing.Grant.GrantID, rec.Grant.GrantID)
 				}
@@ -312,42 +360,42 @@ func Mark(ctx context.Context, vaultDir string, rec Record) (Record, error) {
 				// Idempotent re-bind of the same grant or event IDs: preserve Grant strictly unchanged.
 				persisted = existing
 				return nil
-			}
-			if rec.Grant != nil {
+			} else if rec.Grant != nil {
 				return fmt.Errorf("taint: refusing to attach grant %q onto already-tainted quarantined_reader session", rec.Grant.Profile)
-			}
-			if existing.SchemaVersion == 0 {
-				existing.SchemaVersion = 1
-			}
-			evMerged, evChanged := mergeSortedUnique(existing.EventIDs, rec.EventIDs)
-			itMerged, itChanged := mergeSortedUnique(existing.ItemKeys, rec.ItemKeys)
-			metaChanged := false
-			if existing.Connector == "" && rec.Connector != "" {
-				existing.Connector = rec.Connector
-				metaChanged = true
-			}
-			if existing.Account == "" && rec.Account != "" {
-				existing.Account = rec.Account
-				metaChanged = true
-			}
-			if existing.BatchID == "" && rec.BatchID != "" {
-				existing.BatchID = rec.BatchID
-				metaChanged = true
-			}
-			if evChanged || itChanged || metaChanged {
-				existing.EventIDs = evMerged
-				existing.ItemKeys = itMerged
-				existing.UpdatedAt = nowStr
-				updBytes, mErr := json.MarshalIndent(existing, "", "  ")
-				if mErr != nil {
-					return mErr
+			} else {
+				if existing.SchemaVersion == 0 {
+					existing.SchemaVersion = 1
 				}
-				if wErr := store.WriteAtomic(mp, append(updBytes, '\n'), 0o600); wErr != nil {
-					return wErr
+				evMerged, evChanged := mergeSortedUnique(existing.EventIDs, rec.EventIDs)
+				itMerged, itChanged := mergeSortedUnique(existing.ItemKeys, rec.ItemKeys)
+				metaChanged := false
+				if existing.Connector == "" && rec.Connector != "" {
+					existing.Connector = rec.Connector
+					metaChanged = true
 				}
-				shouldAppendLedger = true
+				if existing.Account == "" && rec.Account != "" {
+					existing.Account = rec.Account
+					metaChanged = true
+				}
+				if existing.BatchID == "" && rec.BatchID != "" {
+					existing.BatchID = rec.BatchID
+					metaChanged = true
+				}
+				if evChanged || itChanged || metaChanged {
+					existing.EventIDs = evMerged
+					existing.ItemKeys = itMerged
+					existing.UpdatedAt = nowStr
+					updBytes, mErr := json.MarshalIndent(existing, "", "  ")
+					if mErr != nil {
+						return mErr
+					}
+					if wErr := store.WriteAtomic(mp, append(updBytes, '\n'), 0o600); wErr != nil {
+						return wErr
+					}
+					shouldAppendLedger = true
+				}
+				persisted = existing
 			}
-			persisted = existing
 		} else {
 			return openErr
 		}
@@ -421,24 +469,38 @@ func Check(vaultDir, convID string) (Record, bool) {
 			Grant:         &SessionGrant{Profile: ProfileFailClosed},
 		}
 	}
-	if st, lErr := os.Lstat(mp); lErr == nil {
-		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			return failClosedRec("non_regular_taint_marker"), true
+	checkMarker := func(path string) (Record, bool, bool) {
+		st, lErr := os.Lstat(path)
+		if lErr != nil {
+			if os.IsNotExist(lErr) {
+				return Record{}, false, false
+			}
+			return failClosedRec("lstat_error"), true, true
 		}
-		raw, rErr := os.ReadFile(mp)
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return failClosedRec("non_regular_taint_marker"), true, true
+		}
+		raw, rErr := os.ReadFile(path)
 		if rErr != nil {
-			return failClosedRec("unreadable_taint_marker"), true
+			return failClosedRec("unreadable_taint_marker"), true, true
 		}
 		var rec Record
-		if uErr := json.Unmarshal(raw, &rec); uErr != nil || strings.TrimSpace(rec.ConvID) != convID {
-			return failClosedRec("corrupt_taint_marker"), true
+		if uErr := json.Unmarshal(raw, &rec); uErr != nil || !strings.EqualFold(strings.TrimSpace(rec.ConvID), convID) {
+			return failClosedRec("corrupt_taint_marker"), true, true
 		}
 		if strings.HasPrefix(rec.Source, "fail_closed:") && rec.Grant == nil {
 			rec.Grant = &SessionGrant{Profile: ProfileFailClosed}
 		}
-		return rec, true
-	} else if !os.IsNotExist(lErr) {
-		return failClosedRec("lstat_error"), true
+		return rec, true, true
+	}
+	if rec, ok, handled := checkMarker(mp); handled {
+		return rec, ok
+	}
+	// Legacy compatibility: check raw-case hash if convID contains uppercase characters.
+	if legacyHex := rawConvHashHex(convID); legacyHex != convHashHex(convID) {
+		if rec, ok, handled := checkMarker(filepath.Join(taintDir(vaultDir), legacyHex+".json")); handled {
+			return rec, ok
+		}
 	}
 
 	// Append-only ledger failover (<vault>/private/taint/ledger.jsonl): if <sha256>.json was removed,
@@ -481,10 +543,10 @@ func Check(vaultDir, convID string) (Record, bool) {
 				corruptLedger = true
 				break
 			}
-			if strings.TrimSpace(entry.ConvID) != convID {
+			if !strings.EqualFold(strings.TrimSpace(entry.ConvID), convID) {
 				continue
 			}
-			if entry.SchemaVersion >= 2 || strings.TrimSpace(entry.GrantProfile) != "" || strings.TrimSpace(entry.GrantID) != "" {
+			if entry.SchemaVersion >= 2 || strings.TrimSpace(entry.GrantProfile) != "" || strings.TrimSpace(entry.GrantID) != "" || strings.HasPrefix(entry.Source, "fail_closed:") {
 				sawV2Grant = true
 			}
 			if !foundInLedger {
@@ -544,12 +606,14 @@ func Check(vaultDir, convID string) (Record, bool) {
 			if uErr := json.Unmarshal(raw, &legacyMap); uErr != nil {
 				return Record{ConvID: convID, Source: "fail_closed:corrupt_legacy_taint"}, true
 			}
-			if reason, ok := legacyMap[convID]; ok {
-				return Record{
-					SchemaVersion: SchemaVersion,
-					ConvID:        convID,
-					Source:        reason,
-				}, true
+			for k, reason := range legacyMap {
+				if strings.EqualFold(strings.TrimSpace(k), convID) {
+					return Record{
+						SchemaVersion: SchemaVersion,
+						ConvID:        convID,
+						Source:        reason,
+					}, true
+				}
 			}
 		}
 	}

@@ -25,24 +25,20 @@ var (
 	reSingleShellVarOnly   = regexp.MustCompile(`^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$`)
 )
 
-// isSingleHQCommand returns true when cmdLine is a single non-chained invocation of `hq`
-// (via PATH, ./bin/hq, bin/hq, or an absolute path) or scripts/bootstrap.sh.
+// isSingleHQCommand returns true when cmdLine is a single strict-argv invocation of `hq`
+// (without pipes, redirects, command substitution, or leading env overrides) or scripts/bootstrap.sh.
 func isSingleHQCommand(cmdLine string) bool {
-	trimmed := strings.TrimSpace(cmdLine)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r;|&`") {
+	argv, err := strictArgv(cmdLine)
+	if err != nil || len(argv) == 0 {
 		return false
 	}
-	fields := approvals.StripLeadingEnv(strings.Fields(trimmed), false)
-	if len(fields) == 0 {
-		return false
-	}
-	if authz.IsHQBinaryToken(fields[0]) {
-		if len(fields) >= 2 && fields[1] == "exec-sandboxed" {
+	if authz.IsHQBinaryToken(argv[0]) {
+		if len(argv) >= 2 && argv[1] == "exec-sandboxed" {
 			return false
 		}
 		return true
 	}
-	first := filepath.ToSlash(fields[0])
+	first := filepath.ToSlash(argv[0])
 	return first == "./scripts/bootstrap.sh" || first == "scripts/bootstrap.sh"
 }
 

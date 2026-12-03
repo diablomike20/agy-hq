@@ -238,7 +238,7 @@ func IsFrontDeskConversation(vaultDir, convID string) bool {
 		return false
 	}
 	fd, ok := GetFrontDesk(vaultDir)
-	return ok && fd.ConversationID == convID
+	return ok && strings.EqualFold(strings.TrimSpace(fd.ConversationID), convID)
 }
 
 func pendingNestedSubagentsFilePath(vaultDir string) string {

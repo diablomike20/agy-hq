@@ -58,6 +58,7 @@ type Event struct {
 	Status               EventStatus       `json:"status"`
 	LeaseID              string            `json:"leaseId,omitempty"`
 	LeaseConvID          string            `json:"leaseConvId,omitempty"`
+	LeasedAt             string            `json:"leasedAt,omitempty"`
 	LeaseExpiresAt       string            `json:"leaseExpiresAt,omitempty"`
 	AttemptCount         int               `json:"attemptCount"`
 	MaxAttempts          int               `json:"maxAttempts"`
@@ -566,6 +567,14 @@ func Inspect(vaultDir, id string) (Event, error) {
 // batches ready pending events sharing (ScopeKey, SessionID), and persists leased state.
 // Also returns any events newly dropped due to exceeding MaxAttempts on lease expiry.
 func LeaseNextBatches(vaultDir string, now time.Time, leaseTTL time.Duration) ([]LeasedBatch, []Event, error) {
+	batches, dropped, _, err := LeaseNextBatchesWithReaped(vaultDir, now, leaseTTL)
+	return batches, dropped, err
+}
+
+// LeaseNextBatchesWithReaped behaves like LeaseNextBatches and additionally returns every
+// unacknowledged expired lease reaped during this call so callers can fence superseded workers
+// strictly before spawning replacements (RFC-0033 NI-6).
+func LeaseNextBatchesWithReaped(vaultDir string, now time.Time, leaseTTL time.Duration) ([]LeasedBatch, []Event, []ReapedLease, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -574,6 +583,7 @@ func LeaseNextBatches(vaultDir string, now time.Time, leaseTTL time.Duration) ([
 	}
 	var batches []LeasedBatch
 	var dropped []Event
+	var reaped []ReapedLease
 
 	err := withEventsLock(vaultDir, func() error {
 		active, err := loadActiveUnlocked(vaultDir)
@@ -589,40 +599,67 @@ func LeaseNextBatches(vaultDir string, now time.Time, leaseTTL time.Duration) ([
 		var kept []Event
 		var completedAcked []Event
 
-		// 1. Reap expired leases first.
+		// 1. Reap expired or max_runtime-exceeded leases first.
 		for _, ev := range active {
-			if ev.Status == StatusLeased && ev.LeaseExpiresAt != "" {
-				if exp, pErr := parseEventTime(ev.LeaseExpiresAt); pErr == nil && now.After(exp) {
-					dirty = true
-					if ev.Metadata != nil && ev.Metadata["acked"] == "1" {
-						ev.Status = StatusDone
-						ev.UpdatedAt = nowStr
-						ev.LeaseExpiresAt = ""
-						completedAcked = append(completedAcked, ev)
-						continue
-					}
-					ev.AttemptCount++
+			if reapReason, shouldReap := shouldReapLeasedEvent(ev, now); shouldReap {
+				dirty = true
+				if ev.Metadata != nil && ev.Metadata["acked"] == "1" {
+					ev.Status = StatusDone
 					ev.UpdatedAt = nowStr
-					if ev.AttemptCount >= ev.MaxAttempts {
-						ev.Status = StatusDropped
-						ev.LeaseID = ""
-						ev.LeaseConvID = ""
-						ev.LeaseExpiresAt = ""
-						ev.SpawnTokenHash = ""
-						if ev.LastError == "" {
-							ev.LastError = fmt.Sprintf("worker lease expired after %d attempts", ev.AttemptCount)
-						}
-						dropped = append(dropped, ev)
-						continue
-					}
-					ev.Status = StatusPending
-					ev.LeaseID = ""
-					ev.LeaseConvID = ""
 					ev.LeaseExpiresAt = ""
-					ev.SpawnTokenHash = ""
-					ev.AvailableAt = now.Add(retryBackoff(ev.AttemptCount)).UTC().Format(time.RFC3339)
-					ev.LastError = "worker lease expired; requeued for retry"
+					ev.LeasedAt = ""
+					completedAcked = append(completedAcked, ev)
+					continue
 				}
+				prevLeaseID := ev.LeaseID
+				prevConvID := ev.LeaseConvID
+				ev.AttemptCount++
+				ev.UpdatedAt = nowStr
+				if ev.Metadata == nil {
+					ev.Metadata = make(map[string]string)
+				}
+				ev.Metadata["last_fence_reason"] = reapReason
+				// Only record background [Auto] conversations (SessionID == "") for NI-6 fencing.
+				reapedConv := ""
+				if strings.TrimSpace(ev.SessionID) == "" {
+					reapedConv = prevConvID
+					recordReapedConvMeta(ev.Metadata, prevConvID)
+				}
+				maxAtt := ev.MaxAttempts
+				if maxAtt <= 0 {
+					maxAtt = DefaultMaxAttempts
+				}
+				ev.LeaseID = ""
+				ev.LeaseConvID = ""
+				ev.LeasedAt = ""
+				ev.LeaseExpiresAt = ""
+				ev.SpawnTokenHash = ""
+				if ev.AttemptCount >= maxAtt {
+					ev.Status = StatusDropped
+					if ev.LastError == "" {
+						ev.LastError = reapReasonSummary(reapReason, true, ev.AttemptCount)
+					}
+					reaped = append(reaped, ReapedLease{
+						EventID:  ev.ID,
+						LeaseID:  prevLeaseID,
+						ConvID:   reapedConv,
+						ScopeKey: ev.ScopeKey,
+						Reason:   reapReason,
+						Dropped:  true,
+					})
+					dropped = append(dropped, ev)
+					continue
+				}
+				ev.Status = StatusPending
+				ev.AvailableAt = now.Add(retryBackoff(ev.AttemptCount)).UTC().Format(time.RFC3339)
+				ev.LastError = reapReasonSummary(reapReason, false, ev.AttemptCount)
+				reaped = append(reaped, ReapedLease{
+					EventID:  ev.ID,
+					LeaseID:  prevLeaseID,
+					ConvID:   reapedConv,
+					ScopeKey: ev.ScopeKey,
+					Reason:   reapReason,
+				})
 			}
 			kept = append(kept, ev)
 		}
@@ -719,6 +756,7 @@ func LeaseNextBatches(vaultDir string, now time.Time, leaseTTL time.Duration) ([
 			for _, idx := range g.indices {
 				active[idx].Status = StatusLeased
 				active[idx].LeaseID = leaseID
+				active[idx].LeasedAt = nowStr
 				active[idx].LeaseExpiresAt = expStr
 				active[idx].UpdatedAt = nowStr
 				if spawnTokenHash != "" {
@@ -760,7 +798,7 @@ func LeaseNextBatches(vaultDir string, now time.Time, leaseTTL time.Duration) ([
 		return nil
 	})
 
-	return batches, dropped, err
+	return batches, dropped, reaped, err
 }
 
 func formatBatchTitle(evs []Event) string {
@@ -890,10 +928,10 @@ func BindBatchConversation(vaultDir string, eventIDs []string, convID string, no
 		expStr := now.Add(leaseTTL).UTC().Format(time.RFC3339)
 		for i := range active {
 			if idSet[active[i].ID] && active[i].Status == StatusLeased {
-				if active[i].LeaseConvID != "" && active[i].LeaseConvID != convID {
+				if active[i].LeaseConvID != "" && !strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 					return fmt.Errorf("events: batch event %s already bound to conversation %s", active[i].ID, active[i].LeaseConvID)
 				}
-				if active[i].LeaseConvID != convID {
+				if !strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 					active[i].LeaseConvID = convID
 					active[i].LeaseExpiresAt = expStr
 					active[i].UpdatedAt = nowStr
@@ -943,11 +981,11 @@ func BindBatchByToken(vaultDir, rawToken, convID string, now time.Time, leaseTTL
 				continue
 			}
 			// CAS: reject hijacking if already bound to a different conversation
-			if active[i].LeaseConvID != "" && active[i].LeaseConvID != convID {
+			if active[i].LeaseConvID != "" && !strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 				return fmt.Errorf("events: spawn token already bound to another conversation")
 			}
 			matched = true
-			if active[i].LeaseConvID != convID {
+			if !strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 				active[i].LeaseConvID = convID
 				active[i].LeaseExpiresAt = expStr
 				active[i].UpdatedAt = nowStr
@@ -976,7 +1014,7 @@ func ListLeasedByConversation(vaultDir, convID string) ([]Event, error) {
 			return lErr
 		}
 		for _, ev := range active {
-			if ev.Status == StatusLeased && ev.LeaseConvID == convID {
+			if ev.Status == StatusLeased && strings.EqualFold(strings.TrimSpace(ev.LeaseConvID), convID) {
 				out = append(out, ev)
 			}
 		}
@@ -1010,7 +1048,7 @@ func AckWatcherEvents(vaultDir, convID string, itemKeys []string, now time.Time)
 		nowStr := now.UTC().Format(time.RFC3339)
 		changed := false
 		for i := range active {
-			if active[i].Status != StatusLeased || active[i].LeaseConvID != convID {
+			if active[i].Status != StatusLeased || !strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 				continue
 			}
 			if len(keySet) > 0 {
@@ -1071,7 +1109,7 @@ func AckDelegateEvents(vaultDir, convID, requestID string, now time.Time) (int, 
 			if active[i].Status != StatusLeased || active[i].Source != "delegate_action" {
 				continue
 			}
-			if convID != "" && active[i].LeaseConvID != convID {
+			if convID != "" && !strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 				continue
 			}
 			if requestID != "" {
@@ -1117,7 +1155,7 @@ func TryRenewLeaseByConversation(vaultDir, convID string, now time.Time, leaseTT
 		expStr := now.Add(leaseTTL).UTC().Format(time.RFC3339)
 		nowStr := now.UTC().Format(time.RFC3339)
 		for i := range active {
-			if active[i].Status == StatusLeased && active[i].LeaseConvID == convID {
+			if active[i].Status == StatusLeased && strings.EqualFold(strings.TrimSpace(active[i].LeaseConvID), convID) {
 				active[i].LeaseExpiresAt = expStr
 				active[i].UpdatedAt = nowStr
 				changed = true
@@ -1163,6 +1201,7 @@ func DeferBatchOnSpawnError(vaultDir string, eventIDs []string, reason string, q
 			ev.LastError = strings.TrimSpace(reason)
 			ev.LeaseID = ""
 			ev.LeaseConvID = ""
+			ev.LeasedAt = ""
 			ev.LeaseExpiresAt = ""
 			ev.SpawnTokenHash = ""
 			if quotaDeferred {
@@ -1253,7 +1292,7 @@ func FinalizeByConversation(vaultDir, convID string, now time.Time) (completed [
 		var kept []Event
 		changed := false
 		for _, ev := range active {
-			if ev.Status == StatusLeased && ev.LeaseConvID == convID {
+			if ev.Status == StatusLeased && strings.EqualFold(strings.TrimSpace(ev.LeaseConvID), convID) {
 				changed = true
 				requiresAck := ev.Metadata != nil && ev.Metadata["requires_ack"] == "1"
 				acked := ev.Metadata != nil && ev.Metadata["acked"] == "1"
@@ -1262,6 +1301,7 @@ func FinalizeByConversation(vaultDir, convID string, now time.Time) (completed [
 					ev.UpdatedAt = nowStr
 					ev.LeaseID = ""
 					ev.LeaseConvID = ""
+					ev.LeasedAt = ""
 					ev.LeaseExpiresAt = ""
 					ev.SpawnTokenHash = ""
 					maxAtt := ev.MaxAttempts
@@ -1376,7 +1416,7 @@ func AreEventIDsFinishedOrAcked(vaultDir string, eventIDs []string, convID strin
 				// Requeued (StatusPending) after lease expiry; no longer owned by this worker.
 				continue
 			}
-			if convID != "" && ev.LeaseConvID != "" && ev.LeaseConvID != convID {
+			if convID != "" && ev.LeaseConvID != "" && !strings.EqualFold(strings.TrimSpace(ev.LeaseConvID), convID) {
 				// Leased to a superseding retry worker conversation.
 				continue
 			}

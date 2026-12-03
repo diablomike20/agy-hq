@@ -122,6 +122,7 @@ type ExecPolicy struct {
 	Mode                 ExecMode
 	AllowedHQVerbs       []string // canonical "top sub" pairs when Mode == ExecStrictHQOnly
 	PreToolAutoApproveHQ bool     // emit "auto_approve" for verified HQ commands under restricted host presets
+	AllowSandboxBypass   bool     // RFC-0033 NI-5: true only for interactive_task, front_desk, and interactive subagents
 }
 
 // EgressPolicy describes approval, escalation, and outbound communication boundaries.
@@ -237,6 +238,10 @@ func ValidateProfile(p SessionPolicy) error {
 	if p.IngressTrust != IngressOwnerInteractive {
 		if p.Egress.HumanPresenceApprove || p.Egress.InteractiveApprovalPolicy {
 			return fmt.Errorf("authz NI-3 violation: profile %q (ingress=%s) cannot hold human-presence approval or interactive bypass authority", p.Profile, p.IngressTrust)
+		}
+		// NI-5: Unattended No-Prompt Invariant — profiles without an interactive human parent may never request BypassSandbox.
+		if p.IngressTrust != IngressParentSubagent && p.Exec.AllowSandboxBypass {
+			return fmt.Errorf("authz NI-5 violation: profile %q (ingress=%s) cannot hold AllowSandboxBypass authority", p.Profile, p.IngressTrust)
 		}
 	}
 
@@ -429,7 +434,8 @@ func BuildSubagent() SessionPolicy {
 			WorkspaceEditsLeased: true,
 		},
 		Exec: ExecPolicy{
-			Mode: ExecInteractiveShell,
+			Mode:               ExecInteractiveShell,
+			AllowSandboxBypass: true,
 		},
 		Egress: EgressPolicy{
 			AutoProposeOnly: true,
@@ -483,7 +489,8 @@ func BuildFrontDesk() SessionPolicy {
 			VaultMemoryWrite:     true,
 		},
 		Exec: ExecPolicy{
-			Mode: ExecInteractiveShell,
+			Mode:               ExecInteractiveShell,
+			AllowSandboxBypass: true,
 		},
 		Egress: EgressPolicy{
 			HumanPresenceApprove:      true,
@@ -514,7 +521,8 @@ func BuildInteractiveTask() SessionPolicy {
 			VaultMemoryWrite:     true,
 		},
 		Exec: ExecPolicy{
-			Mode: ExecInteractiveShell,
+			Mode:               ExecInteractiveShell,
+			AllowSandboxBypass: true,
 		},
 		Egress: EgressPolicy{
 			HumanPresenceApprove:      true,

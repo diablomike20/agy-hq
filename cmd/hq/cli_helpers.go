@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
+	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/taint"
 	"github.com/zjshen14/agy-hq/internal/vault"
@@ -262,6 +263,22 @@ func denyIfCallerTainted(vaultDir, verb string) {
 	if rec, ok := checkCallerTaintedEnv(vaultDir); ok {
 		fmt.Fprintf(os.Stderr, "hq %s blocked: conversation %s is quarantined (%s)\n", verb, rec.ConvID, rec.Source)
 		os.Exit(1)
+	}
+}
+
+// denyIfCallerFailClosed enforces RFC-0033 NI-6 at CLI entry: any conversation clamped
+// to fail_closed (directly or transitively via a fenced ancestor) is refused for every hq verb
+// other than host-invoked `hq hook ...`.
+func denyIfCallerFailClosed(vaultDir, verb string) {
+	if rec, ok := checkCallerTaintedEnv(vaultDir); ok && rec.IsFailClosed() {
+		fmt.Fprintf(os.Stderr, "hq %s blocked: conversation %s is fenced/fail-closed (%s); stop without further actions\n", verb, rec.ConvID, rec.Source)
+		os.Exit(1)
+	}
+	if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" {
+		if src, fenced := kernel.IsConversationFenced(vaultDir, callerConv); fenced {
+			fmt.Fprintf(os.Stderr, "hq %s blocked: conversation %s is fenced/fail-closed (%s); stop without further actions\n", verb, callerConv, src)
+			os.Exit(1)
+		}
 	}
 }
 

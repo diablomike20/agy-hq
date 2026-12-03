@@ -189,6 +189,60 @@ func headMetaVal(ev events.Event, key string) string {
 	return strings.TrimSpace(ev.Metadata[key])
 }
 
+// RegisteredDreamPrestage allows cmd/hq to wire in-process Dream Packet staging
+// (vault.StageDreamPacket + obs reconcile + RSI mining) without import cycles (RFC-0033 §3.4.1).
+var RegisteredDreamPrestage func(vaultDir, eventID string, now time.Time) (packetDir string, err error)
+
+func runInProcessDreamPrestage(vaultDir string, batch events.LeasedBatch, now time.Time, dryRun bool) (status, packetDir, errMsg string) {
+	head := batchHeadEvent(batch)
+	if head.Source != "gatekeeper" {
+		return "", "", ""
+	}
+	schedID := headMetaVal(head, "schedule_id")
+	if !strings.EqualFold(schedID, "sleep-consolidate") && !strings.EqualFold(strings.TrimSpace(head.Skill), "sleep-consolidate") {
+		return "", "", ""
+	}
+	if prevStatus := headMetaVal(head, "packet_status"); prevStatus != "" {
+		return prevStatus, headMetaVal(head, "packet_dir"), headMetaVal(head, "packet_error")
+	}
+	if dryRun {
+		return "staged", "[dry-run]", ""
+	}
+	if RegisteredDreamPrestage == nil {
+		return "", "", ""
+	}
+	pktDir, err := RegisteredDreamPrestage(vaultDir, head.ID, now)
+	if err != nil || strings.TrimSpace(pktDir) == "" {
+		reason := "empty packetDir"
+		if err != nil {
+			reason = strings.TrimSpace(err.Error())
+		}
+		if len(reason) > 180 {
+			reason = reason[:177] + "..."
+		}
+		_ = events.RecordEventMetadata(vaultDir, batch.EventIDs(), map[string]string{
+			"packet_status": "unavailable",
+			"packet_dir":    "",
+			"packet_error":  reason,
+		}, now)
+		_, _, _ = outbox.Add(vaultDir, outbox.OutboxItem{
+			Tier:        outbox.TierBriefRollup,
+			SourceSkill: "sleep-consolidate",
+			Scope:       batch.ScopeKey,
+			IncidentKey: head.ID,
+			Title:       "Dream Packet pre-stage unavailable: worker running degraded",
+			Summary:     fmt.Sprintf("In-process dream staging failed for %s (%s). Worker spawned with journals-only fallback.", head.ID, reason),
+		}, now)
+		return "unavailable", "", reason
+	}
+	_ = events.RecordEventMetadata(vaultDir, batch.EventIDs(), map[string]string{
+		"packet_status": "staged",
+		"packet_dir":    pktDir,
+		"packet_error":  "",
+	}, now)
+	return "staged", pktDir, ""
+}
+
 func emitDroppedEventAlerts(vaultDir string, dropped []events.Event, now time.Time) {
 	dropped = watcher.RecordPoisonedDrops(vaultDir, dropped, now)
 	for _, d := range dropped {
@@ -200,6 +254,7 @@ func emitDroppedEventAlerts(vaultDir string, dropped []events.Event, now time.Ti
 			Tier:        outbox.TierBriefRollup,
 			SourceSkill: skillName,
 			Scope:       d.ScopeKey,
+			IncidentKey: d.ID,
 			Title:       fmt.Sprintf("Background event dropped after %d failed attempts: %s", d.AttemptCount, d.Title),
 			Summary:     fmt.Sprintf("Event %s (source=%s, scope=%s) exhausted retry budget. Last error: %s", d.ID, d.Source, d.ScopeKey, d.LastError),
 		}, now)
@@ -224,9 +279,17 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 	if now.IsZero() {
 		now = time.Now()
 	}
-	batches, dropped, err := events.LeaseNextBatches(vaultDir, now, events.DefaultLeaseTTL)
+	batches, dropped, reaped, err := events.LeaseNextBatchesWithReaped(vaultDir, now, events.DefaultLeaseTTL)
 	if err != nil {
 		return nil, err
+	}
+	// RFC-0033 NI-6: fence every reaped background [Auto] conversation strictly BEFORE spawning replacements.
+	if !dryRun {
+		for _, r := range reaped {
+			if strings.TrimSpace(r.ConvID) != "" {
+				_ = FenceAutoAttempt(vaultDir, r.ConvID, r.Reason, now)
+			}
+		}
 	}
 	emitDroppedEventAlerts(vaultDir, dropped, now)
 
@@ -352,8 +415,77 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 			}
 		}
 
+		// RFC-0033 NI-6 (fail-closed pre-spawn fence): ensure every previously reaped attempt
+		// across all batch events and any prior/superseded task conversations for this auto slug
+		// are fenced BEFORE spawning a replacement.
+		if !dryRun && head.Source != "channel_inbound" {
+			seenVerify := make(map[string]bool)
+			var toVerify []string
+			addVerify := func(cid string) {
+				cid = strings.TrimSpace(cid)
+				if cid == "" || seenVerify[strings.ToLower(cid)] {
+					return
+				}
+				seenVerify[strings.ToLower(cid)] = true
+				toVerify = append(toVerify, cid)
+			}
+			for _, ev := range batch.Events {
+				if rawReaped := headMetaVal(ev, "reaped_conv_ids"); rawReaped != "" {
+					for _, part := range strings.Split(rawReaped, ",") {
+						addVerify(part)
+					}
+				}
+			}
+			if hadPrev {
+				addVerify(prevTask.ConversationID)
+				for _, sup := range prevTask.SupersededConversationIDs {
+					addVerify(sup)
+				}
+			}
+			fenceReason := headMetaVal(head, "last_fence_reason")
+			if fenceReason == "" {
+				fenceReason = "superseded_by_retry"
+			}
+			var fenceFail error
+			for _, oldCID := range toVerify {
+				if _, already := IsConversationFenced(vaultDir, oldCID); already {
+					continue
+				}
+				if fErr := FenceAutoAttempt(vaultDir, oldCID, fenceReason, now); fErr != nil {
+					fenceFail = fErr
+					break
+				}
+			}
+			if fenceFail != nil {
+				newlyDropped, _ := events.DeferBatchOnSpawnError(vaultDir, ids, "NI-6 pre-spawn fence failed: "+fenceFail.Error(), false, now)
+				emitDroppedEventAlerts(vaultDir, newlyDropped, now)
+				actions = append(actions, fmt.Sprintf("%s (deferred: pre-spawn fence failed: %v)", label, fenceFail))
+				continue
+			}
+		}
+
 		spawnPrompt := batch.Prompt
-		if batch.SpawnToken != "" {
+		if head.Source == "gatekeeper" {
+			preStatus, preDir, preErr := runInProcessDreamPrestage(vaultDir, batch, now, dryRun)
+			switch preStatus {
+			case "staged":
+				spawnPrompt += fmt.Sprintf("\n\nDream Packet: staged (%s; run single unpiped `hq memory verify-transcript <id>` — never request BypassSandbox).", preDir)
+			case "unavailable":
+				spawnPrompt += fmt.Sprintf("\n\nPacket: unavailable (%s). Consolidate from journals and commit with `--verification=skipped`; never request BypassSandbox.", preErr)
+			}
+		}
+		if head.AttemptCount > 0 {
+			maxAtt := head.MaxAttempts
+			if maxAtt <= 0 {
+				maxAtt = events.DefaultMaxAttempts
+			}
+			fenceReason := headMetaVal(head, "last_fence_reason")
+			if fenceReason == "" {
+				fenceReason = "lease_expired"
+			}
+			spawnPrompt += fmt.Sprintf("\n\nAttempt %d of %d. The previous attempt was fenced: %s.", head.AttemptCount+1, maxAtt, fenceReason)
+		}
+		if batch.SpawnToken != "" && head.Source != "channel_inbound" {
 			spawnPrompt = spawnPrompt + "\n\n[hq-spawn:" + batch.SpawnToken + "]"
 		}
 
@@ -407,6 +539,24 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 				}
 			}
 			if !dryRun && head.Source != "channel_inbound" {
+				// Record partially created convIDs into reaped_conv_ids BEFORE fencing so
+				// HasAutoConversationInHistory recognizes failedConvID and NI-6 retries re-verify fail-closed.
+				var failedToFence []string
+				if linkedConvID != "" {
+					failedToFence = append(failedToFence, linkedConvID)
+				}
+				if failedConvID != "" && !strings.EqualFold(failedConvID, linkedConvID) && (!hadPrev || !strings.EqualFold(prevTask.ConversationID, failedConvID)) {
+					failedToFence = append(failedToFence, failedConvID)
+				}
+				if len(failedToFence) > 0 {
+					_ = events.AppendReapedConvIDs(vaultDir, ids, failedToFence, now)
+				}
+				if linkedConvID != "" {
+					_ = FenceAutoAttempt(vaultDir, linkedConvID, "spawn_step2_error", now)
+				}
+				if failedConvID != "" && !strings.EqualFold(failedConvID, linkedConvID) && (!hadPrev || !strings.EqualFold(prevTask.ConversationID, failedConvID)) {
+					_ = FenceAutoAttempt(vaultDir, failedConvID, "spawn_step1_error", now)
+				}
 				if !hadPrev {
 					if linkedConvID != "" {
 						removeTaskBySlugAny(vaultDir, autoSlug)
@@ -434,14 +584,16 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 				actions = append(actions, fmt.Sprintf("%s (bootstrapped Front Desk %s)", label, uuid))
 				continue
 			}
-			if hadPrev && prevTask.ConversationID != "" && prevTask.ConversationID != uuid && !prevTask.Pinned && !HasQueuedSidebarArchive(vaultDir, prevTask.ConversationID) {
-				_ = EnqueueSidebarSync(vaultDir, SidebarSyncQueueItem{
-					ConversationID:  prevTask.ConversationID,
-					TaskSlug:        autoSlug,
-					DesiredArchived: true,
-					NextRetryAt:     now.Add(3 * time.Second).UTC().Format(time.RFC3339),
-					LastError:       "superseded_by_retry",
-				}, now)
+			if hadPrev && prevTask.ConversationID != "" && prevTask.ConversationID != uuid {
+				if !prevTask.Pinned && !HasQueuedSidebarArchive(vaultDir, prevTask.ConversationID) {
+					_ = EnqueueSidebarSync(vaultDir, SidebarSyncQueueItem{
+						ConversationID:  prevTask.ConversationID,
+						TaskSlug:        autoSlug,
+						DesiredArchived: true,
+						NextRetryAt:     now.Add(3 * time.Second).UTC().Format(time.RFC3339),
+						LastError:       "superseded_by_retry",
+					}, now)
+				}
 			}
 			if linkedConvID != uuid {
 				bindSpawnedConv(uuid)

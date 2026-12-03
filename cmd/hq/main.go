@@ -43,6 +43,7 @@ func main() {
 	}
 	if os.Args[1] != "hook" {
 		_ = kernel.RecordLiveLSSession(vaultDir)
+		denyIfCallerFailClosed(vaultDir, os.Args[1])
 	}
 
 	switch os.Args[1] {
@@ -563,7 +564,7 @@ Commands:
   space <create|list|show|build|refresh|sync-goal|note|export-artifact|export>  Persistent interactive Living Spaces (RFC-0027)
   obs <tokens|top|inspect|anomalies|budget|reconcile>  Token, prefix cache, latency & context observability
   models [list|pin|unpin] [--json]    Inspect live Antigravity models, 7d cache hit rates & Vault tier pins
-  memory <status|topics|add-fact|prune-fact|forget|entities|add-entity|lookup|profile|dream-plan|compact|verify-transcript|commit>  4-layer living memory engine
+  memory <status|topics|add-fact|prune-fact|forget|entities|add-entity|lookup|profile|dream|dream-plan|dream-stage|compact|verify-transcript|commit>  4-layer living memory engine
   rsi <mine|record-correction|hypothesize|verify|probes|record-probe|propose|apply|stage-nightly|eval|ablate|export|migrate-overlays|status>  Two-Tier 4-Stage Agent Recursive Self-Improvement engine
   ci <check-pii|check-harness|scrub-history|pre-commit|pre-push|install-hooks>  CI/CD PII & Harness verification
   heartbeat [--dry-run]               Run 0-token gatekeeper pre-check and inbox router once

@@ -48,7 +48,7 @@ var (
 	reLocalCredentialShell = compileLocalCredentialShellRegex()
 	reHeavyBuildTest       = regexp.MustCompile(`(?i)\b(go\s+(?:test|build)|npm\s+(?:test|run\s+build)|pnpm\s+test|pytest|cargo\s+(?:test|build))\b`)
 	reGChatBrowserURL      = regexp.MustCompile(`(?i)(?:chat\.google\.com|mail\.google\.com/chat)`)
-	reHQClaimDesk          = regexp.MustCompile(`(?i)(?:^|[\s;&|])(?:go\s+run\s+\./cmd/hq|(?:\S+/)?hq)\s+claim-desk\b`)
+	reHQClaimDesk          = regexp.MustCompile(`(?i)(?:^|[\s;&|("'` + "`" + `])(?:go\s+run\s+\S*cmd/hq|["'\\]*(?:\S+/)?hq["']*)\s+claim-desk\b`)
 )
 
 func compileLocalCredentialShellRegex() *regexp.Regexp {
@@ -140,9 +140,11 @@ func (c *preToolSessionCtx) isSubagent() bool {
 
 func (c *preToolSessionCtx) authzPolicy() authz.SessionPolicy {
 	if !c.hasAuthz {
+		isFD := kernel.IsFrontDeskConversation(c.vaultDir, c.convID)
 		c.authzPolVal = authz.Resolve(c.vaultDir, c.convID, authz.ResolveHints{
-			IsSubagent:   c.isSubagent(),
-			IsAutoWorker: c.isAuto(),
+			IsFrontDesk:  isFD,
+			IsSubagent:   !isFD && c.isSubagent(),
+			IsAutoWorker: !isFD && c.isAuto(),
 		})
 		c.hasAuthz = true
 	}
@@ -152,6 +154,10 @@ func (c *preToolSessionCtx) authzPolicy() authz.SessionPolicy {
 func (c *preToolSessionCtx) tainted() (string, bool) {
 	pol := c.authzPolicy()
 	return pol.TaintReason, pol.Tainted
+}
+
+func (c *preToolSessionCtx) isUnattendedOrDescendant() bool {
+	return c.isAuto() || hasAutoOrTaintedAncestor(c.vaultDir, c.convID)
 }
 
 func hasAutoOrTaintedAncestor(vaultDir, convID string) bool {
@@ -314,15 +320,35 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 	_ = kernel.RecordLiveLSSession(vaultDir)
 	bindSpawnTokenFromTranscript(vaultDir, payload.ConversationID, payload.LastUserInput, payload.TranscriptPath)
 	convID := payload.ConversationID
-	defer func() {
-		_, _ = events.TryRenewLeaseByConversation(vaultDir, convID, time.Now(), events.DefaultLeaseTTL)
-	}()
-
 	ctx := &preToolSessionCtx{vaultDir: vaultDir, convID: convID}
 
 	if authzPol := ctx.authzPolicy(); authzPol.Profile == authz.ProfileFailClosed {
-		return writePreToolDeny(w, fmt.Sprintf("Blocked by agy-hq Fail-Closed session policy (%s): all tools are disabled because the session authorization grant expired, failed verification, or could not be restored.", authzPol.TaintReason))
+		return writePreToolDeny(w, failClosedDenialMessage(authzPol.TaintReason))
 	}
+	// RFC-0033 NI-6 / P0-3: transitively enforce ancestor fail_closed fences on late-starting child subagents.
+	if fSrc, fenced := kernel.IsConversationFenced(vaultDir, convID); fenced {
+		return writePreToolDeny(w, failClosedDenialMessage(fSrc))
+	}
+
+	// RFC-0033 NI-5: unattended and tainted sessions (and their descendants) may never request BypassSandbox.
+	if reason, blocked := noPromptBypassDenial(payload, ctx); blocked {
+		return writePreToolDeny(w, reason)
+	}
+
+	// RFC-0033 P1-2: positive tool allowlist for `[Auto]` `sleep-consolidate` workers
+	// (blocks send_message, search_web, browser tools, invoke_subagent, run_workflow, schedule, swarm, MCP, etc.).
+	if kernel.IsSleepConsolidateAutoAttempt(vaultDir, payload.ConversationID) {
+		switch payload.ToolCall.Name {
+		case "read_file", "write_file", "edit_file", "grep_search", "find_by_name", "run_command", "update_focus", "update_steps":
+		default:
+			return writePreToolDeny(w, fmt.Sprintf("Blocked by agy-hq sleep-consolidate tool allowlist policy: tool %q is not permitted during nightly consolidation.", payload.ToolCall.Name))
+		}
+	}
+
+	// Only renew active event leases after passing fail-closed and No-Prompt gates.
+	defer func() {
+		_, _ = events.TryRenewLeaseByConversation(vaultDir, convID, time.Now(), events.DefaultLeaseTTL)
+	}()
 
 	if payload.ToolCall.Name == "run_command" {
 		if handled, err := handlePreToolRunCommand(w, vaultDir, payload, ctx); handled || err != nil {
@@ -334,10 +360,17 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 	switch payload.ToolCall.Name {
 	case "read_file", "write_file", "edit_file", "grep_search", "find_by_name":
 		credPaths := protectedCredentialTargets(ctx.canonVault(), ctx.extraCredTargets(), false)
+		_, isTaintedRead := ctx.tainted()
+		blockDreamDir := ctx.isUnattendedOrDescendant() || isTaintedRead
+		dreamDir := filepath.Join(ctx.canonVault(), "memory", "dream")
 		for _, key := range []string{"Path", "SearchPath", "SearchDirectory"} {
 			if rawArg, ok := payload.ToolCall.Args[key].(string); ok && strings.TrimSpace(rawArg) != "" {
-				if matchesAnyPathPrefix(canonicalizeHookPath(vaultDir, rawArg), credPaths) {
+				cp := canonicalizeHookPath(vaultDir, rawArg)
+				if matchesAnyPathPrefix(cp, credPaths) {
 					return writePreToolDeny(w, "Blocked by agy-hq Credential Vault policy: direct LLM access to protected Vault secrets/trust/taint/approvals or roots.json is strictly prohibited across all sessions.")
+				}
+				if blockDreamDir && pathHasPrefix(cp, dreamDir) {
+					return writePreToolDeny(w, "Blocked by agy-hq Dream Packet Isolation policy: unattended [Auto] and quarantined sessions must access staged digests strictly through `hq memory verify-transcript <id>`, never raw file reads under memory/dream/.")
 				}
 			}
 		}
@@ -381,7 +414,7 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 			if vErr := authzPol.EvalHQArgv(argv); vErr != nil {
 				return writePreToolDeny(w, fmt.Sprintf("Blocked by agy-hq %s policy (%s): %v", authzPol.Profile, authzPol.TaintReason, vErr))
 			}
-			scrubbed := map[string]interface{}{"CommandLine": wrapScrubbedArgvCommand(argv)}
+			scrubbed := map[string]interface{}{"CommandLine": wrapScrubbedArgvCommand(argv, payload.ConversationID)}
 			if apprPol, _, _ := approvals.LoadPolicy(vaultDir); authzPol.Exec.PreToolAutoApproveHQ && (apprPol.HostPresetBridge || apprPol.InteractiveGateMode == approvals.InteractiveGateNativeForceAsk) {
 				return writePreToolAutoApproveOverwrite(w, scrubbed)
 			}
@@ -403,8 +436,8 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 
 	// Surgical Per-Question Proposal Preview + Human-Presence Challenge Nonce overwrite on ask_question (RFC-0021 §4.3D)
 	if payload.ToolCall.Name == "ask_question" {
-		if ctx.isAuto() {
-			return writePreToolDeny(w, "Blocked by agy-hq Unattended [Auto] policy: background [Auto] sessions cannot prompt via ask_question; route findings via `hq outbox add` or `hq offer stage`.")
+		if ctx.isUnattendedOrDescendant() {
+			return writePreToolDeny(w, "Blocked by agy-hq Unattended [Auto] policy: background [Auto] sessions and their subagents cannot prompt via ask_question; route findings via `hq outbox add` or `hq offer stage`.")
 		}
 		if pending, err := approvals.List(vaultDir); err == nil && len(pending) > 0 {
 			if matchedID := askQuestionsReferenceProposal(payload.ToolCall.Args, pending); matchedID != "" {
@@ -424,7 +457,7 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 		prompt, _ := payload.ToolCall.Args["Prompt"].(string)
 
 		fd, hasFD := kernel.GetFrontDesk(vaultDir)
-		isFrontDesk := hasFD && payload.ConversationID != "" && fd.ConversationID == payload.ConversationID
+		isFrontDesk := hasFD && payload.ConversationID != "" && strings.EqualFold(strings.TrimSpace(fd.ConversationID), strings.TrimSpace(payload.ConversationID))
 
 		if isFrontDesk {
 			_ = kernel.RecordSubagentSpawn(vaultDir, role, model, prompt)
@@ -451,6 +484,9 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 	}
 
 	if payload.ToolCall.Name == "manage_subagents" {
+		if ctx.isUnattendedOrDescendant() {
+			return writePreToolDeny(w, "Blocked by agy-hq Unattended [Auto] policy: background [Auto] workers cannot manage or terminate subagents.")
+		}
 		action, _ := payload.ToolCall.Args["Action"].(string)
 		if action == "kill" {
 			var convIDs []string
@@ -477,6 +513,9 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 	}
 
 	if payload.ToolCall.Name == "schedule" {
+		if ctx.isUnattendedOrDescendant() {
+			return writePreToolDeny(w, "Blocked by agy-hq Unattended [Auto] policy: background [Auto] workers cannot arm native chat schedules.")
+		}
 		cronExpr, _ := payload.ToolCall.Args["CronExpression"].(string)
 		prompt, _ := payload.ToolCall.Args["Prompt"].(string)
 		if armedID, _ := kernel.RecordArmedTrigger(vaultDir, payload.ConversationID, cronExpr, prompt); armedID != "" && mutatedConsole != nil {
@@ -501,21 +540,42 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 	}
 
 	if payload.ToolCall.Name == "swarm" {
+		if ctx.isUnattendedOrDescendant() {
+			return writePreToolDeny(w, "Blocked by agy-hq Unattended [Auto] policy: background [Auto] workers cannot spawn or manage swarms.")
+		}
 		recordPreToolSwarmCall(vaultDir, payload.ConversationID, payload.ToolCall.Args)
 	}
 
 	fd, hasFD := kernel.GetFrontDesk(vaultDir)
-	isFrontDesk := hasFD && payload.ConversationID != "" && fd.ConversationID == payload.ConversationID
+	isFrontDesk := hasFD && payload.ConversationID != "" && strings.EqualFold(strings.TrimSpace(fd.ConversationID), strings.TrimSpace(payload.ConversationID))
 
 	if !isFrontDesk {
-		if payload.ToolCall.Name == "run_command" && ctx.isAuto() {
+		if payload.ToolCall.Name == "run_command" && ctx.isUnattendedOrDescendant() {
 			cmdLine, _ := payload.ToolCall.Args["CommandLine"].(string)
-			scrubbed := map[string]interface{}{"CommandLine": wrapScrubbedAutoShellCommand(cmdLine)}
-			if isSingleHQCommand(cmdLine) {
-				if apprPol, _, _ := approvals.LoadPolicy(vaultDir); apprPol.HostPresetBridge {
+			if kernel.IsSleepConsolidateAutoAttempt(vaultDir, payload.ConversationID) {
+				argv, aErr := strictArgv(cmdLine)
+				if aErr != nil || len(argv) < 2 || !authz.IsHQBinaryToken(argv[0]) {
+					return writePreToolDeny(w, "Blocked by agy-hq sleep-consolidate strict_hq_only policy: nightly consolidation workers may only execute single unpiped `hq ...` CLI commands via run_command (use `read_file`/`write_file`/`edit_file` for MEMORY.md, memory/topics/, and memory/entities/).")
+				}
+				if !isAllowedSleepConsolidateHQArgv(argv) {
+					return writePreToolDeny(w, fmt.Sprintf("Blocked by agy-hq sleep-consolidate allowlist policy: `hq %s` is not in the permitted consolidation command set.", strings.Join(argv[1:], " ")))
+				}
+				scrubbed := map[string]interface{}{"CommandLine": wrapScrubbedArgvCommand(argv, payload.ConversationID)}
+				if apprPol, _, _ := approvals.LoadPolicy(vaultDir); ctx.authzPolicy().Exec.PreToolAutoApproveHQ && (apprPol.HostPresetBridge || apprPol.InteractiveGateMode == approvals.InteractiveGateNativeForceAsk) {
 					return writePreToolAutoApproveOverwrite(w, scrubbed)
 				}
+				return writePreToolAllowOverwrite(w, scrubbed)
 			}
+			if argv, aErr := strictArgv(cmdLine); aErr == nil && len(argv) >= 1 && authz.IsHQBinaryToken(argv[0]) && !(len(argv) >= 2 && strings.EqualFold(argv[1], "exec-sandboxed")) {
+				scrubbed := map[string]interface{}{"CommandLine": wrapScrubbedArgvCommand(argv, payload.ConversationID)}
+				if len(argv) >= 2 && ctx.authzPolicy().Exec.PreToolAutoApproveHQ {
+					if apprPol, _, _ := approvals.LoadPolicy(vaultDir); apprPol.HostPresetBridge || apprPol.InteractiveGateMode == approvals.InteractiveGateNativeForceAsk {
+						return writePreToolAutoApproveOverwrite(w, scrubbed)
+					}
+				}
+				return writePreToolAllowOverwrite(w, scrubbed)
+			}
+			scrubbed := map[string]interface{}{"CommandLine": wrapScrubbedAutoShellCommand(cmdLine, payload.ConversationID)}
 			return writePreToolAllowOverwrite(w, scrubbed)
 		}
 		return writeAllowWithOptionalCompactionNudge(w, vaultDir, payload)
@@ -535,8 +595,46 @@ func handlePreToolRunCommand(w io.Writer, vaultDir string, payload ToolCallPaylo
 	if isBlockedDelegateGatewayShell(cmdLine) {
 		return true, writePreToolDeny(w, "Blocked by agy-hq Scoped Delegate policy: `hq delegate poll|sync-snapshots|apply-policy|apply-reply` are daemon/approval-only gateways and may never be invoked directly by an LLM session (use `hq delegate configure` to update delegate policies).")
 	}
-	if reHQClaimDesk.MatchString(cmdLine) && (ctx.isSubagent() || ctx.isAuto()) {
-		return true, writePreToolDeny(w, "Blocked by Front Desk Lease Subagent Invariant: subagents and autonomous background workers are ephemeral processes. They must never attempt to claim, adopt, or modify the Front Desk intake lease (claim-desk is strictly prohibited for subagents).")
+	isUnattended := ctx.isUnattendedOrDescendant()
+	_, isTaintedForTamper := ctx.tainted()
+	strictParsedArgv, strictErr := strictArgv(cmdLine)
+	isStrictHQ := strictErr == nil && len(strictParsedArgv) >= 2 && authz.IsHQBinaryToken(strictParsedArgv[0]) && !strings.EqualFold(strictParsedArgv[1], "exec-sandboxed")
+	if isStrictHQ {
+		hqVerb := strings.ToLower(strings.TrimSpace(strictParsedArgv[1]))
+		if hqVerb == "claim-desk" && (ctx.isSubagent() || isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by Front Desk Lease Subagent Invariant: subagents and autonomous background workers are ephemeral processes. They must never attempt to claim, adopt, or modify the Front Desk intake lease (claim-desk is strictly prohibited for subagents).")
+		}
+		if hqVerb == "release-desk" && (ctx.isSubagent() || isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by Front Desk Lease Invariant: subagents, autonomous [Auto] workers, and quarantined sessions cannot release the Front Desk lease.")
+		}
+		if hqVerb == "adopt" && (isUnattended || ctx.isSubagent() || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Session Isolation policy: autonomous [Auto] workers, subagents, and quarantined sessions cannot invoke `hq adopt` to promote or escape session scope.")
+		}
+		if hqVerb == "spawn" && (isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Session Isolation policy: autonomous [Auto] workers and quarantined sessions cannot invoke `hq spawn` to create interactive task conversations.")
+		}
+		if hqVerb == "approve" && (ctx.isSubagent() || isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Human-Presence Approval policy: subagents, autonomous [Auto] runs, and quarantined sessions may never execute `hq approve`.")
+		}
+	} else {
+		if reHQClaimDesk.MatchString(cmdLine) && (ctx.isSubagent() || isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by Front Desk Lease Subagent Invariant: subagents and autonomous background workers are ephemeral processes. They must never attempt to claim, adopt, or modify the Front Desk intake lease (claim-desk is strictly prohibited for subagents).")
+		}
+		if reHQReleaseDeskCmd.MatchString(cmdLine) && (ctx.isSubagent() || isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by Front Desk Lease Invariant: subagents, autonomous [Auto] workers, and quarantined sessions cannot release the Front Desk lease.")
+		}
+		if reHQAdoptCmd.MatchString(cmdLine) && (isUnattended || ctx.isSubagent() || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Session Isolation policy: autonomous [Auto] workers, subagents, and quarantined sessions cannot invoke `hq adopt` to promote or escape session scope.")
+		}
+		if reHQSpawnCmd.MatchString(cmdLine) && (isUnattended || isTaintedForTamper) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Session Isolation policy: autonomous [Auto] workers and quarantined sessions cannot invoke `hq spawn` to create interactive task conversations.")
+		}
+		if (isUnattended || isTaintedForTamper) && reConvIDEnvMutation.MatchString(cmdLine) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Session Identity policy: autonomous [Auto] and quarantined sessions cannot unset or override ANTIGRAVITY_CONVERSATION_ID.")
+		}
+		if (isUnattended || isTaintedForTamper) && reAutoLedgerShell.MatchString(cmdLine) {
+			return true, writePreToolDeny(w, "Blocked by agy-hq Vault Store Integrity policy: autonomous [Auto] and quarantined sessions cannot access kernel ledgers, dream packets, journals, or facts directly via shell (use `hq` CLI verbs).")
+		}
 	}
 	// Universal Credential & Trust Vault Guard: block direct shell reads/mutations of raw OAuth tokens, connectors, taint, trust, approvals/payloads, approval_asks/caps, daemon_token, pii-denylist.txt, or roots.json across ALL sessions
 	if matchesProtectedShellTarget(vaultDir, ctx.canonVault(), ctx.extraCredTargets(), cmdLine) {
@@ -568,17 +666,8 @@ func handlePreToolRunCommand(w io.Writer, vaultDir string, payload ToolCallPaylo
 		return true, writePreToolDeny(w, "Blocked by agy-hq outbound quote-safety policy: double-quoted --body/--message containing '$' risks silent bash variable expansion (e.g. \"$382.34\" -> \"82.34\"). Use --body-stdin with single-quoted heredoc instead: `cat <<'EOF' | ./bin/hq gchat propose --to=\"...\" --body-stdin`.")
 	}
 	isAuto := ctx.isAuto()
-	if isAuto && (strings.Contains(cmdLine, "config.yaml") || strings.Contains(cmdLine, "hq-extension.json")) {
-		if strings.ContainsAny(cmdLine, ">") ||
-			strings.Contains(cmdLine, "sed ") ||
-			strings.Contains(cmdLine, "tee ") ||
-			strings.Contains(cmdLine, "cp ") ||
-			strings.Contains(cmdLine, "mv ") ||
-			strings.Contains(cmdLine, "rm ") ||
-			strings.Contains(cmdLine, "python") ||
-			strings.Contains(cmdLine, "perl") {
-			return true, writePreToolDeny(w, "Blocked by agy-hq policy self-tamper guard: autonomous [Auto] sessions cannot modify config.yaml or hq-extension.json.")
-		}
+	if !isStrictHQ && (isUnattended || isTaintedForTamper) && isProtectedPolicyShellMutation(cmdLine) {
+		return true, writePreToolDeny(w, "Blocked by agy-hq policy self-tamper guard: autonomous [Auto] and quarantined sessions cannot modify config.yaml, triggers.yaml, or hq-extension.json.")
 	}
 
 	pol, _, _ := approvals.LoadPolicy(vaultDir)
@@ -660,7 +749,19 @@ func handlePreToolProtectedWrites(w io.Writer, vaultDir string, payload ToolCall
 		filepath.Join(canonVault, "memory", "watchers"),
 		filepath.Join(canonVault, "memory", "trigger_cursors.json"),
 		filepath.Join(canonVault, "memory", "front_desk.json"),
+		filepath.Join(canonVault, "memory", "front_desk_history.json"),
 		filepath.Join(canonVault, "memory", "tasks.json"),
+		filepath.Join(canonVault, "memory", "tasks_archive.jsonl"),
+		filepath.Join(canonVault, "memory", "nested_conversations.json"),
+		filepath.Join(canonVault, "memory", "pending_nested_subagents.json"),
+		filepath.Join(canonVault, "memory", "pending_subagents.json"),
+		filepath.Join(canonVault, "memory", "pending_swarm_members.json"),
+		filepath.Join(canonVault, "memory", "active_spawners.json"),
+		filepath.Join(canonVault, "memory", "quota_state.json"),
+		filepath.Join(canonVault, "memory", "facts.jsonl"),
+		filepath.Join(canonVault, "memory", "journal"),
+		filepath.Join(canonVault, "memory", "dream"),
+		filepath.Join(canonVault, "memory", "dream_cursor.json"),
 	}
 	for _, rel := range protectedCoreVaultRelTargets {
 		protectedStores = append(protectedStores, filepath.Join(canonVault, rel))
@@ -669,13 +770,14 @@ func handlePreToolProtectedWrites(w io.Writer, vaultDir string, payload ToolCall
 		protectedStores = append(protectedStores, filepath.Join(canonVault, "memory", sub))
 	}
 	if matchesAnyPathPrefix(canonPath, protectedStores) {
-		return true, writePreToolDeny(w, "Blocked by agy-hq integrity policy: direct file writes to pending approval proposals, extension state, RSI hypotheses, durable event/timer/outbox/watcher stores, task/workspace ledgers, or intervention audit logs are prohibited.")
+		return true, writePreToolDeny(w, "Blocked by agy-hq integrity policy: direct file writes to pending approval proposals, extension state, RSI hypotheses, durable event/timer/outbox/watcher/dream stores, task/workspace ledgers, or intervention audit logs are prohibited.")
 	}
 
 	canonCfgPath := filepath.Join(canonVault, "config.yaml")
-	if canonPath == canonCfgPath || filepath.Base(canonPath) == "hq-extension.json" {
-		if ctx.isAuto() {
-			return true, writePreToolDeny(w, "Blocked by agy-hq policy self-tamper guard: autonomous [Auto] sessions cannot modify config.yaml or hq-extension.json.")
+	if isProtectedPolicyFilePath(canonVault, canonPath) {
+		_, isTaintedWriter := ctx.tainted()
+		if ctx.isUnattendedOrDescendant() || isTaintedWriter {
+			return true, writePreToolDeny(w, "Blocked by agy-hq policy self-tamper guard: autonomous [Auto] and quarantined sessions cannot modify config.yaml, triggers.yaml, or hq-extension.json.")
 		}
 		if canonPath == canonCfgPath {
 			simContent := ""

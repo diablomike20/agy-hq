@@ -152,3 +152,26 @@ func TestResolveAllEightProfilesAndExpirationClamp(t *testing.T) {
 		t.Fatalf("expected missing pending grant to clamp to ProfileFailClosed, got %+v", got)
 	}
 }
+
+func TestValidateAllBuiltinProfiles(t *testing.T) {
+	builtins := []SessionPolicy{
+		BuildFailClosed("test"),
+		BuildClassifier(taint.Record{Source: "test", Grant: &taint.SessionGrant{GrantID: "g-c", Profile: "classifier", AllowedHQVerbs: []string{"watch read"}}}),
+		BuildQuarantinedReader(taint.Record{Source: "test"}),
+		BuildScopedDelegate(taint.Record{Source: "test", Grant: &taint.SessionGrant{GrantID: "g-d", Profile: "scoped_delegate", AllowedHQVerbs: []string{"delegate read-request"}}}),
+		BuildSubagent(),
+		BuildUnattendedAuto(),
+		BuildFrontDesk(),
+		BuildInteractiveTask(),
+	}
+	for _, p := range builtins {
+		if err := ValidateProfile(p); err != nil {
+			t.Fatalf("ValidateProfile(%s) failed: %v", p.Profile, err)
+		}
+	}
+	badAuto := BuildUnattendedAuto()
+	badAuto.Exec.AllowSandboxBypass = true
+	if err := ValidateProfile(badAuto); err == nil {
+		t.Fatalf("expected NI-5 ValidateProfile failure when unattended_auto sets AllowSandboxBypass=true")
+	}
+}

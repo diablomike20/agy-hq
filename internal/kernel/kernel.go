@@ -116,6 +116,8 @@ type ActiveTask struct {
 	LastUpdatedAt             string   `json:"lastUpdatedAt"`
 	CompletedAt               string   `json:"completedAt,omitempty"`
 	ArchivedAt                string   `json:"archivedAt,omitempty"`
+	FencedAt                  string   `json:"fencedAt,omitempty"`
+	FenceReason               string   `json:"fenceReason,omitempty"`
 	SidebarArchived           bool     `json:"sidebarArchived,omitempty"`
 	SidebarSyncedAt           string   `json:"sidebarSyncedAt,omitempty"`
 	EventIDs                  []string `json:"eventIds,omitempty"`
@@ -584,7 +586,7 @@ func FindTaskByConversationID(vaultDir, convID string) (ActiveTask, bool) {
 		return ActiveTask{}, false
 	}
 	for _, t := range tasks {
-		if t.ConversationID == convID {
+		if strings.EqualFold(strings.TrimSpace(t.ConversationID), strings.TrimSpace(convID)) {
 			return t, true
 		}
 	}
@@ -600,14 +602,14 @@ func FindTaskAnywhere(vaultDir, target string) (ActiveTask, string, bool) {
 	}
 	if tasks, err := ListTasks(vaultDir); err == nil {
 		for _, t := range tasks {
-			if t.TaskSlug == target || t.ConversationID == target {
+			if t.TaskSlug == target || strings.EqualFold(strings.TrimSpace(t.ConversationID), target) {
 				return t, "hot", true
 			}
 		}
 	}
 	if archived, _, err := ListArchivedTasks(vaultDir, 0); err == nil {
 		for _, t := range archived {
-			if t.TaskSlug == target || t.ConversationID == target {
+			if t.TaskSlug == target || strings.EqualFold(strings.TrimSpace(t.ConversationID), target) {
 				return t, "cold", true
 			}
 		}
@@ -682,14 +684,14 @@ func RegisterTask(vaultDir string, task ActiveTask) error {
 		inTask := task
 		updated := false
 		for i := range tasks {
-			if (inTask.TaskSlug != "" && tasks[i].TaskSlug == inTask.TaskSlug) || (inTask.ConversationID != "" && tasks[i].ConversationID == inTask.ConversationID) {
+			if (inTask.TaskSlug != "" && tasks[i].TaskSlug == inTask.TaskSlug) || (inTask.ConversationID != "" && strings.EqualFold(strings.TrimSpace(tasks[i].ConversationID), strings.TrimSpace(inTask.ConversationID))) {
 				prevConvID := tasks[i].ConversationID
 				effKind := strings.ToLower(strings.TrimSpace(inTask.Kind))
 				if effKind == "" {
 					effKind = tasks[i].EffectiveKind()
 				}
 				isAutoReactivation := effKind == "auto" && inTask.Status == "active" &&
-					(tasks[i].Status != "active" || (inTask.ConversationID != "" && inTask.ConversationID != tasks[i].ConversationID))
+					(tasks[i].Status != "active" || (inTask.ConversationID != "" && !strings.EqualFold(strings.TrimSpace(inTask.ConversationID), strings.TrimSpace(tasks[i].ConversationID))))
 				if inTask.TaskSlug == "" {
 					inTask.TaskSlug = tasks[i].TaskSlug
 				}
@@ -705,8 +707,9 @@ func RegisterTask(vaultDir string, task ActiveTask) error {
 				if inTask.Title == "" {
 					inTask.Title = tasks[i].Title
 				}
-				if inTask.Kind == "" {
-					inTask.Kind = tasks[i].Kind
+				if inTask.Kind == "" || tasks[i].EffectiveKind() == "auto" {
+					// Never allow an existing [Auto] attempt to be promoted to Kind="task" (RFC-0033 P0-1).
+					inTask.Kind = tasks[i].EffectiveKind()
 				}
 				if inTask.Scope == "" {
 					inTask.Scope = tasks[i].Scope
@@ -740,7 +743,18 @@ func RegisterTask(vaultDir string, task ActiveTask) error {
 					inTask.ArchivedAt = ""
 					inTask.CompletedAt = ""
 					inTask.SidebarArchived = false
+					if isAutoReactivation && inTask.ConversationID != "" && !strings.EqualFold(strings.TrimSpace(inTask.ConversationID), strings.TrimSpace(prevConvID)) {
+						inTask.FencedAt = ""
+						inTask.FenceReason = ""
+					} else if inTask.FencedAt == "" && tasks[i].FencedAt != "" {
+						inTask.FencedAt = tasks[i].FencedAt
+						inTask.FenceReason = tasks[i].FenceReason
+					}
 				} else {
+					if inTask.FencedAt == "" && tasks[i].FencedAt != "" {
+						inTask.FencedAt = tasks[i].FencedAt
+						inTask.FenceReason = tasks[i].FenceReason
+					}
 					if inTask.CompletedAt == "" {
 						inTask.CompletedAt = tasks[i].CompletedAt
 					}

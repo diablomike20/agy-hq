@@ -18,6 +18,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/obs"
 	"github.com/zjshen14/agy-hq/internal/outbox"
+	"github.com/zjshen14/agy-hq/internal/taint"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/version"
 	"github.com/zjshen14/agy-hq/internal/workspace"
@@ -151,6 +152,13 @@ func HandleSessionStart(r io.Reader, w io.Writer, vaultDir string) error {
 				if nested || isSwarmWorkerPayload(payload, firstUserInputRaw) {
 					// Known nested descendant subagent, /swarm worker, or workflow/agentapi worker: do NOT register into tasks.json!
 					isSubagent = true
+					// RFC-0033 P0-3: propagate parent fail_closed fence immediately to late-starting child subagents.
+					if fSrc, fenced := kernel.IsConversationFenced(vaultDir, payload.ConversationID); fenced {
+						_ = taint.MarkSession(vaultDir, payload.ConversationID, fSrc)
+						authzPol = authz.BuildFailClosed(fSrc)
+						isTaintedStart = true
+						attemptSuperseded = true
+					}
 				} else if sub, found := kernel.PopPendingSubagentForCaller(vaultDir, payload.ConversationID, promptText, 3*time.Minute); found {
 					isSubagent = true
 					modelName := sub.Model
@@ -194,7 +202,7 @@ func HandleSessionStart(r io.Reader, w io.Writer, vaultDir string) error {
 			(!hasMatchedTask && !isSubagent && !isFrontDeskExisting &&
 				hasAutoOrSpawnEvidence(vaultDir, payload.ConversationID, firstUserInputRaw, promptText))
 		leanAuto = isSubagent || isAutoWorker || isTaintedStart || attemptSuperseded
-		isFrontDesk = !leanAuto && !hasQueuedArchive && (existing.ConversationID == payload.ConversationID || (!ok && shouldAutoClaimVacantFrontDesk(payload, vaultDir)))
+		isFrontDesk = !leanAuto && !hasQueuedArchive && (strings.EqualFold(strings.TrimSpace(existing.ConversationID), strings.TrimSpace(payload.ConversationID)) || (!ok && shouldAutoClaimVacantFrontDesk(payload, vaultDir)))
 		if isTaintedStart && authzPol.Profile == authz.ProfileQuarantinedReader {
 			zone2Sections = append(zone2Sections, "## 🛡️ Active Role: Quarantined Triage Worker (TAINTED)\n- Untrusted external channel content is in scope. Private Vault memory (`MEMORY.md`, wiki topics, facts) is withheld, and outbound commands are restricted to `hq offer stage` and `hq outbox add`.")
 		}

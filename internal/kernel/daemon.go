@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -36,9 +37,13 @@ type ScheduleTrigger struct {
 	Prompt                 string   `json:"prompt,omitempty"`
 	PrecheckCmd            []string `json:"precheckCmd,omitempty"`
 	PrecheckTimeoutMs      int      `json:"precheckTimeoutMs,omitempty"`
+	MaxAttempts            int      `json:"maxAttempts,omitempty"`
+	MaxRuntime             string   `json:"maxRuntime,omitempty"`
 	DedupMode              string   `json:"dedupMode,omitempty"` // none | exit_zero_nonempty | stdout_sha256
 	Delivery               string   `json:"delivery,omitempty"`  // interrupt | interrupt_on_breach | brief_rollup | ideas_feed | silent_ledger
 	Enabled                *bool    `json:"enabled,omitempty"`
+	DeclaredEnabled        *bool    `json:"declaredEnabled,omitempty"` // Original triggers.yaml state before extensions.json overrides (RFC-0033 §6)
+	HasScheduleOverride    bool     `json:"hasScheduleOverride,omitempty"`
 	CatchUp                string   `json:"catchUp,omitempty"` // none (default) | last
 	Source                 string   `json:"source,omitempty"`  // "core" | "pack:<name>"
 }
@@ -205,6 +210,16 @@ func parseScheduleField(s *ScheduleTrigger, line string) {
 		s.Skill = val
 	case "precheck_cmd":
 		s.PrecheckCmd = parseTriggersStringList(rawVal)
+	case "precheck_timeout_ms":
+		if n, err := strconv.Atoi(val); err == nil && n > 0 {
+			s.PrecheckTimeoutMs = n
+		}
+	case "max_attempts":
+		if n, err := strconv.Atoi(val); err == nil && n > 0 {
+			s.MaxAttempts = n
+		}
+	case "max_runtime":
+		s.MaxRuntime = strings.TrimSpace(val)
 	case "dedup_mode":
 		s.DedupMode = val
 	case "tz_mode":
@@ -327,9 +342,14 @@ func ParseTriggersContent(content string) (*TriggersConfig, error) {
 	return cfg, nil
 }
 
-// ParseTriggersFile reads and parses a triggers YAML file.
+// ParseTriggersFile reads and parses a triggers YAML file without following symlinks.
 func ParseTriggersFile(path string) (*TriggersConfig, error) {
-	data, err := os.ReadFile(path)
+	f, err := store.OpenReadNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -459,10 +479,13 @@ func LoadEffectiveTriggers(vaultDir string) (*TriggersConfig, error) {
 
 	extState, _ := extension.LoadVaultState(vaultDir)
 	for i := range schedules {
+		decl := schedules[i].IsEnabled()
+		schedules[i].DeclaredEnabled = &decl
 		if ov, ok := extState.LookupScheduleOverride(schedules[i].ID); ok {
 			if ov.Enabled != nil {
 				b := *ov.Enabled
 				schedules[i].Enabled = &b
+				schedules[i].HasScheduleOverride = true
 			}
 			if strings.TrimSpace(ov.Cron) != "" {
 				schedules[i].Cron = strings.TrimSpace(ov.Cron)
