@@ -397,6 +397,7 @@ func Init(vaultDir, templateDir string) ([]string, error) {
 		filepath.Join(vaultDir, "memory", "topics"),
 		filepath.Join(vaultDir, "memory", "entities"),
 		filepath.Join(vaultDir, "memory", "journal"),
+		filepath.Join(vaultDir, "memory", "dream"),
 		filepath.Join(vaultDir, "memory", "pending"),
 		filepath.Join(vaultDir, "memory", "outbox"),
 		filepath.Join(vaultDir, "memory", "proposals"),

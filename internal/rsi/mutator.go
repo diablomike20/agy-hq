@@ -100,14 +100,16 @@ type RSIAdvisory struct {
 // ObservationContext is the bounded, PII-scrubbed, taint-verified evidence packet returned by
 // `hq rsi context <obs-id> --json` for grounded semantic synthesis (0 extra files on disk).
 type ObservationContext struct {
-	Observation        FrictionEvent `json:"observation"`
-	TargetSkill        string        `json:"targetSkill"`
-	TargetFile         string        `json:"targetFile,omitempty"`
-	CurrentTargetText  string        `json:"currentTargetText,omitempty"`
-	TranscriptExcerpts []string      `json:"transcriptExcerpts,omitempty"`
-	PriorTombstones    []string      `json:"priorTombstones,omitempty"`
-	ActiveRuleCount    int           `json:"activeRuleCount"`
-	MaxRulesForTarget  int           `json:"maxRulesForTarget"`
+	Observation           FrictionEvent `json:"observation"`
+	TargetSkill           string        `json:"targetSkill"`
+	TargetFile            string        `json:"targetFile,omitempty"`
+	CurrentTargetText     string        `json:"currentTargetText,omitempty"`
+	TranscriptExcerpts    []string      `json:"transcriptExcerpts,omitempty"`
+	PriorTombstones       []string      `json:"priorTombstones,omitempty"`
+	ActiveRuleCount       int           `json:"activeRuleCount"`
+	MaxRulesForTarget     int           `json:"maxRulesForTarget"`
+	UnreadableTranscripts int           `json:"unreadableTranscripts,omitempty"`
+	Degraded              bool          `json:"degraded,omitempty"`
 }
 
 // HypothesisInput is the structured JSON schema accepted by `hq rsi hypothesize --from-json`.
@@ -973,7 +975,12 @@ func BuildObservationContext(rootDir, vaultDir, obsID string) (*ObservationConte
 			return true
 		}
 		steps, trTainted, pErr := transcript.ParseSteps(rec.TranscriptPath, rec.StepStartIdx)
-		if pErr != nil || trTainted || len(steps) == 0 {
+		if pErr != nil {
+			ctx.UnreadableTranscripts++
+			ctx.Degraded = true
+			return true
+		}
+		if trTainted || len(steps) == 0 {
 			return true
 		}
 		seenConv[rec.ConversationID] = true

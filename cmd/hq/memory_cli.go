@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/delegates"
-	"github.com/zjshen14/agy-hq/internal/hooks"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/rsi"
 	"github.com/zjshen14/agy-hq/internal/vault"
@@ -155,11 +154,18 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 			fmt.Printf("%d. [%s · score=%.2f] %s\n   %s\n   %s\n", i+1, h.Layer, h.Score, h.Title, h.Provenance, h.Snippet)
 		}
 
+	case "dream":
+		runMemoryDreamCLI(vaultDir, rest)
+
+	case "dream-stage":
+		runMemoryDreamStageCLI(rootDir, vaultDir, rest)
+
 	case "dream-plan":
 		fs := flag.NewFlagSet("memory dream-plan", flag.ExitOnError)
 		precheck := fs.Bool("precheck", false, "Emit empty stdout when idle or concise 1-line summary when delta exists (gatekeeper exit_zero_nonempty)")
 		sinceStr := fs.String("since", "", "Optional lookback duration (e.g. 24h, 72h) or RFC3339 timestamp")
 		limit := fs.Int("limit", 15, "Maximum salient conversations to include")
+		full := fs.Bool("full", false, "Include full filesModified lists in JSON output (default compact)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		_ = fs.Parse(rest)
 
@@ -169,9 +175,10 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 			os.Exit(1)
 		}
 		plan, err := vault.BuildDreamPlan(vaultDir, vault.DreamPlanOptions{
-			Since: since,
-			Now:   time.Now().UTC(),
-			Limit: *limit,
+			Since:   since,
+			Now:     time.Now().UTC(),
+			Limit:   *limit,
+			Compact: !*full,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq memory dream-plan failed: %v\n", err)
@@ -295,16 +302,8 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "add-fact":
-		// Block unattended [Auto] workers except sleep-consolidate from mutating durable facts directly.
-		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" {
-			if t, ok := kernel.FindTaskByConversationID(vaultDir, callerConv); ok && t.EffectiveKind() == "auto" {
-				lowerMeta := strings.ToLower(t.TaskSlug + " " + t.Title)
-				if !strings.Contains(lowerMeta, "sleep-consolidate") && !strings.Contains(lowerMeta, "sleep_consolidate") {
-					fmt.Fprintln(os.Stderr, "hq memory add-fact denied: unattended [Auto] workers cannot write durable facts directly; route durable lessons through nightly sleep-consolidate")
-					os.Exit(1)
-				}
-			}
-		}
+		// RFC-0033 DC-1: unattended [Auto] workers must hold the active dream run.
+		requireAutoDreamHolder(vaultDir, "memory add-fact")
 		fs := flag.NewFlagSet("memory add-fact", flag.ExitOnError)
 		id := fs.String("id", "", "Optional explicit fact ID")
 		topic := fs.String("topic", "", "Fact topic category (e.g., architecture, workflow, investing)")
@@ -348,6 +347,7 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("Added fact %s [%s]: %s\n", fact.ID, fact.Topic, fact.Statement)
 
 	case "prune-fact":
+		requireAutoDreamHolder(vaultDir, "memory prune-fact")
 		if len(rest) < 1 {
 			fmt.Fprintln(os.Stderr, "usage: hq memory prune-fact <fact-id> [--superseded-by=<new-id>]")
 			os.Exit(1)
@@ -364,6 +364,7 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("Pruned fact %s (valid_to=%s)\n", pruned.ID, *pruned.ValidTo)
 
 	case "compact":
+		requireAutoDreamHolder(vaultDir, "memory compact")
 		fs := flag.NewFlagSet("memory compact", flag.ExitOnError)
 		noSidebar := fs.Bool("no-sidebar", false, "Skip Antigravity sidebar archive sync")
 		_ = fs.Parse(rest)
@@ -407,18 +408,13 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 			len(memRep.ArchivedProgress), memRep.ArchivedJournals, memRep.ArchivedBriefs)
 
 	case "verify-transcript":
-		if len(rest) < 1 {
-			fmt.Fprintln(os.Stderr, "usage: hq memory verify-transcript <conv-id-or-path>")
-			os.Exit(1)
-		}
-		digest, err := hooks.VerifyTranscript(rest[0], vaultDir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "hq memory verify-transcript failed: %v\n", err)
-			os.Exit(1)
-		}
-		printJSONUnescaped(digest)
+		runMemoryVerifyTranscriptCLI(vaultDir, rest)
 
 	case "forget":
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintf(os.Stderr, "hq memory forget denied: autonomous [Auto] sessions cannot run destructive forget/pii-denylist operations\n")
+			os.Exit(exitCodeDreamNotHolder)
+		}
 		posQ, flagArgs := splitFirstPositionalAndFlags(rest)
 		fs := flag.NewFlagSet("memory forget", flag.ExitOnError)
 		query := fs.String("query", "", "Substring or fact ID to scrub across facts, MEMORY.md, topics, entities, notes, journals, progress, obs, and rsi")
@@ -468,6 +464,7 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "add-entity":
+		requireAutoDreamHolder(vaultDir, "memory add-entity")
 		fs := flag.NewFlagSet("memory add-entity", flag.ExitOnError)
 		slug := fs.String("slug", "", "Entity slug (defaults to kebab-case of --name)")
 		name := fs.String("name", "", "Display name")
@@ -552,16 +549,13 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 			pArgs = rest[1:]
 		}
 		// Block unattended [Auto] workers from accessing private/profile.md
-		// (only nightly sleep-consolidate may invoke `set` for verified backfill).
-		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" {
-			if t, ok := kernel.FindTaskByConversationID(vaultDir, callerConv); ok && t.EffectiveKind() == "auto" {
-				lowerMeta := strings.ToLower(t.TaskSlug + " " + t.Title)
-				isDream := strings.Contains(lowerMeta, "sleep-consolidate") || strings.Contains(lowerMeta, "sleep_consolidate")
-				if !(isDream && action == "set") {
-					fmt.Fprintf(os.Stderr, "hq memory profile %s denied: unattended [Auto] workers cannot access private/profile.md\n", action)
-					os.Exit(1)
-				}
+		// (only the active dream run holder may invoke `set` for verified backfill; RFC-0033 DC-1).
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			if action != "set" {
+				fmt.Fprintf(os.Stderr, "hq memory profile %s denied: unattended [Auto] workers cannot access private/profile.md\n", action)
+				os.Exit(1)
 			}
+			requireAutoDreamHolder(vaultDir, "memory profile set")
 		}
 		switch action {
 		case "get", "list", "show":
@@ -660,42 +654,10 @@ func runMemoryCLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "commit":
-		fs := flag.NewFlagSet("memory commit", flag.ExitOnError)
-		msg := fs.String("message", "", "Optional commit message for the private Vault git repository")
-		msgShort := fs.String("m", "", "Alias for --message")
-		asJSON := fs.Bool("json", false, "Output JSON")
-		_ = fs.Parse(rest)
-		m := strings.TrimSpace(*msg)
-		if m == "" {
-			m = strings.TrimSpace(*msgShort)
-		}
-		// Advance dream cursor strictly inside `hq memory commit` (before git commit so working tree stays clean).
-		_ = vault.AdvanceDreamCursor(vaultDir, strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")), time.Now().UTC())
-		committed, err := vault.CommitVault(vaultDir, m)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "hq memory commit failed: %v\n", err)
-			os.Exit(1)
-		}
-		sha := ""
-		if out, sErr := vault.SanitizedGitCommand(vaultDir, "rev-parse", "--short=12", "HEAD").Output(); sErr == nil {
-			sha = strings.TrimSpace(string(out))
-		}
-		if *asJSON {
-			printJSON(map[string]interface{}{
-				"vaultDir":  vaultDir,
-				"committed": committed,
-				"commit":    sha,
-			})
-			return
-		}
-		if committed {
-			fmt.Printf("Committed private Vault changes (%s) in %s\n", sha, vaultDir)
-		} else {
-			fmt.Printf("Private Vault working tree clean (HEAD %s) in %s\n", sha, vaultDir)
-		}
+		runMemoryCommitCLI(vaultDir, rest)
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown memory subcommand: %s (expected status, topics, search, dream-plan, eval, add-fact, prune-fact, compact, verify-transcript, forget, entities, add-entity, lookup, profile, commit)\n", sub)
+		fmt.Fprintf(os.Stderr, "unknown memory subcommand: %s (expected status, topics, search, dream, dream-stage, dream-plan, eval, add-fact, prune-fact, compact, verify-transcript, forget, entities, add-entity, lookup, profile, commit)\n", sub)
 		os.Exit(1)
 	}
 }

@@ -22,23 +22,27 @@ type DreamCursor struct {
 
 // DreamPlanOptions configures BuildDreamPlan.
 type DreamPlanOptions struct {
-	Since time.Time
-	Now   time.Time
-	Limit int
+	Since   time.Time
+	Until   time.Time // Optional strict upper bound for pinned snapshot plans (RFC-0033 P1-3)
+	Now     time.Time
+	Limit   int
+	Compact bool // RFC-0033: replace filesModified array with filesModifiedCount
 }
 
 // DreamConversationItem summarizes one salient non-ephemeral, untainted conversation since the last cursor.
 type DreamConversationItem struct {
-	ConversationID string   `json:"conversationId"`
-	Turns          int      `json:"turns"`
-	TotalSteps     int      `json:"totalSteps"`
-	ToolErrors     int      `json:"toolErrors"`
-	PreToolDenials int      `json:"preToolDenials"`
-	FilesModified  []string `json:"filesModified,omitempty"`
-	TranscriptPath string   `json:"transcriptPath,omitempty"`
-	LastTimestamp  string   `json:"lastTimestamp"`
-	PromptSample   string   `json:"promptSample,omitempty"`
-	Salience       int      `json:"salience"`
+	ConversationID     string   `json:"conversationId"`
+	Turns              int      `json:"turns"`
+	TotalSteps         int      `json:"totalSteps"`
+	FirstStepIdx       int      `json:"firstStepIdx,omitempty"`
+	ToolErrors         int      `json:"toolErrors"`
+	PreToolDenials     int      `json:"preToolDenials"`
+	FilesModified      []string `json:"filesModified,omitempty"`
+	FilesModifiedCount int      `json:"filesModifiedCount,omitempty"`
+	TranscriptPath     string   `json:"transcriptPath,omitempty"`
+	LastTimestamp      string   `json:"lastTimestamp"`
+	PromptSample       string   `json:"promptSample,omitempty"`
+	Salience           int      `json:"salience"`
 }
 
 // DreamPlan is the deterministic, 0-token consolidation blueprint emitted by `hq memory dream-plan`.
@@ -160,14 +164,36 @@ func BuildDreamPlan(vaultDir string, opts DreamPlanOptions) (*DreamPlan, error) 
 	}
 
 	type convAgg struct {
-		item    DreamConversationItem
-		fileSet map[string]bool
+		item         DreamConversationItem
+		fileSet      map[string]bool
+		hasStepStart bool
+		minStepStart int
 	}
 	byConv := make(map[string]*convAgg)
 	skippedTainted := 0
 	skippedEphemeralSet := make(map[string]bool)
 
+	// Filter tainted (taint.Check) and ephemeral (hot+cold tasks) conversations up front so
+	// SalientCount and limit slots only reflect eligible conversations (RFC-0033 P1-4).
+	excludedCache := make(map[string]string)
+	isExcluded := func(cid string) string {
+		if r, ok := excludedCache[cid]; ok {
+			return r
+		}
+		if ex, reason := IsConversationTaintedOrEphemeral(vaultDir, cid); ex {
+			excludedCache[cid] = reason
+			return reason
+		}
+		excludedCache[cid] = ""
+		return ""
+	}
+
 	_ = WalkJournals(vaultDir, since, false, func(_ string, rec JournalRecord) bool {
+		if !opts.Until.IsZero() {
+			if ts, ok := parseAnyTimestamp(rec.Timestamp); ok && ts.After(opts.Until) {
+				return true
+			}
+		}
 		if rec.TaintedSession {
 			skippedTainted++
 			return true
@@ -178,6 +204,14 @@ func BuildDreamPlan(vaultDir string, opts DreamPlanOptions) (*DreamPlan, error) 
 		}
 		if ephemeralConvs[cid] {
 			skippedEphemeralSet[cid] = true
+			return true
+		}
+		if reason := isExcluded(cid); reason != "" {
+			if reason == "ephemeral_task" {
+				skippedEphemeralSet[cid] = true
+			} else {
+				skippedTainted++
+			}
 			return true
 		}
 
@@ -192,6 +226,10 @@ func BuildDreamPlan(vaultDir string, opts DreamPlanOptions) (*DreamPlan, error) 
 			byConv[cid] = agg
 		}
 		agg.item.Turns++
+		if !agg.hasStepStart || rec.StepStartIdx < agg.minStepStart {
+			agg.minStepStart = rec.StepStartIdx
+			agg.hasStepStart = true
+		}
 		if rec.StepCount > agg.item.TotalSteps {
 			agg.item.TotalSteps = rec.StepCount
 		}
@@ -222,7 +260,11 @@ func BuildDreamPlan(vaultDir string, opts DreamPlanOptions) (*DreamPlan, error) 
 	var salient []DreamConversationItem
 	for _, agg := range byConv {
 		sort.Strings(agg.item.FilesModified)
-		sal := agg.item.Turns + 2*len(agg.item.FilesModified) + 2*agg.item.ToolErrors + 3*agg.item.PreToolDenials
+		agg.item.FilesModifiedCount = len(agg.item.FilesModified)
+		if agg.hasStepStart && agg.minStepStart > 0 {
+			agg.item.FirstStepIdx = agg.minStepStart
+		}
+		sal := agg.item.Turns + 2*agg.item.FilesModifiedCount + 2*agg.item.ToolErrors + 3*agg.item.PreToolDenials
 		lowerPrompt := strings.ToLower(agg.item.PromptSample)
 		for _, cue := range []string{"prefer", "always", "never", "remember", "rule", "convention", "don't", "do not"} {
 			if strings.Contains(lowerPrompt, cue) {
@@ -231,6 +273,9 @@ func BuildDreamPlan(vaultDir string, opts DreamPlanOptions) (*DreamPlan, error) 
 			}
 		}
 		agg.item.Salience = sal
+		if opts.Compact {
+			agg.item.FilesModified = nil
+		}
 		salient = append(salient, agg.item)
 	}
 	sort.Slice(salient, func(i, j int) bool {

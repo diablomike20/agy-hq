@@ -13,6 +13,10 @@ import (
 	"github.com/zjshen14/agy-hq/internal/watcher"
 )
 
+// RegisteredDreamHealthSummary allows cmd/hq to wire vault.FormatDreamRunHealth into
+// MonitorHealthSummary without creating a kernel -> vault import cycle.
+var RegisteredDreamHealthSummary func(vaultDir string, now time.Time) string
+
 // ConnectorHealthItem summarizes one connector's local precheck/auth state (0-token, no network).
 type ConnectorHealthItem struct {
 	Connector     string `json:"connector"`
@@ -27,10 +31,11 @@ type ConnectorHealthItem struct {
 // MonitorHealthSummary is a 0-token dead-man's-switch snapshot of daemon & connector health
 // assembled strictly from local Vault state files.
 type MonitorHealthSummary struct {
-	DaemonAlive     bool                  `json:"daemonAlive"`
-	LastHeartbeatAt string                `json:"lastHeartbeatAt,omitempty"`
-	HeartbeatStale  bool                  `json:"heartbeatStale,omitempty"`
-	Connectors      []ConnectorHealthItem `json:"connectors,omitempty"`
+	DaemonAlive          bool                  `json:"daemonAlive"`
+	LastHeartbeatAt      string                `json:"lastHeartbeatAt,omitempty"`
+	HeartbeatStale       bool                  `json:"heartbeatStale,omitempty"`
+	Connectors           []ConnectorHealthItem `json:"connectors,omitempty"`
+	NightlyConsolidation string                `json:"nightlyConsolidation,omitempty"`
 }
 
 const daemonHeartbeatStaleThreshold = 30 * time.Minute
@@ -168,6 +173,9 @@ func BuildMonitorHealthSummary(vaultDir string, now time.Time) MonitorHealthSumm
 	for _, k := range keys {
 		sum.Connectors = append(sum.Connectors, *agg[k])
 	}
+	if RegisteredDreamHealthSummary != nil {
+		sum.NightlyConsolidation = RegisteredDreamHealthSummary(vaultDir, now)
+	}
 	return sum
 }
 
@@ -219,17 +227,24 @@ func (s MonitorHealthSummary) FormatLine(now time.Time) string {
 		daemonPart = fmt.Sprintf("daemon: stopped (last heartbeat @ %s)", formatCompactClock(s.LastHeartbeatAt, loc))
 	}
 
-	if len(s.Connectors) == 0 {
+	var tail []string
+	if len(s.Connectors) > 0 {
+		var cParts []string
+		for _, c := range s.Connectors {
+			lastOK := formatCompactClock(c.LastOKAt, loc)
+			if c.Status == "ok" {
+				cParts = append(cParts, fmt.Sprintf("%s: ok @ %s", c.Connector, lastOK))
+			} else {
+				cParts = append(cParts, fmt.Sprintf("%s: %s (last ok %s)", c.Connector, c.Status, lastOK))
+			}
+		}
+		tail = append(tail, strings.Join(cParts, ", "))
+	}
+	if strings.TrimSpace(s.NightlyConsolidation) != "" {
+		tail = append(tail, strings.TrimSpace(s.NightlyConsolidation))
+	}
+	if len(tail) == 0 {
 		return daemonPart
 	}
-	var cParts []string
-	for _, c := range s.Connectors {
-		lastOK := formatCompactClock(c.LastOKAt, loc)
-		if c.Status == "ok" {
-			cParts = append(cParts, fmt.Sprintf("%s: ok @ %s", c.Connector, lastOK))
-		} else {
-			cParts = append(cParts, fmt.Sprintf("%s: %s (last ok %s)", c.Connector, c.Status, lastOK))
-		}
-	}
-	return daemonPart + " | " + strings.Join(cParts, ", ")
+	return daemonPart + " | " + strings.Join(tail, " | ")
 }

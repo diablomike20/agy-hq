@@ -40,11 +40,12 @@ type JournalRecord struct {
 
 // CompactMemoryReport summarizes a unified memory compaction & lifecycle archival pass.
 type CompactMemoryReport struct {
-	FactsBefore      int      `json:"factsBefore"`
-	FactsAfter       int      `json:"factsAfter"`
-	ArchivedProgress []string `json:"archivedProgress,omitempty"`
-	ArchivedJournals int      `json:"archivedJournals"`
-	ArchivedBriefs   int      `json:"archivedBriefs"`
+	FactsBefore        int      `json:"factsBefore"`
+	FactsAfter         int      `json:"factsAfter"`
+	ArchivedProgress   []string `json:"archivedProgress,omitempty"`
+	ArchivedJournals   int      `json:"archivedJournals"`
+	ArchivedBriefs     int      `json:"archivedBriefs"`
+	PrunedDreamPackets int      `json:"prunedDreamPackets,omitempty"`
 }
 
 // WalkJournals iterates over hot memory/journal/YYYY-MM-DD/*.json records (skipping "archive" dir)
@@ -383,5 +384,6 @@ func CompactMemory(vaultDir string, activeTaskSlugs []string, now time.Time) (*C
 	if bErr == nil {
 		rep.ArchivedBriefs = archBriefs
 	}
+	rep.PrunedDreamPackets = PruneOldDreamPackets(vaultDir, DefaultDreamPacketRetentionDays*24*time.Hour, now)
 	return rep, nil
 }

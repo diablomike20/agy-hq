@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zjshen14/agy-hq/internal/extension"
+	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/rsi"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/webui"
@@ -20,34 +21,44 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 
 	switch sub {
 	case "mine":
+		requireAutoDreamHolder(vaultDir, "rsi mine")
 		fs := flag.NewFlagSet("rsi mine", flag.ExitOnError)
 		sinceStr := fs.String("since", "watermark", "Lookback duration (watermark, 24h, 168h, or 0s/all)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		_ = fs.Parse(args)
 
 		var events []rsi.FrictionEvent
+		var stats rsi.MineStats
 		var err error
 		mode := strings.ToLower(strings.TrimSpace(*sinceStr))
 		switch mode {
 		case "", "watermark":
-			events, err = rsi.MineSinceWatermark(rootDir, vaultDir)
+			events, stats, err = rsi.MineSinceWatermarkWithStats(rootDir, vaultDir)
 		case "0s", "0", "all":
-			events, err = rsi.Mine(rootDir, vaultDir, 0)
+			events, stats, err = rsi.MineWithStats(rootDir, vaultDir, 0)
 		default:
 			d, pErr := parseFlexibleDuration(*sinceStr)
 			if pErr != nil {
 				fmt.Fprintf(os.Stderr, "hq rsi mine invalid --since %q: %v\n", *sinceStr, pErr)
 				os.Exit(1)
 			}
-			events, err = rsi.Mine(rootDir, vaultDir, d)
+			events, stats, err = rsi.MineWithStats(rootDir, vaultDir, d)
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq rsi mine failed: %v\n", err)
 			os.Exit(1)
 		}
 		if *asJSON {
-			printJSON(events)
+			printJSON(map[string]interface{}{
+				"events":                events,
+				"readableTranscripts":   stats.ReadableTranscripts,
+				"unreadableTranscripts": stats.UnreadableTranscripts,
+				"degraded":              stats.Degraded,
+			})
 			return
+		}
+		if stats.Degraded {
+			fmt.Fprintf(os.Stderr, "SANDBOX_DEGRADED: %d transcript(s) not readable from this session (host-wide mining runs during daemon dream-stage)\n", stats.UnreadableTranscripts)
 		}
 		fmt.Printf("RSI Stage 1 (Mine): %d deduplicated friction event(s) in local/memory/rsi/observations.jsonl\n", len(events))
 		for _, ev := range events {
@@ -77,6 +88,9 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 			printJSON(pkt)
 			return
 		}
+		if pkt.Degraded {
+			fmt.Fprintf(os.Stderr, "SANDBOX_DEGRADED: %d transcript(s) not readable from this session\n", pkt.UnreadableTranscripts)
+		}
 		fmt.Printf("Observation Context: %s (%s · skill:%s · target:%s · activeRules:%d/%d)\n",
 			pkt.Observation.ID, pkt.Observation.Category, pkt.TargetSkill, pkt.TargetFile, pkt.ActiveRuleCount, pkt.MaxRulesForTarget)
 		fmt.Printf("  Excerpt: %s\n", pkt.Observation.ErrorExcerpt)
@@ -91,6 +105,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "record-correction":
+		requireAutoDreamHolder(vaultDir, "rsi record-correction")
 		fs := flag.NewFlagSet("rsi record-correction", flag.ExitOnError)
 		skill := fs.String("skill", "", "Target named skill slug (e.g. gchat, morning-brief)")
 		summary := fs.String("summary", "", "Concise summary of the user workflow correction")
@@ -113,6 +128,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("Recorded user correction %s for skill %q (status: %s)\n", ev.ID, ev.SkillOrPkg, ev.Status)
 
 	case "hypothesize":
+		requireAutoDreamHolder(vaultDir, "rsi hypothesize")
 		targetObs, flagArgs := splitFirstPositionalAndFlags(args)
 		fs := flag.NewFlagSet("rsi hypothesize", flag.ExitOnError)
 		obsFlag := fs.String("obs", "", "Optional observation ID or fingerprint")
@@ -178,6 +194,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "verify":
+		requireAutoDreamHolder(vaultDir, "rsi verify")
 		rsiID, fs, asJSON := parseRSIIDAndJSONFlag("rsi verify", "usage: hq rsi verify <rsi-id> [--json]", args, nil)
 		_ = fs
 		h, err := rsi.Verify(rootDir, vaultDir, rsiID)
@@ -219,6 +236,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "record-probe":
+		requireAutoDreamHolder(vaultDir, "rsi record-probe")
 		var passed *bool
 		var summary *string
 		posID, _, asJSON := parseRSIIDAndJSONFlag("rsi record-probe", "usage: hq rsi record-probe <rsi-id> --passed=true|false [--summary=\"...\"] [--json]", args, func(fs *flag.FlagSet) {
@@ -237,6 +255,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("Recorded behavioral safety probe for %s (passed=%v, diffSha=%s)\n", h.ID, h.SafetyProbePassed, shortPrefix(h.SafetyProbeDiffSHA, 12))
 
 	case "propose":
+		requireAutoDreamHolder(vaultDir, "rsi propose")
 		var convID *string
 		rsiID, _, _ := parseRSIIDAndJSONFlag("rsi propose", "usage: hq rsi propose <rsi-id> [--conv=<conv-id>]", args, func(fs *flag.FlagSet) {
 			convID = fs.String("conv", "", "Optional conversation ID")
@@ -252,6 +271,11 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("  Approve with: %s approve %s --sha256=%s\n", displayHQCmd(rootDir), prop.ID, shortPrefix(prop.SHA256, 12))
 
 	case "apply":
+		denyIfCallerTainted(vaultDir, "rsi apply")
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintln(os.Stderr, "hq rsi apply denied: autonomous [Auto] workers cannot directly apply RSI proposals")
+			os.Exit(1)
+		}
 		var expectSHA *string
 		rsiID, _, _ := parseRSIIDAndJSONFlag("rsi apply", "usage: hq rsi apply <rsi-id> --expect-diff-sha256=<prefix>", args, func(fs *flag.FlagSet) {
 			expectSHA = fs.String("expect-diff-sha256", "", "Expected diff SHA-256 prefix from verified proposal")
@@ -265,6 +289,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Print(out)
 
 	case "stage-nightly":
+		requireAutoDreamHolder(vaultDir, "rsi stage-nightly")
 		fs := flag.NewFlagSet("rsi stage-nightly", flag.ExitOnError)
 		maxProp := fs.Int("max", 2, "Maximum Ring-2 RSI proposals to stage per nightly run")
 		convID := fs.String("conv", "", "Optional conversation ID")
@@ -321,6 +346,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "ablate":
+		requireAutoDreamHolder(vaultDir, "rsi ablate")
 		fs := flag.NewFlagSet("rsi ablate", flag.ExitOnError)
 		model := fs.String("model", "", "Target upgraded model ID to ablate older model-scoped rules against")
 		asJSON := fs.Bool("json", false, "Output JSON")
@@ -340,6 +366,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "compact":
+		requireAutoDreamHolder(vaultDir, "rsi compact")
 		fs := flag.NewFlagSet("rsi compact", flag.ExitOnError)
 		maxAgeStr := fs.String("max-age", "7d", "Archive draft hypotheses older than this duration (e.g. 7d, 168h)")
 		asJSON := fs.Bool("json", false, "Output JSON")
@@ -384,6 +411,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		}
 
 	case "export":
+		requireAutoDreamHolder(vaultDir, "rsi export")
 		fs := flag.NewFlagSet("rsi export", flag.ExitOnError)
 		upstream := fs.Bool("upstream", false, "Export clean Vault rule/hypothesis into Tier 2 upstream PR branch")
 		convID := fs.String("conv", "", "Optional conversation ID")
@@ -422,6 +450,7 @@ func runRSICLI(rootDir, vaultDir string, args []string) {
 		fmt.Printf("  Approve with: %s approve %s --sha256=%s\n", displayHQCmd(rootDir), prop.ID, shortPrefix(prop.SHA256, 12))
 
 	case "migrate-overlays":
+		requireAutoDreamHolder(vaultDir, "rsi migrate-overlays")
 		fs := flag.NewFlagSet("rsi migrate-overlays", flag.ExitOnError)
 		asJSON := fs.Bool("json", false, "Output JSON")
 		_ = fs.Parse(args)

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -361,17 +360,14 @@ func parseTranscriptTurnMetrics(transcriptPath string, stepStartIdx int) (transc
 	return tm, obsAcc.Finish()
 }
 
-// VerifyTranscript resolves a conversation ID, journal JSON file path, or raw transcript.jsonl path
-// and produces a 0-token ground-truth verification digest for nightly dreaming consolidation.
+// VerifyTranscript reads a raw conversation transcript via the unified vault digest builder
+// and produces a 0-token unbounded ground-truth verification digest.
 func VerifyTranscript(target string, vaultDir string) (*TranscriptVerificationDigest, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return nil, fmt.Errorf("conversation ID or transcript/journal path is required")
 	}
-
-	var convID string
-	var transcriptPath string
-
+	var convID, transcriptPath string
 	if info, err := os.Stat(target); err == nil && !info.IsDir() {
 		if strings.HasSuffix(strings.ToLower(target), ".json") {
 			data, err := os.ReadFile(target)
@@ -388,172 +384,34 @@ func VerifyTranscript(target string, vaultDir string) (*TranscriptVerificationDi
 			transcriptPath = target
 		}
 	}
-
 	if transcriptPath == "" {
 		if convID == "" {
 			convID = target
 		}
-		// 1. Check journal files in local/memory/journal/*/<convID>-*.json for a recorded transcriptPath
-		journalRoot := filepath.Join(vaultDir, "memory", "journal")
-		if dateDirs, err := os.ReadDir(journalRoot); err == nil {
-			for i := len(dateDirs) - 1; i >= 0; i-- {
-				d := dateDirs[i]
-				if !d.IsDir() || d.Type()&os.ModeSymlink != 0 || d.Name() == "archive" {
-					continue
-				}
-				files, _ := os.ReadDir(filepath.Join(journalRoot, d.Name()))
-				for _, f := range files {
-					if strings.HasPrefix(f.Name(), convID+"-") && strings.HasSuffix(f.Name(), ".json") {
-						if b, err := os.ReadFile(filepath.Join(journalRoot, d.Name(), f.Name())); err == nil {
-							var je JournalEntry
-							if json.Unmarshal(b, &je) == nil && je.TranscriptPath != "" {
-								transcriptPath = je.TranscriptPath
-								break
-							}
-						}
-					}
-				}
-				if transcriptPath != "" {
-					break
-				}
-			}
-		}
-		// 1b. Fallback to compacted cold journal archives (memory/journal/archive/*.jsonl)
-		if transcriptPath == "" {
-			transcriptPath = vault.FindArchivedTranscriptPath(vaultDir, convID)
-		}
-		// 2. Fallback to standard Antigravity brain directory
-		if transcriptPath == "" {
-			artDir := vault.ResolveArtifactDir(convID)
-			if artDir != "" {
-				candidate1 := filepath.Join(artDir, ".system_generated", "logs", "transcript.jsonl")
-				candidate2 := filepath.Join(artDir, "transcript.jsonl")
-				if _, err := os.Stat(candidate1); err == nil {
-					transcriptPath = candidate1
-				} else if _, err := os.Stat(candidate2); err == nil {
-					transcriptPath = candidate2
-				} else {
-					transcriptPath = candidate1
-				}
-			}
-		}
+		transcriptPath, _ = vault.ResolveConversationTranscriptAndStepStart(vaultDir, convID, time.Time{})
 	}
-
 	if transcriptPath == "" {
 		return nil, fmt.Errorf("could not resolve transcriptPath for %q", target)
 	}
-
-	digest := &TranscriptVerificationDigest{
-		ConversationID: convID,
-		TranscriptPath: transcriptPath,
+	d, err := vault.BuildTranscriptDigest(vaultDir, convID, transcriptPath, 0, 0, true)
+	if err != nil {
+		return nil, err
 	}
-
-	var toolOrder []string
-	toolSeen := make(map[string]bool)
-	var fileOrder []string
-	fileSeen := make(map[string]bool)
-
-	lastPlannerHadTools := false
-	lastPlannerHadRunCommand := false
-
-	if err := transcript.ScanRawSteps(transcriptPath, 4*1024*1024, func(_ int, step transcript.RawStep) bool {
-		digest.TotalSteps++
-
-		if step.Type == "USER_INPUT" && strings.TrimSpace(step.Content) != "" {
-			if cleaned := store.TruncateRunesWithSuffix(transcript.CleanUserPrompt(step.Content), 303, "..."); cleaned != "" {
-				digest.UserInputs = append(digest.UserInputs, cleaned)
-			}
-		}
-
-		if transcript.IsStepError(step.Status, step.Content, lastPlannerHadTools, lastPlannerHadRunCommand) {
-			digest.ToolErrorCount++
-			errSummary := strings.TrimSpace(step.Content)
-			if idx := strings.Index(errSummary, "Command exited with code "); idx >= 0 {
-				errSummary = strings.TrimSpace(errSummary[idx:])
-			}
-			errSummary = store.TruncateRunesWithSuffix(strings.ReplaceAll(errSummary, "\n", " "), 243, "...")
-			digest.Errors = append(digest.Errors, TranscriptStepError{
-				StepIndex: step.StepIndex,
-				Type:      step.Type,
-				Summary:   errSummary,
-			})
-		}
-
-		if step.Type == "PLANNER_RESPONSE" {
-			if resp := strings.TrimSpace(step.Content); resp != "" {
-				digest.FinalResponse = store.TruncateRunesWithSuffix(resp, 603, "...")
-			}
-			lastPlannerHadTools = len(step.ToolCalls) > 0
-			lastPlannerHadRunCommand = false
-		}
-
-		for _, tc := range step.ToolCalls {
-			if tc.Name != "" && !toolSeen[tc.Name] {
-				toolSeen[tc.Name] = true
-				toolOrder = append(toolOrder, tc.Name)
-			}
-			if tc.Name == "run_command" {
-				lastPlannerHadRunCommand = true
-			}
-			if tc.Name == "write_file" || tc.Name == "edit_file" {
-				if p, ok := tc.Args["Path"].(string); ok && p != "" && !fileSeen[p] {
-					fileSeen[p] = true
-					fileOrder = append(fileOrder, p)
-				}
-			}
-			if tc.Name == "run_command" {
-				if cmdStr, ok := tc.Args["CommandLine"].(string); ok && strings.TrimSpace(cmdStr) != "" {
-					digest.CommandsExecuted = append(digest.CommandsExecuted, store.TruncateRunesWithSuffix(strings.TrimSpace(cmdStr), 163, "..."))
-				}
-			}
-		}
-		return true
-	}); err != nil {
-		return nil, fmt.Errorf("open transcript %s: %w", transcriptPath, err)
+	errs := make([]TranscriptStepError, 0, len(d.Errors))
+	for _, e := range d.Errors {
+		errs = append(errs, TranscriptStepError{StepIndex: e.StepIndex, Type: e.Type, Summary: e.Summary})
 	}
-
-	digest.ToolsUsed = toolOrder
-	digest.FilesModified = fileOrder
-
-	if digest.ToolErrorCount > 0 {
-		digest.DiscrepancyWarnings = append(digest.DiscrepancyWarnings,
-			fmt.Sprintf("Ground-truth transcript recorded %d tool/command error step(s); verify that the final claim resolved these errors.", digest.ToolErrorCount))
-	}
-	for _, fp := range digest.FilesModified {
-		if !isModifiedFilePresentOnDisk(fp, vaultDir) {
-			digest.DiscrepancyWarnings = append(digest.DiscrepancyWarnings,
-				fmt.Sprintf("File %s was written/edited during the session but no longer exists on disk.", fp))
-		}
-	}
-
-	return digest, nil
-}
-
-// isModifiedFilePresentOnDisk checks whether fp exists at its recorded path or, if fp was inside an
-// isolated git worktree (`.../worktrees/<wtName>/<relPath>`) that has since been merged and removed,
-// whether `<rootDir>/<relPath>` exists in the primary checkout.
-func isModifiedFilePresentOnDisk(fp string, vaultDir string) bool {
-	if _, err := os.Stat(fp); err == nil {
-		return true
-	}
-	slashPath := filepath.ToSlash(filepath.Clean(fp))
-	const marker = "/worktrees/"
-	if idx := strings.Index(slashPath, marker); idx >= 0 {
-		after := slashPath[idx+len(marker):]
-		if slashIdx := strings.IndexByte(after, '/'); slashIdx > 0 && slashIdx+1 < len(after) {
-			relPath := filepath.FromSlash(after[slashIdx+1:])
-			candidates := []string{
-				filepath.Join(filepath.Dir(filepath.Clean(vaultDir)), relPath),
-			}
-			if rootDir, err := vault.ResolveRoot(); err == nil && rootDir != "" {
-				candidates = append(candidates, filepath.Join(rootDir, relPath))
-			}
-			for _, c := range candidates {
-				if _, err := os.Stat(c); err == nil {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return &TranscriptVerificationDigest{
+		ConversationID:      d.ConversationID,
+		TranscriptPath:      d.TranscriptPath,
+		TotalSteps:          d.TotalSteps,
+		UserInputs:          d.UserInputs,
+		ToolsUsed:           d.ToolsUsed,
+		FilesModified:       d.FilesModified,
+		CommandsExecuted:    d.CommandsExecuted,
+		ToolErrorCount:      d.ToolErrorCount,
+		Errors:              errs,
+		FinalResponse:       d.FinalResponse,
+		DiscrepancyWarnings: d.DiscrepancyWarnings,
+	}, nil
 }

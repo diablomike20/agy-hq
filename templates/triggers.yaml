@@ -27,6 +27,8 @@ schedules:
     mode: daemon_gatekeeper
     tier: deep-medium
     precheck_cmd: ["hq", "memory", "dream-plan", "--precheck"]
+    max_attempts: 2
+    max_runtime: 45m
     dedup_mode: exit_zero_nonempty
     delivery: silent_ledger
     skill: sleep-consolidate

@@ -796,6 +796,13 @@ func runObsCLI(vaultDir string, args []string) {
 			cfg.CritContextTokens = *setCritCtx
 			updated = true
 		}
+		if updated || targetMaxSpawns > 0 || *resetCircuit {
+			denyIfCallerTainted(vaultDir, "obs budget")
+			if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+				fmt.Fprintln(os.Stderr, "hq obs budget denied: autonomous [Auto] workers cannot modify budget limits or circuit breakers")
+				os.Exit(1)
+			}
+		}
 		if updated {
 			if err := obs.SaveBudgetConfig(vaultDir, cfg); err != nil {
 				fmt.Fprintf(os.Stderr, "hq obs budget save failed: %v\n", err)
@@ -865,13 +872,35 @@ func runObsCLI(vaultDir string, args []string) {
 			os.Exit(1)
 		}
 		_ = webui.SyncMarkdownConsole(vaultDir)
+		selfConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+		seenTx := make(map[string]bool)
+		unreadable := 0
+		_ = vault.WalkJournals(vaultDir, time.Now().UTC().Add(-48*time.Hour), false, func(_ string, rec vault.JournalRecord) bool {
+			if rec.TranscriptPath == "" || seenTx[rec.TranscriptPath] {
+				return true
+			}
+			if selfConv != "" && strings.EqualFold(strings.TrimSpace(rec.ConversationID), selfConv) {
+				return true
+			}
+			seenTx[rec.TranscriptPath] = true
+			if _, stErr := os.Stat(rec.TranscriptPath); stErr != nil {
+				unreadable++
+			}
+			return len(seenTx) < 16
+		})
+		degraded := unreadable > 0
 		if *asJSON {
 			printJSON(map[string]interface{}{
-				"repairedTasks": repaired,
-				"cleanedCount":  len(removed),
-				"cleanedSlugs":  removed,
+				"repairedTasks":         repaired,
+				"cleanedCount":          len(removed),
+				"cleanedSlugs":          removed,
+				"degraded":              degraded,
+				"unreadableTranscripts": unreadable,
 			})
 			return
+		}
+		if degraded {
+			fmt.Fprintf(os.Stderr, "SANDBOX_DEGRADED: %d transcript(s) not readable from this session (host-wide reconcile runs during daemon dream-stage)\n", unreadable)
 		}
 		fmt.Printf("Reconciled subagent DAG attribution (%d task(s) updated, %d nested/workflow leak(s) cleaned)\n", repaired, len(removed))
 

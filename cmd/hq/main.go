@@ -41,6 +41,7 @@ func main() {
 	if !isPreToolHook {
 		kernel.BackfillFrontDeskProjectID(vaultDir)
 	}
+	registerDreamKernelHooks(rootDir)
 	if os.Args[1] != "hook" {
 		_ = kernel.RecordLiveLSSession(vaultDir)
 		denyIfCallerFailClosed(vaultDir, os.Args[1])

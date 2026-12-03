@@ -348,9 +348,23 @@ func attributeFaultLayer(parentConvID, modelName string, firstFailStepIdx int, w
 	return FaultWorkerACIOrSkill
 }
 
+// MineStats records transcript readability diagnostics during RSI mining (RFC-0033 §3.4.4).
+type MineStats struct {
+	ReadableTranscripts   int  `json:"readableTranscripts"`
+	UnreadableTranscripts int  `json:"unreadableTranscripts"`
+	Degraded              bool `json:"degraded"`
+}
+
 // MineSinceWatermark runs Mine starting from the last committed sleep-consolidate watermark
 // (scanning all unarchived hot journals when no dream cursor exists yet).
 func MineSinceWatermark(rootDir, vaultDir string) ([]FrictionEvent, error) {
+	evs, _, err := MineSinceWatermarkWithStats(rootDir, vaultDir)
+	return evs, err
+}
+
+// MineSinceWatermarkWithStats runs MineSinceWatermark and returns transcript readability stats
+// so callers can surface SANDBOX_DEGRADED loudly when sibling transcripts cannot be opened.
+func MineSinceWatermarkWithStats(rootDir, vaultDir string) ([]FrictionEvent, MineStats, error) {
 	now := time.Now().UTC()
 	cur := vault.LoadDreamCursor(vaultDir)
 	var since time.Duration
@@ -361,7 +375,7 @@ func MineSinceWatermark(rootDir, vaultDir string) ([]FrictionEvent, error) {
 			}
 		}
 	}
-	return Mine(rootDir, vaultDir, since)
+	return MineWithStats(rootDir, vaultDir, since)
 }
 
 // RecordCorrection silently persists an explicit user workflow correction as a high-priority
@@ -470,6 +484,16 @@ func conversationGrossTokens(obsIdx *obs.ObsIndex, convID string) int64 {
 // persisting impact-weighted FrictionEvents to local/memory/rsi/observations.jsonl and updating
 // causal Canary records in archive.jsonl.
 func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error) {
+	evs, _, err := MineWithStats(rootDir, vaultDir, since)
+	return evs, err
+}
+
+// MineWithStats scans Vault journals, transcripts, and interventions and returns both the
+// deduplicated FrictionEvents and transcript readability diagnostics (RFC-0033 §3.4.4).
+func MineWithStats(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, MineStats, error) {
+	var stats MineStats
+	seenReadable := make(map[string]bool)
+	seenUnreadable := make(map[string]bool)
 	existing, _ := LoadObservations(vaultDir)
 	priorByFP := make(map[string]FrictionEvent, len(existing))
 	byFP := make(map[string]*FrictionEvent, len(existing))
@@ -666,7 +690,11 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 		}
 
 		if je.TranscriptPath != "" {
-			mineTranscript(je, parentConv, defaultSkill, vaultSkills, turnTainted, upsert, observedFingerprintsThisRun)
+			if ok := mineTranscript(je, parentConv, defaultSkill, vaultSkills, turnTainted, upsert, observedFingerprintsThisRun); ok {
+				seenReadable[je.TranscriptPath] = true
+			} else {
+				seenUnreadable[je.TranscriptPath] = true
+			}
 		}
 		return true
 	})
@@ -920,13 +948,16 @@ func Mine(rootDir, vaultDir string, since time.Duration) ([]FrictionEvent, error
 		}
 	}
 	if err := SaveObservations(vaultDir, result); err != nil {
-		return result, err
+		return result, stats, err
 	}
 
 	// 4. Update causal Canary records & GUARD regression checks in local/memory/rsi/archive.jsonl
 	_ = updateCanaryRecords(rootDir, vaultDir, observedCleanSkills, observedSkillStats, observedFingerprintsThisRun)
 
-	return result, nil
+	stats.ReadableTranscripts = len(seenReadable)
+	stats.UnreadableTranscripts = len(seenUnreadable)
+	stats.Degraded = stats.UnreadableTranscripts > 0
+	return result, stats, nil
 }
 
 type skillWindowStats struct {
@@ -968,10 +999,13 @@ func mineTranscript(
 	initialTainted bool,
 	upsert func(cat FrictionCategory, fault AttributionFaultLayer, skillOrPkg, toolName, cmdPat, errExcerpt, recovery, origin string, wasted int, convID, parentConv, modelName, ts string, tainted bool),
 	observedFPs map[string]bool,
-) {
+) bool {
 	steps, transcriptTainted, err := transcript.ParseSteps(je.TranscriptPath, je.StepStartIdx)
-	if err != nil || len(steps) == 0 {
-		return
+	if err != nil {
+		return false
+	}
+	if len(steps) == 0 {
+		return true
 	}
 	tainted := initialTainted || transcriptTainted
 
@@ -1069,6 +1103,7 @@ func mineTranscript(
 			tainted,
 		)
 	}
+	return true
 }
 
 // inferSkillForStep attributes the failing step to its own command/file target FIRST (RFC-0029 D10),

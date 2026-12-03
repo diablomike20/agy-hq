@@ -17,7 +17,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic schema version for the private local/ Vault.
-const CurrentSchemaVersion = 12
+const CurrentSchemaVersion = 13
 
 // SchemaState is persisted at local/memory/schema_version.json.
 type SchemaState struct {
@@ -204,6 +204,14 @@ func Migrate(vaultDir, templateDir string) (*MigrationReport, error) {
 	if prev.Version < 12 {
 		upgradedMorningBrief := upgradeV12MorningBriefCompactTrigger(vaultDir)
 		recordStep("v12_morning_brief_compact_before_run", fmt.Sprintf("Enabled gated compact_before_run on morning-brief trigger=%v", upgradedMorningBrief))
+	}
+
+	// Migration v12 -> v13: Nightly Consolidation Hardening (RFC-0033) — gitignore dream packets
+	// and ensure memory/dream/ dir (0700) without mutating triggers.yaml or dream_cursor.json.
+	if prev.Version < 13 {
+		_ = os.MkdirAll(DreamDir(vaultDir), 0o700)
+		mergedIgnore := mergeGitignoreAdditiveFromTemplate(templateDir, "gitignore.tmpl", filepath.Join(vaultDir, ".gitignore"))
+		recordStep("v13_nightly_consolidation_hardening", fmt.Sprintf("Merged %d gitignore rule(s) and ensured memory/dream/", mergedIgnore))
 	}
 
 	// 3. Synchronize unedited installed starter templates (dpkg-style, preserving RSI rule blocks)

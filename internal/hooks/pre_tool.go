@@ -772,6 +772,9 @@ func handlePreToolProtectedWrites(w io.Writer, vaultDir string, payload ToolCall
 	if matchesAnyPathPrefix(canonPath, protectedStores) {
 		return true, writePreToolDeny(w, "Blocked by agy-hq integrity policy: direct file writes to pending approval proposals, extension state, RSI hypotheses, durable event/timer/outbox/watcher/dream stores, task/workspace ledgers, or intervention audit logs are prohibited.")
 	}
+	if reason, blocked := dreamMemoryWriteDenial(vaultDir, canonVault, canonPath, payload, ctx); blocked {
+		return true, writePreToolDeny(w, reason)
+	}
 
 	canonCfgPath := filepath.Join(canonVault, "config.yaml")
 	if isProtectedPolicyFilePath(canonVault, canonPath) {

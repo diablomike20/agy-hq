@@ -194,6 +194,7 @@ type Packet struct {
 	ActiveWorktrees       []string                       `json:"active_worktrees"`
 	ActiveWorkspaces      []BriefWorkspaceSummary        `json:"active_workspaces"`
 	ActivePriorities      string                         `json:"active_priorities,omitempty"`
+	NightlyConsolidation  string                         `json:"nightly_consolidation,omitempty"`
 	TokenTelemetry        *TokenDigest                   `json:"token_telemetry,omitempty"`
 	Connectors            []ConnectorBriefSection        `json:"connectors"`
 	Extensions            []ExtensionBriefSection        `json:"extensions"`
@@ -548,6 +549,7 @@ func Collect(parentCtx context.Context, vaultDir string, opts CollectOptions) (P
 		})
 	}
 	pkt.ActivePriorities = loadBoundedActivePriorities(vaultDir)
+	pkt.NightlyConsolidation = vault.FormatDreamRunHealth(vaultDir, now)
 	if rep, oErr := obs.BuildSummaryReport(vaultDir, "today", "tier", now); oErr == nil && rep != nil {
 		pkt.TokenTelemetry = &TokenDigest{
 			UpdatedAt:   rep.GeneratedAt,
