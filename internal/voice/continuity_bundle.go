@@ -1,0 +1,357 @@
+package voice
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"github.com/zjshen14/agy-hq/internal/approvals"
+	"github.com/zjshen14/agy-hq/internal/extension"
+	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/templates"
+)
+
+const (
+	ContinuityTrustSourceID = "voice:macos-continuity"
+	ContinuityBundleName    = "HQContinuityHelper.app"
+	ContinuityCertName      = "agy-hq-continuity-local"
+)
+
+// ContinuityBundlePath returns the canonical in-place helper bundle path under <vault>/private/voice/bin/.
+func ContinuityBundlePath(vaultDir string) string {
+	return filepath.Join(VoicePrivateDir(vaultDir), "bin", ContinuityBundleName)
+}
+
+// ContinuityExecutablePath returns the Mach-O executable inside HQContinuityHelper.app.
+func ContinuityExecutablePath(vaultDir string) string {
+	return filepath.Join(ContinuityBundlePath(vaultDir), "Contents", "MacOS", "HQContinuityHelper")
+}
+
+// BuildAndStageContinuityHelper compiles the embedded Swift source from //go:embed into
+// <vault>/private/voice/bin/HQContinuityHelper.app (never reading mutable workspace files),
+// signs it in place, hashes every file inside the bundle, and stages an `extension_trust`
+// proposal so `private/trust.json` is only updated after human approval (VC-4).
+func BuildAndStageContinuityHelper(vaultDir, convID string) (approvals.Proposal, extension.TrustBundle, string, error) {
+	if runtime.GOOS != "darwin" {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", errors.New("macos-continuity helper compilation is only supported on macOS (darwin)")
+	}
+	swiftSrc, err := templates.FS.ReadFile("voice/macos-continuity/main.swift")
+	if err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", fmt.Errorf("read embedded continuity swift source: %w", err)
+	}
+	plistSrc, err := templates.FS.ReadFile("voice/macos-continuity/Info.plist")
+	if err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", fmt.Errorf("read embedded continuity Info.plist: %w", err)
+	}
+
+	binDir := filepath.Join(VoicePrivateDir(vaultDir), "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+	bundlePath := ContinuityBundlePath(vaultDir)
+	contentsDir := filepath.Join(bundlePath, "Contents")
+	macOSDir := filepath.Join(contentsDir, "MacOS")
+	_ = os.RemoveAll(bundlePath)
+	if err := os.MkdirAll(macOSDir, 0o700); err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+	if err := store.WriteAtomic(filepath.Join(contentsDir, "Info.plist"), plistSrc, 0o600); err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+
+	tmpSrcDir, err := os.MkdirTemp("", "hq-continuity-build-*")
+	if err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+	defer os.RemoveAll(tmpSrcDir)
+	srcFile := filepath.Join(tmpSrcDir, "main.swift")
+	if err := os.WriteFile(srcFile, swiftSrc, 0o600); err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+
+	exePath := ContinuityExecutablePath(vaultDir)
+	cmd := exec.Command("/usr/bin/xcrun", "swiftc", "-O",
+		"-framework", "CoreAudio",
+		"-framework", "AudioToolbox",
+		"-framework", "ApplicationServices",
+		"-framework", "AppKit",
+		srcFile, "-o", exePath,
+	)
+	cmd.Env = approvals.SanitizedApprovalEnv(vaultDir)
+	if out, cErr := cmd.CombinedOutput(); cErr != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", fmt.Errorf("swiftc compile HQContinuityHelper failed: %v\n%s", cErr, strings.TrimSpace(string(out)))
+	}
+	if err := os.Chmod(exePath, 0o700); err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+
+	// Sign with persistent local Keychain identity if available; fall back to ad-hoc "-" with note.
+	signID := "-"
+	signNote := "ad-hoc signed (create Keychain cert '" + ContinuityCertName + "' for persistent TCC across rebuilds)"
+	if checkCert := exec.Command("/usr/bin/security", "find-identity", "-v", "-p", "codesigning"); checkCert != nil {
+		if out, err := checkCert.Output(); err == nil && strings.Contains(string(out), ContinuityCertName) {
+			signID = ContinuityCertName
+			signNote = "signed with persistent Keychain identity '" + ContinuityCertName + "'"
+		}
+	}
+	signCmd := exec.Command("/usr/bin/codesign", "--force", "--deep", "--sign", signID, bundlePath)
+	signCmd.Env = approvals.SanitizedApprovalEnv(vaultDir)
+	if out, sErr := signCmd.CombinedOutput(); sErr != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", fmt.Errorf("codesign HQContinuityHelper.app failed: %v\n%s", sErr, strings.TrimSpace(string(out)))
+	}
+
+	return StageBundleTrustProposal(vaultDir, bundlePath, convID, signNote)
+}
+
+// StageBundleTrustProposal hashes every file inside bundlePath in place and stages an
+// approval-bound `extension_trust` proposal for SourceID "voice:macos-continuity".
+func StageBundleTrustProposal(vaultDir, bundlePath, convID, signNote string) (approvals.Proposal, extension.TrustBundle, string, error) {
+	files, canonRoot, err := hashBundleFilesInPlace(bundlePath)
+	if err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+	target := extension.TrustedTarget{
+		SourceID:      ContinuityTrustSourceID,
+		CanonicalRoot: canonRoot,
+		Version:       "1.0.0",
+		Files:         files,
+	}
+	summaryLines := []string{
+		fmt.Sprintf("Target: %s (%s)", ContinuityTrustSourceID, bundlePath),
+		fmt.Sprintf("Pinned files: %d", len(files)),
+	}
+	if strings.TrimSpace(signNote) != "" {
+		summaryLines = append(summaryLines, "Signing: "+signNote)
+	}
+	bundle := extension.TrustBundle{
+		SchemaVersion: extension.TrustSchemaVersion,
+		Target:        target,
+		SummaryLines:  summaryLines,
+	}
+	payloadBytes, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		return approvals.Proposal{}, extension.TrustBundle{}, "", err
+	}
+	exe := extension.ResolveSelfHQExecutable()
+	prop, err := approvals.CreateWithOptions(vaultDir, approvals.CreateOptions{
+		ActionType:     "extension_trust",
+		Summary:        fmt.Sprintf("Trust %s bundle (%d file(s)) in private/trust.json", ContinuityTrustSourceID, len(files)),
+		CommandArgv:    []string{exe, "extension", "apply-trust", "--payload-file={{payload_file}}"},
+		ConversationID: convID,
+		PayloadBytes:   append(payloadBytes, '\n'),
+		Metadata: map[string]string{
+			"sourceId":     ContinuityTrustSourceID,
+			"bodyPreview":  strings.Join(summaryLines, "\n"),
+			"draftPayload": string(payloadBytes),
+		},
+	})
+	return prop, bundle, signNote, err
+}
+
+// VerifyTrustedAppBundle verifies every regular file inside bundlePath in place using
+// store.OpenReadNoFollow against <vault>/private/trust.json (VC-4), rejecting unexpected
+// extra files, symlinks, or tampered bytes, plus running `codesign --verify --deep --strict` on macOS.
+func VerifyTrustedAppBundle(vaultDir, bundlePath string) error {
+	reg, err := extension.LoadTrustRegistry(vaultDir)
+	if err != nil {
+		return fmt.Errorf("load trust registry: %w", err)
+	}
+	target, ok := reg.Targets[ContinuityTrustSourceID]
+	if !ok {
+		return fmt.Errorf("helper bundle %s is not trusted in private/trust.json; run `hq call setup --transport=macos-continuity` and approve trust", ContinuityTrustSourceID)
+	}
+	files, canonRoot, err := hashBundleFilesInPlace(bundlePath)
+	if err != nil {
+		return fmt.Errorf("inspect helper bundle %s: %w", bundlePath, err)
+	}
+	if canonRoot != target.CanonicalRoot {
+		return fmt.Errorf("helper bundle canonical root mismatch (%s != %s)", canonRoot, target.CanonicalRoot)
+	}
+	if len(files) != len(target.Files) {
+		return fmt.Errorf("helper bundle file count mismatch (%d != %d pinned)", len(files), len(target.Files))
+	}
+	for rel, expected := range target.Files {
+		got, exists := files[rel]
+		if !exists {
+			return fmt.Errorf("helper bundle missing pinned file %s", rel)
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			return fmt.Errorf("helper bundle SHA-256 mismatch on %s", rel)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		cmd := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", bundlePath)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			return fmt.Errorf("codesign verification failed on %s: %v (%s)", bundlePath, cErr, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func hashBundleFilesInPlace(bundlePath string) (map[string]string, string, error) {
+	abs, err := filepath.Abs(strings.TrimSpace(bundlePath))
+	if err != nil {
+		return nil, "", err
+	}
+	canon, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, "", err
+	}
+	canon = filepath.Clean(canon)
+	files := make(map[string]string)
+	err = filepath.WalkDir(canon, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink prohibited inside trusted app bundle: %s", p)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rErr := filepath.Rel(canon, p)
+		if rErr != nil {
+			return rErr
+		}
+		f, oErr := store.OpenReadNoFollow(p)
+		if oErr != nil {
+			return oErr
+		}
+		h := sha256.New()
+		_, cErr := io.Copy(h, f)
+		_ = f.Close()
+		if cErr != nil {
+			return cErr
+		}
+		files[filepath.ToSlash(rel)] = hex.EncodeToString(h.Sum(nil))
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if len(files) == 0 {
+		return nil, "", fmt.Errorf("empty helper bundle %s", canon)
+	}
+	return files, canon, nil
+}
+
+// DoctorCheck represents a single preflight check returned by `hq call doctor`.
+type DoctorCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // "PASS", "WARN", "FAIL"
+	Detail string `json:"detail"`
+}
+
+// RunDoctor checks transport readiness, bundle trust, orphaned mic state, and config health.
+func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
+	var checks []DoctorCheck
+	cfg, err := LoadConfig(vaultDir)
+	if err != nil {
+		checks = append(checks, DoctorCheck{Name: "voice_config", Status: "FAIL", Detail: err.Error()})
+		return checks
+	}
+	if strings.TrimSpace(transportName) == "" {
+		transportName = cfg.DefaultTransport
+	}
+	if strings.TrimSpace(cfg.GeminiAPIKey) == "" {
+		checks = append(checks, DoctorCheck{Name: "gemini_api_key", Status: "WARN", Detail: "missing Paid-Tier Gemini API key; run `hq call init`"})
+	} else {
+		checks = append(checks, DoctorCheck{Name: "gemini_api_key", Status: "PASS", Detail: "configured in private/voice/config.json (0600)"})
+	}
+
+	// Reap orphaned calls and check mic_restore.json crash recovery.
+	if repair {
+		if reaped, rErr := ReapOrphanCalls(nil, vaultDir); rErr == nil && reaped > 0 {
+			checks = append(checks, DoctorCheck{Name: "orphan_calls", Status: "PASS", Detail: fmt.Sprintf("reaped %d orphaned call lease(s)", reaped)})
+		}
+	}
+	if raw, mErr := os.ReadFile(MicRestorePath(vaultDir)); mErr == nil {
+		var mr MicRestoreRecord
+		if json.Unmarshal(raw, &mr) == nil && mr.PrevInputUID != "" && !pidAlive(mr.WorkerPID) {
+			if repair && runtime.GOOS == "darwin" {
+				if vErr := VerifyTrustedAppBundle(vaultDir, ContinuityBundlePath(vaultDir)); vErr == nil {
+					_ = exec.Command(ContinuityExecutablePath(vaultDir), "--restore-mic="+mr.PrevInputUID).Run()
+				}
+				_ = os.Remove(MicRestorePath(vaultDir))
+				checks = append(checks, DoctorCheck{Name: "mic_restore", Status: "PASS", Detail: fmt.Sprintf("repaired stale mic_restore.json -> %s", mr.PrevInputUID)})
+			} else {
+				checks = append(checks, DoctorCheck{Name: "mic_restore", Status: "WARN", Detail: fmt.Sprintf("stale mic_restore.json (prev=%s); run `hq call doctor --repair`", mr.PrevInputUID)})
+			}
+		}
+	} else {
+		checks = append(checks, DoctorCheck{Name: "mic_restore", Status: "PASS", Detail: "no orphaned microphone state"})
+	}
+
+	switch strings.ToLower(strings.TrimSpace(transportName)) {
+	case "macos-continuity":
+		bundlePath := ContinuityBundlePath(vaultDir)
+		if vErr := VerifyTrustedAppBundle(vaultDir, bundlePath); vErr != nil {
+			checks = append(checks, DoctorCheck{Name: "continuity_bundle_trust", Status: "FAIL", Detail: vErr.Error()})
+		} else {
+			checks = append(checks, DoctorCheck{Name: "continuity_bundle_trust", Status: "PASS", Detail: "SHA-256 + codesign verified in place"})
+			if runtime.GOOS == "darwin" {
+				out, dErr := exec.Command(ContinuityExecutablePath(vaultDir), "--doctor").Output()
+				if dErr != nil {
+					checks = append(checks, DoctorCheck{Name: "continuity_helper_probe", Status: "WARN", Detail: dErr.Error()})
+				} else {
+					var rep struct {
+						AXTrusted         bool   `json:"axTrusted"`
+						BlackHole2chFound bool   `json:"blackHole2chFound"`
+						DefaultInputBusy  bool   `json:"defaultInputBusy"`
+						DefaultInputUID   string `json:"defaultInputUid"`
+					}
+					if json.Unmarshal(out, &rep) == nil {
+						if rep.BlackHole2chFound {
+							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "PASS", Detail: "BlackHole2ch_UID audio device detected"})
+						} else {
+							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "FAIL", Detail: "BlackHole 2ch not installed (`brew install blackhole-2ch`)"})
+						}
+						if rep.AXTrusted {
+							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "PASS", Detail: "AXIsProcessTrusted() == true on com.agyhq.continuity-helper"})
+						} else {
+							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "WARN", Detail: "grant Accessibility to HQContinuityHelper.app (never Antigravity.app or Terminal.app)"})
+						}
+						if rep.DefaultInputBusy {
+							checks = append(checks, DoctorCheck{Name: "mic_availability", Status: "WARN", Detail: "default microphone currently in use (" + rep.DefaultInputUID + ")"})
+						} else {
+							checks = append(checks, DoctorCheck{Name: "mic_availability", Status: "PASS", Detail: "default microphone idle (" + rep.DefaultInputUID + ")"})
+						}
+					}
+				}
+			}
+		}
+	case "twilio-media-streams":
+		if cfg.Twilio.AccountSID == "" || cfg.Twilio.AuthToken == "" || cfg.Twilio.FromNumberE164 == "" || cfg.Twilio.PublicBaseURL == "" {
+			checks = append(checks, DoctorCheck{Name: "twilio_config", Status: "FAIL", Detail: "twilio accountSid, authToken, fromNumberE164, and publicBaseUrl are required in private/voice/config.json"})
+		} else {
+			checks = append(checks, DoctorCheck{Name: "twilio_config", Status: "PASS", Detail: fmt.Sprintf("configured from=%s ingress=%s", cfg.Twilio.FromNumberE164, cfg.Twilio.IngressBindAddr)})
+		}
+	case "loopback-mock":
+		checks = append(checks, DoctorCheck{Name: "loopback_mock", Status: "PASS", Detail: "in-memory loopback-mock transport ready"})
+	default:
+		checks = append(checks, DoctorCheck{Name: "transport", Status: "FAIL", Detail: "unknown transport " + transportName})
+	}
+
+	// Persona status (informational).
+	if vp, ok, pErr := LoadPersona(vaultDir); pErr == nil && ok {
+		mode := "stateless voicekey (store=false)"
+		if vp.StoreRemote {
+			mode = "stored remote voice ID"
+		}
+		checks = append(checks, DoctorCheck{Name: "my_voice_persona", Status: "PASS", Detail: fmt.Sprintf("enrolled (%s, lang=%s)", mode, vp.Language)})
+	}
+
+	sort.SliceStable(checks, func(i, j int) bool { return i < j })
+	return checks
+}

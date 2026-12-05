@@ -60,9 +60,17 @@ var CoreNonDisableablePackRules = map[string]bool{
 	"messaging":            true,
 	"release_publish":      true,
 	"rsi_apply":            true,
+	"voice_call":           true,
 	"workspace_remove":     true,
 	"workspace_own":        true,
 	"workspace_auto_guard": true,
+}
+
+// Ring0ProposeOnlyRuleIDs lists Ring-0 rule IDs that cannot be weakened below ModeAlways
+// even by Vault config.yaml and never downgrade to native_force_ask (RFC-0034 VC-2).
+var Ring0ProposeOnlyRuleIDs = map[string]bool{
+	"rsi_apply":  true,
+	"voice_call": true,
 }
 
 // Rule defines a single uniform outbound approval category in config.yaml or hq-extension.json.
@@ -169,6 +177,19 @@ func DefaultRules() []Rule {
 				`(?:https?://[^\s"']*|127\.0\.0\.1:\d+|localhost:\d+)/api/(?:approve|reject)\b`,
 			},
 			Source: "builtin",
+		},
+		{
+			ID:          "voice_call",
+			Description: "Outbound live voice calls (macOS Continuity, Twilio Media Streams, and helper launch)",
+			Mode:        ModeAlways,
+			Commands: []string{
+				`(?:\bhq\S*|\bcmd/hq/?)\s+call\s+(?:start|worker)\b`,
+				`\bopen\b[^;&|\n]*\b(?:tel:|facetime(?:-audio)?:)`,
+				`\bHQContinuityHelper\b`,
+				`\bapi\.twilio\.com/2010-04-01/Accounts/[^\s]*Calls\b`,
+			},
+			AutoCategories: []string{"external_comms"},
+			Source:         "builtin",
 		},
 		{
 			// RFC-0025 §10.1 / §16.9: `hq workspace remove <key> --force` deletes an hq-owned provider workspace even
@@ -654,6 +675,10 @@ func buildPolicyFromSources(packs []ExtensionPackRules, rawConfigYAML string) (P
 					return pol, warnings, fmt.Errorf("duplicate rule id %q in approvals.rules", rid)
 				}
 				seenVaultIDs[rid] = true
+				if Ring0ProposeOnlyRuleIDs[rid] && strings.TrimSpace(r.Mode) != "" && !strings.EqualFold(strings.TrimSpace(r.Mode), ModeAlways) {
+					warnings = append(warnings, fmt.Sprintf("Ring-0 rule %q cannot be weakened to mode=%q in config.yaml (enforcing mode=always)", rid, r.Mode))
+					r.Mode = ModeAlways
+				}
 				merged, mErr := mergeRuleIntoSlice(pol.Rules, r, "vault")
 				if mErr != nil {
 					return pol, warnings, mErr

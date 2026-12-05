@@ -404,6 +404,9 @@ func main() {
 	case "gchat":
 		runGChatCLI(rootDir, vaultDir, os.Args[2:])
 
+	case "call":
+		runCallCLI(rootDir, vaultDir, os.Args[2:])
+
 	case "daemon", "webui":
 		runDaemonCLI(rootDir, vaultDir, os.Args[1], os.Args[2:])
 
@@ -546,6 +549,7 @@ Commands:
   worktree <add|list|attach|remove|prune>  Manage isolated git worktrees & prune merged orphans in <vault>/worktrees/
   workspace <providers|list|create|adopt|status|handoff|unbind|remove|own|prune>  Manage pluggable provider workspaces (RFC-0025)
   gchat <init|accounts|login|logout|restore-session|spaces|search|read-quarantined|draft|propose|send-draft|precheck|triage-result>  Layer 1 Google Chat primitives & sidecar precheck
+  call <init|use|voice|setup|doctor|propose|status|transcript|listen|steer|takeover|hangup>  Gemini Live voice-call bridge (RFC-0034)
   spawn --task=<slug> [--tier=quick|routine|standard|heavy|deep-medium|deep] --prompt="..."  Spawn a dedicated Task Conversation in an isolated worktree
   subagent --role="..." [--tier=...] [--model=...] --prompt="..."  Spawn a nested child subagent under the current conversation
   complete <task-slug-or-conv-id>     Mark an active task as completed

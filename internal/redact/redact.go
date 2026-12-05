@@ -24,7 +24,7 @@ type Violation struct {
 var (
 	reHomeDirPath = regexp.MustCompile(`(/home/[a-zA-Z0-9._\-]+/|/Users/[a-zA-Z0-9._\-]+/|[cC]:\\[uU]sers\\[a-zA-Z0-9._\-]+\\)`)
 	reSSNLiteral  = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
-	reVaultPath   = regexp.MustCompile(`(?i)(?:^|[\s"'=(:/])(?:local/private/|private/(?:gmail|gchat|credentials|connectors|channels|delegates|runtime|taint|exec-cache|trust\.json|approval_|pii-denylist\.txt|daemon_token)|\.system_generated/)`)
+	reVaultPath   = regexp.MustCompile(`(?i)(?:^|[\s"'=(:/])(?:local/private/|private/(?:gmail|gchat|voice|credentials|connectors|channels|delegates|runtime|taint|exec-cache|trust\.json|approval_|pii-denylist\.txt|daemon_token)|\.system_generated/)`)
 	reTokenBlob   = regexp.MustCompile(`[A-Za-z0-9+/_=-]{40,}`)
 
 	// Keep aligned with internal/ci/pii.go's hasSecretCandidate fast pre-filter if new patterns are added.

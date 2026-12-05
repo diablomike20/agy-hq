@@ -29,7 +29,11 @@ var Ring0ProtectedPaths = []string{
 	"internal/sandbox/",
 	"internal/timers/",
 	"internal/version/",
+	"internal/voice/",
+	"internal/ws/",
 	"internal/webui/",
+	"internal/hooks/voice_guards.go",
+	"cmd/hq/call_cli.go",
 	"internal/vault/vault.go",
 	".agents/hooks.json",
 	".agents/plugins/agy-hq/plugin.json",
@@ -47,6 +51,7 @@ var Ring0ProtectedPaths = []string{
 	"templates/embed.go",
 	"templates/gitignore.tmpl",
 	"templates/sidecars/",
+	"templates/voice/",
 }
 
 // IsRing0Path returns true if relOrAbsPath touches any Ring 0 Immutable TCB file.

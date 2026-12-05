@@ -21,7 +21,7 @@ import (
 
 var (
 	protectedPrivateSubs = []string{
-		"gmail", "gchat", "credentials", "connectors", "channels", "delegates", "runtime", "taint", "exec-cache",
+		"gmail", "gchat", "voice", "credentials", "connectors", "channels", "delegates", "runtime", "taint", "exec-cache",
 		"trust.json", "approval_asks", "approval_caps", "approval_bridge_caps", "pii-denylist.txt", "daemon_token", "profile.md",
 	}
 	protectedCoreVaultRelTargets = []string{
@@ -29,6 +29,8 @@ var (
 		filepath.Join("memory", "channels"),
 	}
 	protectedLedgerMemorySubs = []string{
+		"calls.json",
+		".calls.lock",
 		"workspaces.json",
 		".workspaces.lock",
 		"delegates_queues",
@@ -37,6 +39,8 @@ var (
 		"delegates_audit.jsonl",
 	}
 	protectedBareShellPatterns = []string{
+		`calls\.json`,
+		`\.calls\.lock`,
 		`workspaces\.json`,
 		`\.workspaces\.lock`,
 		`workspaces\.jso\S*`,
@@ -595,6 +599,9 @@ func handlePreToolRunCommand(w io.Writer, vaultDir string, payload ToolCallPaylo
 	if isBlockedDelegateGatewayShell(cmdLine) {
 		return true, writePreToolDeny(w, "Blocked by agy-hq Scoped Delegate policy: `hq delegate poll|sync-snapshots|apply-policy|apply-reply` are daemon/approval-only gateways and may never be invoked directly by an LLM session (use `hq delegate configure` to update delegate policies).")
 	}
+	if voiceReason := blockedVoiceCallShellReason(cmdLine); voiceReason != "" {
+		return true, writePreToolDeny(w, voiceReason)
+	}
 	isUnattended := ctx.isUnattendedOrDescendant()
 	_, isTaintedForTamper := ctx.tainted()
 	strictParsedArgv, strictErr := strictArgv(cmdLine)
@@ -716,7 +723,7 @@ func handlePreToolRunCommand(w io.Writer, vaultDir string, payload ToolCallPaylo
 				eval.RuleID, cmdLine, eval.RuleID, cmdLine,
 			)
 		}
-		if !isRestricted && pol.InteractiveGateMode == approvals.InteractiveGateNativeForceAsk && eval.RuleID != "rsi_apply" {
+		if !isRestricted && pol.InteractiveGateMode == approvals.InteractiveGateNativeForceAsk && !approvals.Ring0ProposeOnlyRuleIDs[eval.RuleID] {
 			return true, writePreToolForceAsk(w, fmt.Sprintf("Approval required (%s): %s", eval.RuleID, eval.Reason))
 		}
 		return true, writePreToolDeny(w, reason)
@@ -742,6 +749,7 @@ func handlePreToolProtectedWrites(w io.Writer, vaultDir string, payload ToolCall
 		filepath.Join(canonVault, "memory", "rsi"),
 		filepath.Join(canonVault, "memory", "interventions.jsonl"),
 		filepath.Join(canonVault, "memory", "events.json"),
+		filepath.Join(canonVault, "memory", "calls.json"),
 		filepath.Join(canonVault, "memory", "events_archive.jsonl"),
 		filepath.Join(canonVault, "memory", "timers.json"),
 		filepath.Join(canonVault, "memory", "outbox"),

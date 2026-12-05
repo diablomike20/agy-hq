@@ -309,6 +309,12 @@ func CreateWithMetadata(vaultDir, actionType, summary, command, workDir, convID 
 
 // CreateWithOptions stages a pending proposal supporting structured CommandArgv, deferred resumption, and skill attribution.
 func CreateWithOptions(vaultDir string, opts CreateOptions) (Proposal, error) {
+	actionType := strings.TrimSpace(opts.ActionType)
+	if actionType == "voice_call" {
+		if err := validateVoiceCallCommandArgv(opts.CommandArgv, len(opts.PayloadBytes) > 0 || strings.TrimSpace(opts.PayloadSHA256) != ""); err != nil {
+			return Proposal{}, err
+		}
+	}
 	pendingDir := filepath.Join(vaultDir, "memory", "pending")
 	if err := os.MkdirAll(pendingDir, 0o700); err != nil {
 		return Proposal{}, err
@@ -696,6 +702,11 @@ func ApproveProposal(vaultDir, id, shaPrefix string) (string, error) {
 			Error:     "attempted approval after TTL expiration",
 		})
 		return "", fmt.Errorf("proposal %s expired at %s; re-stage with ./bin/hq propose", id, prop.ExpiresAt)
+	}
+	if prop.ActionType == "voice_call" {
+		if err := validateVoiceCallCommandArgv(prop.CommandArgv, strings.TrimSpace(prop.PayloadSHA256) != ""); err != nil {
+			return "", fmt.Errorf("proposal %s rejected: %w", id, err)
+		}
 	}
 	if err := VerifyProposalHash(prop); err != nil {
 		return "", err

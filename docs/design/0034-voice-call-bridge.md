@@ -1,6 +1,6 @@
 # RFC-0034: Gemini Live Voice-Call Bridge — Pure-Stdlib Session Engine, macOS Continuity + BlackHole Prototype & Pluggable Call Transports
 
-- **Status:** Proposed (Phase 1 RFC — Hardened via Opus 5.5 High Adversarial Review)
+- **Status:** Implemented (Pure-Go `internal/ws` + `internal/voice`, Embedded `HQContinuityHelper.app`, Isolated `:4243` Twilio Driver, `--voice=my-voice` & `CUJ-60`)
 - **Created:** 2026-12-05
 - **Authors:** `agy-hq` Architecture
 - **Companion Research:** [Research 29: Gemini Live Voice-Call Bridge — Pure-Stdlib Architecture, macOS Continuity + BlackHole Audio Topology, Approval Safety & Pluggable PSTN Transports](../research/voice-call-bridge.md)

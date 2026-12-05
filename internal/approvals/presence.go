@@ -578,7 +578,55 @@ type WorkspaceExecCapRecord struct {
 var reValidExecCapID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{3,95}$`)
 
 func shouldMintWorkspaceExecCap(prop Proposal) bool {
-	return prop.ActionType == "workspace_remove" || prop.ActionType == "workspace_own"
+	return prop.ActionType == "workspace_remove" || prop.ActionType == "workspace_own" || prop.ActionType == "voice_call"
+}
+
+func validateVoiceCallCommandArgv(argv []string, hasPayload bool) error {
+	if !hasPayload {
+		return fmt.Errorf("voice_call proposal requires a SHA-256-pinned CallPlan payload")
+	}
+	if len(argv) != 4 {
+		return fmt.Errorf("voice_call proposal requires canonical CommandArgv [<hq>, \"call\", \"start\", \"--plan-file={{payload_file}}\"]")
+	}
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(argv[0])))
+	if base != "hq" && base != "hq.exe" && !strings.HasPrefix(base, "hq.") {
+		return fmt.Errorf("voice_call proposal argv[0] must be hq binary, got %q", argv[0])
+	}
+	if argv[1] != "call" || argv[2] != "start" || argv[3] != "--plan-file={{payload_file}}" {
+		return fmt.Errorf("voice_call proposal argv must be [hq call start --plan-file={{payload_file}}], got %q", argv)
+	}
+	return nil
+}
+
+// VerifyAndConsumeVoiceExecApproval enforces in-binary single-use approval proof for `hq call start` (VC-2).
+func VerifyAndConsumeVoiceExecApproval(vaultDir string) error {
+	execID := strings.TrimSpace(os.Getenv("HQ_APPROVAL_EXEC_ID"))
+	execTok := strings.TrimSpace(os.Getenv("HQ_APPROVAL_EXEC_TOKEN"))
+	if execID == "" || execTok == "" {
+		return fmt.Errorf("human-approved execution token is required for voice_call; stage via `hq call propose` and execute via `hq approve`")
+	}
+	if !reValidExecCapID.MatchString(execID) {
+		return fmt.Errorf("invalid approval execution token id")
+	}
+	capsDir := approvalCapsDir(vaultDir)
+	capPath := filepath.Join(capsDir, ".exec-"+execID+".json")
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	claimedPath := filepath.Join(capsDir, fmt.Sprintf(".exec-claimed-%s-%s.json", execID, hex.EncodeToString(rnd[:])))
+	var rec WorkspaceExecCapRecord
+	if claimed, err := claimCapJSON(capPath, claimedPath, &rec); err != nil {
+		if !claimed {
+			return fmt.Errorf("missing or already-consumed approval execution token for voice_call")
+		}
+		return fmt.Errorf("corrupt or unreadable approval execution token: %w", err)
+	}
+	if err := verifyCapExpiryTokenAndVault("approval execution", rec.ExpiresAt, execTok, rec.TokenSHA256, rec.VaultCanon, vaultDir, time.Now()); err != nil {
+		return err
+	}
+	if rec.ActionType != "voice_call" {
+		return fmt.Errorf("approval execution token action mismatch (%s != voice_call)", rec.ActionType)
+	}
+	return validateVoiceCallCommandArgv(rec.CommandArgv, true)
 }
 
 func mintWorkspaceExecCap(vaultDir string, prop Proposal, ttl time.Duration) (execID, rawTok, capPath string, err error) {

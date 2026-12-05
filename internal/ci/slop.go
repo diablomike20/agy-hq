@@ -25,6 +25,7 @@ var lockRankedVaultJSONFiles = []string{
 	"tasks.json",
 	"quota_state.json",
 	"events.json",
+	"calls.json",
 	"timers.json",
 	"goals.json",
 	"extensions.json",

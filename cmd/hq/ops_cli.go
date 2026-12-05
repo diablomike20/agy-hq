@@ -29,6 +29,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/pulse"
 	"github.com/zjshen14/agy-hq/internal/timers"
 	"github.com/zjshen14/agy-hq/internal/vault"
+	"github.com/zjshen14/agy-hq/internal/voice"
 	"github.com/zjshen14/agy-hq/internal/webui"
 	"github.com/zjshen14/agy-hq/internal/worktree"
 )
@@ -197,6 +198,7 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 					}
 				case <-cronTicker.C:
 					now := time.Now()
+					_, _ = voice.ReapOrphanCalls(context.Background(), vaultDir)
 					gkActs, _, _ := kernel.EvaluateDaemonGatekeepers(vaultDir, now, false, *dryRun)
 					snapsPublished, _ := delegates.SyncDueSnapshots(context.Background(), vaultDir, now, *dryRun)
 					acts, _ := kernel.DispatchPendingEvents(vaultDir, now, *dryRun)
@@ -228,6 +230,29 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 				}
 			}
 		}()
+	}
+
+	// RFC-0034 VC-10: Start isolated Twilio Media Streams ingress on 127.0.0.1:4243 (never :4242) when configured.
+	if !*readOnly {
+		if vCfg, vErr := voice.LoadConfig(vaultDir); vErr == nil && strings.TrimSpace(vCfg.Twilio.AccountSID) != "" && strings.TrimSpace(vCfg.Twilio.AuthToken) != "" {
+			twAddr := strings.TrimSpace(vCfg.Twilio.IngressBindAddr)
+			if twAddr == "" {
+				twAddr = voice.DefaultTwilioBindAddr
+			}
+			if webui.IsLoopbackAddr(twAddr) && twAddr != *addr {
+				go func() {
+					twSrv := &http.Server{
+						Addr:              twAddr,
+						Handler:           voice.NewTwilioIngressHandler(vaultDir),
+						ReadHeaderTimeout: 5 * time.Second,
+						IdleTimeout:       60 * time.Second,
+					}
+					if err := twSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+						fmt.Fprintf(os.Stderr, "hq daemon twilio ingress (%s) error: %v\n", twAddr, err)
+					}
+				}()
+			}
+		}
 	}
 
 	handler := webui.NewHandlerWithOptions(vaultDir, webui.HandlerOptions{ReadOnly: *readOnly})

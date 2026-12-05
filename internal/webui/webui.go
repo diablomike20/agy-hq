@@ -583,6 +583,7 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 	})
 	registerProactiveV3Routes(mux, vaultDir, csrfToken)
 	registerMemoryRoutes(mux, vaultDir, csrfToken)
+	registerVoiceCallRoutes(mux, vaultDir, csrfToken)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		state := loadStateCached(vaultDir)
@@ -591,8 +592,8 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackHostHeader(r.Host) {
-			http.Error(w, "forbidden: non-loopback Host header rejected (DNS rebinding guard)", http.StatusForbidden)
+		if !isLoopbackHostHeader(r.Host) || HasForwardedProxyHeaders(r) {
+			http.Error(w, "forbidden: non-loopback Host or forwarded proxy header rejected on :4242 (VC-10)", http.StatusForbidden)
 			return
 		}
 		if opts.ReadOnly && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
