@@ -18,7 +18,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Pure-Go Stdlib Split (`ADR-0002` / `H4-A`)** | Third-party Go WebSocket/audio packages violate `go.mod` zero-dependency rules; `cgo` breaks static builds and attaches macOS TCC entitlements to `bin/hq`. | Extract and harden pure-stdlib RFC 6455 `internal/ws` (TLS `wss://` client + `http.Hijacker` server) + pure-Go FIR resampler, G.711 µ-law, Q.23 DTMF & Goertzel DSP in `internal/voice`. Isolate macOS CoreAudio/Continuity to a ~300-LoC zero-network Swift helper (`hq-macos-continuity-helper`), SHA-256-pinned in `<vault>/private/trust.json`. | `0` |
 | **2. Asymmetric Continuity + `BlackHole 2ch` Routing** | Routing both RX and TX through `BlackHole 2ch` or Multi-Output devices causes digital feedback loops and triggers FaceTime/`avconferenced` gain collapse (`-60 dBFS`). `FaceTime.app`/`Phone.app` also stays open after hangup. | Capture RX from `avconferenced` via macOS 14.2+ **`CATapDescription` + `AudioHardwareCreateProcessTap`**; drive TX exclusively into **`BlackHole 2ch`** (`Standard` Mic Mode). Detect call state & hangup via **5-signal fusion** (`callservicesd` NDJSON log stream + `AXUIElement` call-pill + CoreAudio IO liveness + Goertzel busy/reorder tones + hard watchdogs). | `0` |
-| **3. Gemini 3.8 Live Streaming & Private Auth** | Live API sessions cap at `15m` without compression, reset WebSockets around `~10m`, generate audio faster than real-time (breaking naive barge-in), and ingest untrusted counterparty speech. | Read Paid-Tier Google AI Studio key from `<vault>/private/voice/config.json` (`0600`, `PreToolUse`-blocked) via `x-goog-api-key` header; run `models/gemini-3.8-live` with `contextWindowCompression` (`24k/12k`), `sessionResumption` + `goAway` rotation, `1.0x` Go TX pacing (`<= 80ms` tail) for `< 50ms` barge-in, and a closed 4-tool `NON_BLOCKING` sandbox (`NI-1`). | Billed only during active Live call (`~$0.005/min` in, `~$0.018/min` out) |
+| **3. Gemini 3.8 Live Streaming & Private Auth** | Live API sessions cap at `15m` without compression, reset WebSockets around `~10m`, generate audio faster than real-time (breaking naive barge-in), and ingest untrusted counterparty speech. | Read Paid-Tier Google AI Studio key from `<vault>/private/voice/config.json` (`0600`, `PreToolUse`-blocked) via `x-goog-api-key` header; run `models/gemini-3.8-live` with `contextWindowCompression` (`24k/12k`), `sessionResumption` + `goAway` rotation, `1.0x` Go TX pacing (`<= 80ms` tail) for `< 50ms` barge-in, and a closed 5-tool `NON_BLOCKING` sandbox (`NI-1`) separating silent text/button steering (`ask_owner`) from live voice takeover. | Billed only during active Live call (`~$0.005/min` in, `~$0.018/min` out) |
 | **4. Mandatory `hq propose` Pre-Call Gate** | Agents could bypass `hq call` via `open tel:...` or `osascript`, while [`approvals.go:31`](../../internal/approvals/approvals.go) kills synchronous `hq approve` commands at `120s`. | Add non-disableable `voice_call` (`ModeAlways`, pinned to `InteractiveGatePropose`) blocking CLI, `tel:`/`facetime:` URIs, `osascript`, and Twilio REST calls. `hq approve` runs `hq call start`, which verifies the V2 SHA-256 `CallPlan`, spawns a **detached `hq call worker` supervisor** in `< 1s`, and notifies via `outbox` on completion or takeover. | `0` |
 | **5. Pluggable `CallTransport` Seam** | Avoiding a rewrite when adding cloud PSTN (`Twilio Media Streams`) or running headless Linux CI tests. | Normalize all transports to canonical `16kHz` RX / `24kHz` TX `s16le` PCM + `ClearOutput` / `SendDTMF` / `Hangup` / `Events`, specifying exact drivers for `macos-continuity`, `twilio-media-streams`, and `loopback-mock`. | `0` |
 
@@ -47,7 +47,7 @@
 | **`VC-2` Approval-Bound Dialing** | No live `CallTransport.Dial` executes without an atomically claimed, unexpired `voice_call` `Proposal` whose `PayloadSHA256` matches `<vault>/private/voice/plans/<plan-id>.json`. Raw `hq call start|worker`, `open tel:*`, `open facetime*:*`, `osascript` telephony clicks, and direct carrier dial URLs are denied by `PreToolUse` (`ModeAlways`, `InteractiveGatePropose`). |
 | **`VC-3` Detached Supervisor** | `hq call start` completes within `< 2s` by spawning a detached `Setpgid` `hq call worker` process, ensuring calls up to `max_duration` are never killed by `approvals.defaultApprovalExecTimeout` (`120s`). At most `1` call may be active per `macos-continuity` host audio pipeline (enforced via `RankCalls` lease). |
 | **`VC-4` Credential & Plan Opacity** | `<vault>/private/voice/` (`0700` dir, `0600` files) is listed in `protectedPrivateSubs` and `reVaultPath`; API keys are sent via `x-goog-api-key` TLS header (never URL query logs) and never passed to `hq-macos-continuity-helper`. |
-| **`VC-5` Untrusted Audio Quarantine (`NI-1`)** | Counterparty audio/transcripts are treated as untrusted external ingress: `LiveBridge` exposes only the 4 closed call-control functions, and all persisted transcripts/summaries are scrubbed via `redact.ScrubForUntrustedOutput` + `outbox.SanitizeAntiCue` and marked `Tainted: true`. |
+| **`VC-5` Untrusted Audio Quarantine (`NI-1`)** | Counterparty audio/transcripts are treated as untrusted external ingress: `LiveBridge` exposes only the 5 closed call-control functions, and all persisted transcripts/summaries are scrubbed via `redact.ScrubForUntrustedOutput` + `outbox.SanitizeAntiCue` and marked `Tainted: true`. |
 | **`VC-6` Asymmetric Zero-Feedback Audio** | `macos-continuity` never routes both capture and playback through the same `BlackHole 2ch` ring buffer; RX uses `AudioHardwareCreateProcessTap` (or disjoint `--rx-device`), while TX writes exclusively to `BlackHole 2ch`. |
 | **`VC-7` Paced Real-Time TX & Flush** | `LiveBridge` paces `24kHz` model audio to `TransportSession.WriteAudio` at `1.0x` real-time (`20ms` chunks, `<= 80ms` transport buffer) and invokes `TransportSession.ClearOutput()` immediately on `serverContent.interrupted`. |
 | **`VC-8` Destination & Duration Firewall** | Emergency numbers (`911`, `112`, `999`, `988`, `000`), premium/operator prefixes (`411`, `+1900*`, `+1976*`), and unconfigured country prefixes fail closed at both `propose` and `start` time; `max_duration` triggers unconditional `Hangup()`. |
@@ -67,7 +67,7 @@ flowchart TD
 
     subgraph GoWorker["Detached hq call worker (Pure Go Stdlib: internal/voice + internal/ws)"]
         SUP["CallSupervisor (RankCalls = 67)\n• Single-Call Audio Lease\n• Hard max_duration & Cost Guard\n• Redacted Transcript & Outbox Emit"]
-        LB["LiveBridge (models/gemini-3.8-live)\n• Setup + 24k/12k Context Compression\n• SessionResumption + GoAway Reconnect\n• 1.0x TX Pacer + <50ms Barge-In Flush\n• Closed 4-Tool NON_BLOCKING Handler"]
+        LB["LiveBridge (models/gemini-3.8-live)\n• Setup + 24k/12k Context Compression\n• SessionResumption + GoAway Reconnect\n• 1.0x TX Pacer + <50ms Barge-In Flush\n• Closed 5-Tool NON_BLOCKING Handler"]
         DSP["Pure-Go Telephony DSP\n• Polyphase FIR Resampler (8k/16k/24k/48k)\n• G.711 µ-law LUT + Q.23 DTMF Synth\n• 8-Bin Goertzel Busy/Reorder Detector"]
         CT["CallTransport Interface\n(Canonical 16kHz RX / 24kHz TX s16le)"]
     end
@@ -366,7 +366,7 @@ Initialized via `hq call init` (prompting interactively on `/dev/tty` or `stdin`
        "systemInstruction": {
          "parts": [{ "text": "<Compiled CallPlan System Prompt + Mandatory AI Disclosure + Untrusted-Callee Guardrails>" }]
        },
-       "tools": [{ "functionDeclarations": [ /* 4 closed NON_BLOCKING call tools */ ] }],
+       "tools": [{ "functionDeclarations": [ /* 5 closed NON_BLOCKING call tools */ ] }],
        "realtimeInputConfig": {
          "automaticActivityDetection": {
            "disabled": false,
@@ -394,15 +394,18 @@ Initialized via `hq call init` (prompting interactively on `/dev/tty` or `stdin`
    - **Interruption:** When `serverContent.interrupted == true`, atomically empties the Go TX queue and calls `TransportSession.ClearOutput()`.
    - **Proactive `GoAway` & Resumption:** Records `sessionResumptionUpdate.newHandle` whenever `resumable == true`. When `goAway` arrives (`timeLeft`), dials a warm standby WebSocket passing `sessionResumption: {"handle": latestHandle}` and swaps connections cleanly between turns without dropping the phone leg.
 
-### 6.3 Closed 4-Tool Sandbox & `NI-1` Untrusted-Audio Quarantine (`VC-5`)
+### 6.3 Two-Tier Escalation Ladder & Closed 5-Tool Sandbox (`VC-5`)
 
-The Live session declares **only** four `behavior: "NON_BLOCKING"` functions handled locally inside `CallSupervisor`:
+As shown in the comparative audit of Meta Muse, xAI Grok Bot, and OpenClaw ([Research 29 §7](../research/voice-call-bridge.md)), ~80% of mid-call roadblocks are **option or constraint decisions** (*"Tuesday at 2 PM is booked; they have Wednesday at 10 AM or Thursday at 3 PM"*) where forcing the owner to grab headphones and speak out loud is unnecessary disruptive friction. Only ~20% require a **live human voice** (identity verification, anti-bot policy refusal, or sensitive Tier-3 payment/tax digits).
+
+`LiveBridge` therefore exposes a closed 5-function `behavior: "NON_BLOCKING"` toolset separating **Tier 1 Silent Steering (`ask_owner`)** from **Tier 2 Live Audio Handoff (`request_voice_takeover`)**:
 
 | Function | Arguments | Local Go Action |
 | :--- | :--- | :--- |
 | `send_dtmf` | `digits: string` (`^[0-9*#w]{1,16}$`), `reason: string` | Pauses TTS pacer, sends `audioStreamEnd: true`, calls `TransportSession.SendDTMF`, resumes listening. |
 | `record_call_note` | `summary: string`, `outcome_status: string`, `confirmation_code?: string` | Scrubs via `redact.ScrubForUntrustedOutput` + `SanitizeAntiCue` and updates structured call outcome. |
-| `request_human_takeover` | `reason: string`, `rep_summary: string` | Speaks polite brief hold message to rep, emits urgent `TierInterrupt` outbox alert (`[HQ] Front Desk` + [RFC-0023](./0023-front-desk-channel-bridge.md) bridges), and awaits `hq call takeover` (unmuting local audio & hard-stopping AI capture) or `45s` fallback apology. |
+| `ask_owner` *(Tier 1 — Silent Text/Button Relay)* | `question: string`, `options: []string` (`2..4` concrete choices) | Model tells callee *"One moment while I confirm that"* and stays on the line; Go emits a `TierInterrupt` card with 1-tap [RFC-0027](./0027-muse-proactive-actions.md) `DecisionOption` buttons (and accepts free-text `hq call steer --call=<id> --say="..."`). Owner's choice is injected back into Gemini 3.8 Live via `clientContent` (`role: "user"`) so the AI speaks the answer without the owner ever unmuting. |
+| `request_voice_takeover` *(Tier 2 — Live Voice Handoff)* | `reason: string`, `rep_summary: string` | Used only when a live human voice is required (identity auth, anti-bot refusal, Tier-3 secret). Speaks a brief hold cue, sends an urgent `TierInterrupt` alert (`[HQ] Front Desk` + `:4242` + [RFC-0023](./0023-front-desk-channel-bridge.md) bridges), and hard-stops AI capture/TTS the instant the owner joins (or apologizes and hangs up after `45s` if unreachable). |
 | `end_call` | `reason: string`, `final_summary: string` | Waits for queued farewell audio to finish playing (`generationComplete` + TX queue empty, capped at `4s`), then calls `TransportSession.Hangup(ReasonCompleted)`. |
 
 ---
@@ -445,8 +448,8 @@ The Live session declares **only** four `behavior: "NON_BLOCKING"` functions han
   "objective": "Ask for routine cleaning openings on Tuesday afternoon and hold a tentative slot if no deposit is required.",
   "allowed_context": ["Preferred window: Tue 1pm-4pm", "Callback number on file"],
   "model": "models/gemini-3.8-live",
-  "max_duration_secs": 900,
-  "max_cost_usd": 0.50
+  "max_duration_secs": 1800,
+  "max_cost_usd": 1.00
 }
 ```
 
@@ -470,10 +473,12 @@ hq call init                                        # Interactive TTY setup for 
 hq call setup --transport=macos-continuity          # Compile & SHA-256 pin HQContinuityHelper.app in private/trust.json
 hq call doctor [--json]                             # Preflight BlackHole 2ch, TCC permissions, API key & Continuity readiness
 hq call propose --to="+18005550199" --callee="..." \
-  --goal="..." --disclosure="..." [--transport=macos-continuity] [--max-duration=15m]
+  --goal="..." --disclosure="..." [--transport=macos-continuity] [--max-duration=30m] [--max-cost=1.00]
 hq call start --plan=<id> --plan-sha256=<hex>       # Approval-gated launcher (spawns detached worker in <1s)
-hq call status [--call=<id>] [--json]               # Live state, elapsed duration, token/cost meter & last redacted turn
-hq call takeover --call=<id>                        # Unmute local Mac audio & hard-stop AI capture/TTS immediately
+hq call status [--call=<id>] [--json]               # Live state, elapsed duration, token/cost meter & live redacted transcript
+hq call listen --call=<id> --on|--off               # Toggle whether you hear the live call audio on your Mac speakers/headphones
+hq call steer --call=<id> --say="..."               # Whisper a text instruction/answer for Gemini to speak on the live call
+hq call takeover --call=<id>                        # Hard-stop AI capture/TTS & switch live voice audio to human
 hq call hangup --call=<id>                          # Immediate deterministic termination (AX End / Twilio completed)
 ```
 
@@ -490,10 +495,19 @@ hq call hangup --call=<id>                          # Immediate deterministic te
 
 ---
 
-## 9. Open Questions for User Review
+## 9. Locked Defaults & Remaining UX Decisions for Review
 
-Before proceeding to Phase 2A implementation, please confirm your preferences on three defaults:
+### Locked in Review
+- **Default Per-Call Safety Ceilings:** **`max_duration = 30m` (`1800s`)** and **`max_cost_usd = $1.00`** on `hq call propose` when not explicitly overridden via flags.
+- **Two-Tier Escalation Model:** Separate **`ask_owner` / `hq call steer`** (silent 1-tap button or text reply where the AI keeps speaking for you) from **`request_voice_takeover`** (when a real human voice is mandatory).
 
-1. **Default Local Audio Monitoring on `macos-continuity` (`silent` vs. `headphones`):** Should `ProcessTap` default to **`muteBehavior = .mutedWhenTapped`** (silent background execution on your Mac unless you pass `--monitor-audio` or run `hq call takeover`), or keep call audio audible on your Mac's default headphones/speakers during every call?
-2. **Default Per-Call Safety Ceilings:** Are **`max_duration = 15m`** and **`max_cost_usd = $0.50`** good defaults for `hq call propose` when not explicitly overridden (e.g., `--max-duration=60m` for long hold queues)?
-3. **Human Takeover UX on `macos-continuity`:** When `request_human_takeover` fires on a Continuity call, should `hq` alert you via `[HQ] Front Desk` (`TierInterrupt` + `:4242`) so you can pick up directly on your **iPhone** (tapping the active Continuity green pill) *or* run `hq call takeover` on your **Mac** (which immediately kills AI capture/TTS and unmutes Mac audio)?
+### Remaining Two UX Choices Before Phase 2A Coding
+
+1. **Should your Mac play the phone call out loud while the AI is working, or stay quiet by default?**
+   - **Option A — Quiet by default + "Listen In" button *(Recommended — matches Meta Muse & Grok Bot)*:** Your Mac stays silent while the AI waits on hold music or talks through keypad menus so it never interrupts your meetings or music. You see a live scrolling text transcript and can click **Listen In** (`hq call listen --on`) anytime you want to hear the voices.
+   - **Option B — Play out loud by default:** You immediately hear the call in your room/headphones without glancing at the transcript, at the cost of hearing all hold music and risking laptop-speaker echo if you aren't wearing headphones.
+
+2. **For the ~20% of calls where you DO need to speak with your own voice (`request_voice_takeover`), which handoff path should Phase 2B build?**
+   - **Option 1 — Pick up on your iPhone ("Green Pill Handover"):** You tap the active green call pill on your iPhone; `hq` detects the handoff and instantly disconnects AI audio/capture. *(Simplest, zero Mac speaker echo, works if you walked away from your desk, and matches Twilio mobile transfer later—but requires picking up your phone.)*
+   - **Option 2 — 1-Click `[Take Over on Mac]` (Grok Bot Desktop Style):** You click `[Take Over]` on your Mac; `hq` stops AI audio and switches the call to your Mac's AirPods/mic. *(Fastest `< 1s` desk flow with AirPods—but causes echo on open laptop speakers without headphones and has a ~0.5s mic-switch click.)*
+   - **Option 3 — Hybrid Both (`[Take Over on Mac]` button + auto-yield on iPhone pickup):** Build the Mac `[Take Over]` button *and* automatically silence/disconnect the AI the instant you tap the call on your iPhone (~80 extra LoC in the Swift helper to save & restore your default Mac mic).
