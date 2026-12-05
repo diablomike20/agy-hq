@@ -3,11 +3,14 @@ package metrics
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -63,6 +66,138 @@ type QueryReport struct {
 	SLOs         []SLOResult     `json:"slos,omitempty"`
 }
 
+const (
+	maxMetricLineBytes = 512 * 1024
+	maxTailCacheFiles  = 64
+)
+
+type cachedMetricFile struct {
+	offset  int64
+	modNano int64
+	records []Record
+}
+
+var (
+	tailCacheMu   sync.Mutex
+	fileTailCache = make(map[string]*cachedMetricFile)
+)
+
+// DailyFilesStamp returns a lightweight O(1) stat fingerprint across today's and yesterday's
+// UTC metrics files plus the unflushed in-process buffer count for vaultDir.
+func DailyFilesStamp(vaultDir string, now time.Time) string {
+	if strings.TrimSpace(vaultDir) == "" {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	cleanV := filepath.Clean(vaultDir)
+	todayPath := DailyFilePath(cleanV, now)
+	yestPath := DailyFilePath(cleanV, now.Add(-24*time.Hour))
+	var s1, m1, s2, m2 int64
+	if st, err := os.Stat(todayPath); err == nil {
+		s1, m1 = st.Size(), st.ModTime().UnixNano()
+	}
+	if st, err := os.Stat(yestPath); err == nil {
+		s2, m2 = st.Size(), st.ModTime().UnixNano()
+	}
+	sinkMu.Lock()
+	pendingN := 0
+	if buf := pendingByV[cleanV]; buf != nil {
+		pendingN = len(buf.pending)
+	}
+	sinkMu.Unlock()
+	return fmt.Sprintf("%s:%d:%d|%s:%d:%d|p:%d",
+		filepath.Base(todayPath), s1, m1,
+		filepath.Base(yestPath), s2, m2,
+		pendingN,
+	)
+}
+
+func readFileRecordsIncremental(path string) []Record {
+	st, err := os.Stat(path)
+	if err != nil {
+		tailCacheMu.Lock()
+		delete(fileTailCache, path)
+		tailCacheMu.Unlock()
+		return nil
+	}
+	size := st.Size()
+	modNano := st.ModTime().UnixNano()
+
+	tailCacheMu.Lock()
+	cached := fileTailCache[path]
+	if cached != nil && cached.offset == size && cached.modNano == modNano {
+		recs := cached.records
+		tailCacheMu.Unlock()
+		return recs
+	}
+	var startOffset int64
+	var base []Record
+	if cached != nil && size > cached.offset {
+		startOffset = cached.offset
+		base = cached.records
+	}
+	tailCacheMu.Unlock()
+
+	f, oErr := os.Open(path)
+	if oErr != nil {
+		return base
+	}
+	defer f.Close()
+
+	if startOffset > 0 {
+		if _, sErr := f.Seek(startOffset, io.SeekStart); sErr != nil {
+			startOffset = 0
+			base = nil
+		}
+	}
+
+	var parsed []Record
+	if len(base) > 0 {
+		parsed = make([]Record, len(base), len(base)+16)
+		copy(parsed, base)
+	}
+	reader := bufio.NewReaderSize(f, 32*1024)
+	bytesRead := startOffset
+	for {
+		line, rErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			// Only advance cached offset over newline-terminated complete lines so partial writes aren't skipped.
+			hasNL := line[len(line)-1] == '\n'
+			if hasNL {
+				bytesRead += int64(len(line))
+			}
+			if len(line) <= maxMetricLineBytes {
+				raw := bytesTrimSpace(line)
+				if len(raw) > 0 {
+					var rec Record
+					if json.Unmarshal(raw, &rec) == nil && rec.Name != "" {
+						parsed = append(parsed, rec)
+					}
+				}
+			}
+		}
+		if rErr != nil {
+			break
+		}
+	}
+
+	tailCacheMu.Lock()
+	if len(fileTailCache) >= maxTailCacheFiles {
+		fileTailCache = make(map[string]*cachedMetricFile, 16)
+	}
+	fileTailCache[path] = &cachedMetricFile{
+		offset:  bytesRead,
+		modNano: modNano,
+		records: parsed,
+	}
+	tailCacheMu.Unlock()
+	return parsed
+}
+
 // ReadRecords loads persisted daily JSONL records from `<vault>/memory/obs/metrics/`
 // whose timestamps are >= since, merging any unflushed in-process records for vaultDir.
 func ReadRecords(vaultDir string, since, now time.Time) []Record {
@@ -75,6 +210,7 @@ func ReadRecords(vaultDir string, since, now time.Time) []Record {
 		now = now.UTC()
 	}
 	sinceUTC := since.UTC()
+	hasSince := !since.IsZero()
 	cleanV := filepath.Clean(vaultDir)
 
 	var out []Record
@@ -82,7 +218,7 @@ func ReadRecords(vaultDir string, since, now time.Time) []Record {
 	entries, err := os.ReadDir(dir)
 	if err == nil {
 		sinceDate := ""
-		if !since.IsZero() {
+		if hasSince {
 			sinceDate = sinceUTC.Add(-24 * time.Hour).Format("2006-01-02")
 		}
 		var names []string
@@ -98,27 +234,13 @@ func ReadRecords(vaultDir string, since, now time.Time) []Record {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			f, oErr := os.Open(filepath.Join(dir, name))
-			if oErr != nil {
-				continue
-			}
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 0, 32*1024), 512*1024)
-			for sc.Scan() {
-				raw := bytesTrimSpace(sc.Bytes())
-				if len(raw) == 0 {
-					continue
-				}
-				var rec Record
-				if json.Unmarshal(raw, &rec) != nil || rec.Name == "" {
-					continue
-				}
-				if !recordAfter(rec.Timestamp, sinceUTC, !since.IsZero()) {
+			fileRecs := readFileRecordsIncremental(filepath.Join(dir, name))
+			for _, rec := range fileRecs {
+				if !recordAfter(rec.Timestamp, sinceUTC, hasSince) {
 					continue
 				}
 				out = append(out, rec)
 			}
-			_ = f.Close()
 		}
 	}
 
@@ -126,7 +248,7 @@ func ReadRecords(vaultDir string, since, now time.Time) []Record {
 	sinkMu.Lock()
 	if buf := pendingByV[cleanV]; buf != nil && len(buf.pending) > 0 {
 		for _, rec := range buf.pending {
-			if recordAfter(rec.Timestamp, sinceUTC, !since.IsZero()) {
+			if recordAfter(rec.Timestamp, sinceUTC, hasSince) {
 				out = append(out, rec)
 			}
 		}
@@ -148,18 +270,28 @@ func bytesTrimSpace(b []byte) []byte {
 	return b[start:end]
 }
 
+func parseMetricTime(ts string) (time.Time, bool) {
+	if ts == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
 func recordAfter(ts string, sinceUTC time.Time, hasSince bool) bool {
 	if !hasSince {
 		return true
 	}
-	t, err := time.Parse(time.RFC3339Nano, ts)
-	if err != nil {
-		t, err = time.Parse(time.RFC3339, ts)
-		if err != nil {
-			return false
-		}
+	t, ok := parseMetricTime(ts)
+	if !ok {
+		return false
 	}
-	return !t.UTC().Before(sinceUTC)
+	return !t.Before(sinceUTC)
 }
 
 // MatchGlob reports whether name matches a simple `*`-wildcard glob (empty pattern matches all).
@@ -203,6 +335,7 @@ type metricBucket struct {
 	sum        float64
 	latest     float64
 	latestTS   string
+	latestTime time.Time
 	okCount    int
 	errorCount int
 	byAttr     map[string]float64
@@ -258,7 +391,13 @@ func Aggregate(records []Record, opts QueryOptions) QueryReport {
 		}
 		bk.vals = append(bk.vals, rec.Value)
 		bk.sum += rec.Value
-		if rec.Timestamp >= bk.latestTS {
+		if pt, okT := parseMetricTime(rec.Timestamp); okT {
+			if bk.latestTime.IsZero() || !pt.Before(bk.latestTime) {
+				bk.latestTime = pt
+				bk.latestTS = rec.Timestamp
+				bk.latest = rec.Value
+			}
+		} else if bk.latestTime.IsZero() && rec.Timestamp >= bk.latestTS {
 			bk.latestTS = rec.Timestamp
 			bk.latest = rec.Value
 		}

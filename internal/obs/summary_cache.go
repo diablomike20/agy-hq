@@ -31,7 +31,34 @@ type summaryCacheRecord struct {
 	ConfigModTimeNano    int64            `json:"configModTimeNano"`
 	ExtFileSize          int64            `json:"extFileSize"`
 	ExtModTimeNano       int64            `json:"extModTimeNano"`
+	MetricsFilesStamp    string           `json:"metricsFilesStamp,omitempty"`
 	Summary              DashboardSummary `json:"summary"`
+}
+
+type summaryPreComputeStamps struct {
+	fdConvID   string
+	fdPath     string
+	fdSize     int64
+	fdMod      int64
+	jStamp     fileStatStamp
+	tasksStamp fileStatStamp
+	cfgStamp   fileStatStamp
+	extStamp   fileStatStamp
+}
+
+func captureSummaryPreComputeStamps(vaultDir, brainDir, dateStr string) summaryPreComputeStamps {
+	fdConvID, fdPath, fdSize, fdMod := currentFrontDeskTranscriptStamp(vaultDir, brainDir)
+	jStamp, _, tasksStamp, cfgStamp, extStamp := currentNonFDActivityStamps(vaultDir, dateStr)
+	return summaryPreComputeStamps{
+		fdConvID:   fdConvID,
+		fdPath:     fdPath,
+		fdSize:     fdSize,
+		fdMod:      fdMod,
+		jStamp:     jStamp,
+		tasksStamp: tasksStamp,
+		cfgStamp:   cfgStamp,
+		extStamp:   extStamp,
+	}
 }
 
 func obsSummaryCacheFilePath(vaultDir string) string {
@@ -99,7 +126,7 @@ func currentNonFDActivityStamps(vaultDir string, dateStr string) (jStamp, idxSta
 	return jStamp, idxStamp, tasksStamp, cfgStamp, extStamp
 }
 
-func saveSummaryCache(vaultDir, brainDir string, now time.Time, sum DashboardSummary) {
+func saveSummaryCache(vaultDir, brainDir string, now time.Time, sum DashboardSummary, preStamps ...summaryPreComputeStamps) {
 	if vaultDir == "" {
 		return
 	}
@@ -107,37 +134,43 @@ func saveSummaryCache(vaultDir, brainDir string, now time.Time, sum DashboardSum
 		now = time.Now()
 	}
 	dateStr := now.Format("2006-01-02")
-	fdConvID, fdPath, fdSize, fdMod := currentFrontDeskTranscriptStamp(vaultDir, brainDir)
-	jStamp, idxStamp, tasksStamp, cfgStamp, extStamp := currentNonFDActivityStamps(vaultDir, dateStr)
+	var pre summaryPreComputeStamps
+	if len(preStamps) > 0 {
+		pre = preStamps[0]
+	} else {
+		pre = captureSummaryPreComputeStamps(vaultDir, brainDir, dateStr)
+	}
+	idxStamp := statFileStamp(obsIndexFilePath(vaultDir))
 	rec := summaryCacheRecord{
 		Version:              currentObsIndexVersion,
 		Date:                 dateStr,
 		WrittenAt:            now.UTC().Format(time.RFC3339Nano),
 		BrainDir:             brainDir,
-		FrontDeskConvID:      fdConvID,
-		FrontDeskTranscript:  fdPath,
-		FrontDeskFileSize:    fdSize,
-		FrontDeskModTimeNano: fdMod,
-		TodayJournalSize:     jStamp.size,
-		TodayJournalModNano:  jStamp.modNano,
+		FrontDeskConvID:      pre.fdConvID,
+		FrontDeskTranscript:  pre.fdPath,
+		FrontDeskFileSize:    pre.fdSize,
+		FrontDeskModTimeNano: pre.fdMod,
+		TodayJournalSize:     pre.jStamp.size,
+		TodayJournalModNano:  pre.jStamp.modNano,
 		ObsIndexSize:         idxStamp.size,
 		ObsIndexModNano:      idxStamp.modNano,
-		TasksFileSize:        tasksStamp.size,
-		TasksModTimeNano:     tasksStamp.modNano,
-		ConfigFileSize:       cfgStamp.size,
-		ConfigModTimeNano:    cfgStamp.modNano,
-		ExtFileSize:          extStamp.size,
-		ExtModTimeNano:       extStamp.modNano,
+		TasksFileSize:        pre.tasksStamp.size,
+		TasksModTimeNano:     pre.tasksStamp.modNano,
+		ConfigFileSize:       pre.cfgStamp.size,
+		ConfigModTimeNano:    pre.cfgStamp.modNano,
+		ExtFileSize:          pre.extStamp.size,
+		ExtModTimeNano:       pre.extStamp.modNano,
+		MetricsFilesStamp:    metrics.DailyFilesStamp(vaultDir, now),
 		Summary:              sum,
 	}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return
 	}
-	_ = store.WriteAtomic(obsSummaryCacheFilePath(vaultDir), append(data, '\n'), 0o644)
+	_ = store.WriteAtomic(obsSummaryCacheFilePath(vaultDir), append(data, '\n'), 0o600)
 }
 
-func loadSummaryCache(vaultDir, brainDir string, now time.Time, maxAge time.Duration) (DashboardSummary, bool) {
+func loadSummaryCacheCore(vaultDir, brainDir string, now time.Time, maxAge time.Duration, includeRuntime bool) (DashboardSummary, bool) {
 	if vaultDir == "" || maxAge <= 0 {
 		return DashboardSummary{}, false
 	}
@@ -181,24 +214,44 @@ func loadSummaryCache(vaultDir, brainDir string, now time.Time, maxAge time.Dura
 		sum.TaskBadges = make(map[string]TaskTokenBadge)
 	}
 	applyBudgetPcts(&sum, LoadBudgetConfig(vaultDir))
-	sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
+	if includeRuntime {
+		curMetricsStamp := metrics.DailyFilesStamp(vaultDir, now)
+		if sum.RuntimeMetrics == nil || rec.MetricsFilesStamp == "" || rec.MetricsFilesStamp != curMetricsStamp {
+			sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
+		}
+	}
 	return sum, true
+}
+
+func loadSummaryCache(vaultDir, brainDir string, now time.Time, maxAge time.Duration) (DashboardSummary, bool) {
+	return loadSummaryCacheCore(vaultDir, brainDir, now, maxAge, true)
 }
 
 // BuildDashboardSummaryCached returns a recently persisted DashboardSummary from
 // local/memory/obs/summary_cache.json when fresh within maxAge, avoiding full
 // index.json unmarshaling and brain-directory rescans on cold hook/CLI invocations.
-// Inside Go tests it always computes fresh to preserve deterministic test isolation.
+// Inside Go tests it always computes fresh unless explicitly enabled for cache tests.
 func BuildDashboardSummaryCached(vaultDir string, now time.Time, maxAge time.Duration) DashboardSummary {
+	return BuildDashboardSummaryCachedWithMetrics(vaultDir, now, maxAge, true)
+}
+
+// BuildDashboardSummaryCachedWithMetrics is BuildDashboardSummaryCached with control over
+// whether cache hit/miss counters are recorded (pass recordCacheMetric=false on periodic UI polls
+// so polling traffic does not artificially inflate the summary_cache hit-rate SLO).
+func BuildDashboardSummaryCachedWithMetrics(vaultDir string, now time.Time, maxAge time.Duration, recordCacheMetric bool) DashboardSummary {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if maxAge > 0 && !store.InGoTest() {
+	if maxAge > 0 && diskCachesEnabled() {
 		if sum, ok := loadSummaryCache(vaultDir, resolveBrainDir(vaultDir), now, maxAge); ok {
-			metrics.Count(vaultDir, "obs.summary_cache", 1, metrics.Attr("result", "hit"))
+			if recordCacheMetric {
+				metrics.Count(vaultDir, "obs.summary_cache", 1, metrics.Attr("result", "hit"))
+			}
 			return sum
 		}
-		metrics.Count(vaultDir, "obs.summary_cache", 1, metrics.Attr("result", "miss"))
+		if recordCacheMetric {
+			metrics.Count(vaultDir, "obs.summary_cache", 1, metrics.Attr("result", "miss"))
+		}
 	}
 	return BuildDashboardSummary(vaultDir, now)
 }

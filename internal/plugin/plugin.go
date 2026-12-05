@@ -1115,7 +1115,9 @@ func StatusWithOptions(vaultDir, rootDir string, opts StatusOptions) (*StatusRep
 			rep.SourceBinarySHA256, _ = ComputeFileSHA256(repoBin)
 		}
 	}
-	rep.BinaryInSync = rep.GlobalBinaryInstalled && (rep.SourceBinarySHA256 == "" || rep.GlobalBinarySHA256 == rep.SourceBinarySHA256)
+	if !opts.SkipBinaryHash {
+		rep.BinaryInSync = rep.GlobalBinaryInstalled && (rep.SourceBinarySHA256 == "" || rep.GlobalBinarySHA256 == rep.SourceBinarySHA256)
+	}
 
 	rep.SharedPluginInstalled, rep.SharedPluginVersion, rep.SharedBundleDigest = inspectPluginBundle(sharedPlugDir)
 	if ok, ver, dig := inspectPluginBundle(globalPlugDir); ok {

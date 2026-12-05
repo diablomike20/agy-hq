@@ -14,7 +14,6 @@ import (
 	"github.com/zjshen14/agy-hq/internal/githooks"
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
-	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/plugin"
 	"github.com/zjshen14/agy-hq/internal/rsi"
 	"github.com/zjshen14/agy-hq/internal/vault"
@@ -33,12 +32,8 @@ func main() {
 	dieIfErr("hq: resolve root", err)
 	vaultDir, vaultSource, err := vault.ResolveVaultDirWithSource()
 	dieIfErr("hq: resolve vault", err)
-	defer metrics.Flush()
-	if cmdName := os.Args[1]; cmdName != "hook" && cmdName != "daemon" && cmdName != "serve" {
-		defer func(c string) {
-			metrics.Observe(vaultDir, "cli."+c, float64(time.Since(cliStart).Microseconds())/1000.0, true, metrics.Attr("cmd", c))
-		}(cmdName)
-	}
+	beginCLITelemetry(vaultDir, os.Args[1], cliStart)
+	defer finishCLITelemetry(true)
 	isPreToolHook := os.Args[1] == "hook" && len(os.Args) >= 3 && (os.Args[2] == "pre-tool" || os.Args[2] == "pre-tool-use")
 	if !isPreToolHook {
 		kernel.BackfillFrontDeskProjectID(vaultDir)

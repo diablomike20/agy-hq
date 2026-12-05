@@ -179,10 +179,14 @@ func checkAndPushRank(ctx context.Context, rank Rank, lockKey string) (context.C
 
 func inferVaultDirFromLockPath(lockKey string) string {
 	slash := filepath.ToSlash(lockKey)
+	best := -1
 	for _, marker := range []string{"/memory/", "/private/", "/living_spaces/"} {
-		if idx := strings.Index(slash, marker); idx > 0 {
-			return filepath.FromSlash(slash[:idx])
+		if idx := strings.LastIndex(slash, marker); idx > best {
+			best = idx
 		}
+	}
+	if best > 0 {
+		return filepath.FromSlash(slash[:best])
 	}
 	return ""
 }
@@ -200,6 +204,17 @@ func With(ctx context.Context, rank Rank, lockPath string, fn func(context.Conte
 		return gErr
 	}
 	defer popGID()
+
+	var slowWaitMs float64
+	// Defer BEFORE mu.Lock so metric emission (and any auto-flush disk I/O) runs strictly
+	// AFTER both flockUnlock and mu.Unlock complete.
+	defer func() {
+		if slowWaitMs >= 5.0 {
+			if vd := inferVaultDirFromLockPath(lockKey); vd != "" {
+				metrics.Observe(vd, "store.lock_wait", slowWaitMs, true, metrics.Attr("rank", strconv.Itoa(int(rank))))
+			}
+		}
+	}()
 
 	tWait := time.Now()
 	mu := mutexForPath(lockKey)
@@ -221,11 +236,7 @@ func With(ctx context.Context, rank Rank, lockPath string, fn func(context.Conte
 	defer func() {
 		_ = flockUnlock(lf)
 	}()
-	if waitMs := float64(time.Since(tWait).Microseconds()) / 1000.0; waitMs >= 5.0 {
-		if vd := inferVaultDirFromLockPath(lockKey); vd != "" {
-			metrics.Observe(vd, "store.lock_wait", waitMs, true, metrics.Attr("rank", strconv.Itoa(int(rank))))
-		}
-	}
+	slowWaitMs = float64(time.Since(tWait).Microseconds()) / 1000.0
 
 	return fn(nextCtx)
 }

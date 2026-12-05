@@ -122,6 +122,7 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigChan
+		metrics.Flush()
 		if !*readOnly {
 			_ = kernel.RecordDaemonStop(vaultDir)
 		}

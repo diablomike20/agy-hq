@@ -17,6 +17,69 @@ import (
 	"github.com/zjshen14/agy-hq/internal/webui"
 )
 
+var knownCLICommands = map[string]bool{
+	"version": true, "vault-path": true, "plugin": true, "channel": true,
+	"skill": true, "skills": true, "init": true, "console": true,
+	"migrate": true, "upgrade": true, "doctor": true, "status": true,
+	"propose": true, "approve": true, "reject": true, "worktree": true,
+	"heartbeat": true, "claim-desk": true, "release-desk": true, "adopt": true,
+	"complete": true, "archive": true, "reopen": true, "workspace": true,
+	"spawn": true, "subagent": true, "gchat": true, "memory": true,
+	"tasks": true, "outbox": true, "events": true, "timers": true,
+	"progress": true, "exec-sandboxed": true, "ideas": true, "goals": true,
+	"spaces": true, "obs": true, "rsi": true, "ci": true,
+	"triggers": true, "dispatch": true, "extension": true, "connector": true,
+	"connector-driver": true, "watch": true, "offer": true, "brief": true,
+	"sidecar": true, "delegate": true, "pulse": true, "space": true,
+	"cancel": true, "approvals": true, "tz": true, "monitor": true,
+	"models": true,
+}
+
+var (
+	cliTelemetryVault string
+	cliTelemetryCmd   string
+	cliTelemetryStart time.Time
+	cliTelemetryDone  bool
+)
+
+func normalizeCLICommandName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "--version", "-v":
+		return "version"
+	case "hook", "daemon", "webui", "serve":
+		return ""
+	}
+	if knownCLICommands[s] {
+		return s
+	}
+	return "other"
+}
+
+func beginCLITelemetry(vaultDir, rawCmd string, started time.Time) {
+	cmd := normalizeCLICommandName(rawCmd)
+	if cmd == "" || strings.TrimSpace(vaultDir) == "" {
+		return
+	}
+	cliTelemetryVault = vaultDir
+	cliTelemetryCmd = cmd
+	cliTelemetryStart = started
+	cliTelemetryDone = false
+}
+
+func finishCLITelemetry(ok bool) {
+	if !cliTelemetryDone && cliTelemetryCmd != "" && cliTelemetryVault != "" {
+		cliTelemetryDone = true
+		metrics.Observe(cliTelemetryVault, "cli."+cliTelemetryCmd, float64(time.Since(cliTelemetryStart).Microseconds())/1000.0, ok, metrics.Attr("cmd", cliTelemetryCmd))
+	}
+	metrics.Flush()
+}
+
+func exitWithMetrics(code int) {
+	finishCLITelemetry(code == 0)
+	os.Exit(code)
+}
+
 func runHookCommandTimed(vaultDir, hookSub string) {
 	switch hookSub {
 	case "session-start":
@@ -38,11 +101,11 @@ func runHookCommandTimed(vaultDir, hookSub string) {
 		span := metrics.Begin(vaultDir, "hook.pre_tool")
 		rawStdin, _ := io.ReadAll(os.Stdin)
 		if bytes.Contains(rawStdin, []byte("{{HQ_SYNC}}")) {
-			_, e1 := os.Stat(filepath.Join(vaultDir, "CONSOLE.md"))
-			_, e2 := os.Stat(filepath.Join(vaultDir, "living_spaces", "hq-console", "index.html"))
-			if e1 != nil || e2 != nil {
+			st1, e1 := os.Stat(filepath.Join(vaultDir, "CONSOLE.md"))
+			st2, e2 := os.Stat(filepath.Join(vaultDir, "living_spaces", "hq-console", "index.html"))
+			if e1 != nil || st1.Size() == 0 || e2 != nil || st2.Size() == 0 {
 				tPre := time.Now()
-				webui.SyncMarkdownConsoleForHook(vaultDir, 2*time.Second)
+				webui.SyncMarkdownConsoleSynchronous(vaultDir, 4*time.Second)
 				span.MarkSince("pre_sync_ms", tPre)
 			}
 		}

@@ -17,23 +17,15 @@ const (
 	MaxDailyFileBytes int64 = 16 * 1024 * 1024
 	// batchAutoFlushCount triggers an automatic write when a process buffers this many records.
 	batchAutoFlushCount = 64
-	// defaultDaemonRingSize bounds the in-memory rolling sample ring inside hq daemon.
-	defaultDaemonRingSize = 4096
 )
 
 type vaultBuffer struct {
 	pending []Record
 }
 
-type daemonRing struct {
-	records []Record
-	maxSize int
-}
-
 var (
 	sinkMu        sync.Mutex
 	pendingByV    = make(map[string]*vaultBuffer)
-	daemonRings   = make(map[string]*daemonRing)
 	daemonStopChs = make(map[string]chan struct{})
 )
 
@@ -52,17 +44,6 @@ func emitRecord(vaultDir string, rec Record) {
 	var toFlush []Record
 
 	sinkMu.Lock()
-	if ring := daemonRings[cleanV]; ring != nil {
-		if len(ring.records) >= ring.maxSize {
-			drop := ring.maxSize / 8
-			if drop < 1 {
-				drop = 1
-			}
-			copy(ring.records, ring.records[drop:])
-			ring.records = ring.records[:len(ring.records)-drop]
-		}
-		ring.records = append(ring.records, rec)
-	}
 	buf := pendingByV[cleanV]
 	if buf == nil {
 		buf = &vaultBuffer{}
@@ -120,8 +101,10 @@ func FlushVault(vaultDir string) {
 	}
 }
 
-// EnableDaemonMode activates an in-process rolling ring buffer and periodic background flush
-// for long-lived `hq daemon` processes. Returns a stop function that flushes remaining records.
+// EnableDaemonMode activates periodic background flushing for long-lived `hq daemon` processes.
+// Disk JSONL remains the single source of truth across all processes (hooks, CLI, daemon);
+// ReadRecords uses an incremental byte-offset tail cache plus unflushed in-process buffers.
+// Returns a stop function that flushes remaining records.
 func EnableDaemonMode(vaultDir string, flushInterval time.Duration) func() {
 	if strings.TrimSpace(vaultDir) == "" {
 		return func() {}
@@ -135,10 +118,6 @@ func EnableDaemonMode(vaultDir string, flushInterval time.Duration) func() {
 	if prev, ok := daemonStopChs[cleanV]; ok {
 		close(prev)
 		delete(daemonStopChs, cleanV)
-	}
-	daemonRings[cleanV] = &daemonRing{
-		records: make([]Record, 0, 256),
-		maxSize: defaultDaemonRingSize,
 	}
 	stopCh := make(chan struct{})
 	daemonStopChs[cleanV] = stopCh
@@ -164,46 +143,14 @@ func EnableDaemonMode(vaultDir string, flushInterval time.Duration) func() {
 			close(ch)
 			delete(daemonStopChs, cleanV)
 		}
-		delete(daemonRings, cleanV)
 		sinkMu.Unlock()
 		FlushVault(cleanV)
 	}
 }
 
-// ReadDaemonRing returns a snapshot of in-memory rolling records when daemon mode is active
-// for vaultDir and the ring has not yet evicted records newer than since.
-func ReadDaemonRing(vaultDir string, since time.Time) ([]Record, bool) {
-	if strings.TrimSpace(vaultDir) == "" {
-		return nil, false
-	}
-	cleanV := filepath.Clean(vaultDir)
-	sinceUTC := since.UTC()
-	hasSince := !since.IsZero()
-
-	sinkMu.Lock()
-	ring := daemonRings[cleanV]
-	if ring == nil || len(ring.records) == 0 {
-		sinkMu.Unlock()
-		return nil, false
-	}
-	// Only fast-path from ring if the oldest record is older than since or ring is below capacity
-	// (otherwise older records in the window may exist only on disk).
-	if len(ring.records) >= ring.maxSize-ring.maxSize/8 && hasSince {
-		if recordAfter(ring.records[0].Timestamp, sinceUTC, true) {
-			sinkMu.Unlock()
-			return nil, false
-		}
-	}
-	out := make([]Record, 0, len(ring.records))
-	for _, rec := range ring.records {
-		if recordAfter(rec.Timestamp, sinceUTC, hasSince) {
-			out = append(out, rec)
-		}
-	}
-	sinkMu.Unlock()
-	return out, true
-}
-
+// writeRecordsAppend writes one batched O_APPEND payload per UTC date file.
+// The daily cap check is intentionally a soft fail-open circuit breaker (no flock),
+// assuming a local POSIX filesystem where small O_APPEND writes (< PIPE_BUF) are atomic.
 func writeRecordsAppend(vaultDir string, recs []Record) {
 	if len(recs) == 0 || vaultDir == "" {
 		return

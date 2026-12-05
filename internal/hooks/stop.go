@@ -15,6 +15,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/channels"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/watcher"
 )
@@ -145,7 +146,7 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 			}
 			if data, err := json.MarshalIndent(entry, "", "  "); err == nil {
 				fileName := fmt.Sprintf("%s-%d.json", payload.ConversationID, execNum)
-				_ = os.WriteFile(filepath.Join(dateDir, fileName), data, 0o644)
+				_ = store.WriteAtomic(filepath.Join(dateDir, fileName), data, 0o600)
 			}
 
 			termReason := strings.ToUpper(strings.TrimSpace(payload.TerminationReason))

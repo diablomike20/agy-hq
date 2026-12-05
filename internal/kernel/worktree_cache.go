@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/obs/metrics"
@@ -13,24 +14,31 @@ import (
 )
 
 const (
-	worktreeStatusCacheVersion = 1
-	worktreeStatusCacheTTL     = 30 * time.Second
+	worktreeStatusCacheVersion = 2
+	worktreeStatusCacheTTL     = 10 * time.Second
 	maxWorktreeInspectWorkers  = 4
 )
 
+var forceWorktreeCacheForTest atomic.Bool
+
+func worktreeDiskCacheEnabled() bool {
+	return !store.InGoTest() || forceWorktreeCacheForTest.Load()
+}
+
 type worktreeGitFingerprint struct {
-	GitDir         string `json:"gitDir,omitempty"`
-	CommonDir      string `json:"commonDir,omitempty"`
-	WorktreeDirMod int64  `json:"wtMod"`
-	HeadMod        int64  `json:"headMod"`
-	HeadSize       int64  `json:"headSz"`
-	IndexMod       int64  `json:"idxMod"`
-	IndexSize      int64  `json:"idxSz"`
-	PackedRefsMod  int64  `json:"prMod"`
-	PackedRefsSize int64  `json:"prSz"`
-	HeadsDirMod    int64  `json:"hdMod"`
-	RemotesDirMod  int64  `json:"rmMod"`
-	BranchRefMod   int64  `json:"brMod"`
+	GitDir             string `json:"gitDir,omitempty"`
+	CommonDir          string `json:"commonDir,omitempty"`
+	WorktreeDirMod     int64  `json:"wtMod"`
+	HeadMod            int64  `json:"headMod"`
+	HeadSize           int64  `json:"headSz"`
+	IndexMod           int64  `json:"idxMod"`
+	IndexSize          int64  `json:"idxSz"`
+	PackedRefsMod      int64  `json:"prMod"`
+	PackedRefsSize     int64  `json:"prSz"`
+	HeadsDirMod        int64  `json:"hdMod"`
+	RemotesDirMod      int64  `json:"rmMod"`
+	BranchRefMod       int64  `json:"brMod"`
+	RemoteBranchRefMod int64  `json:"rbrMod"`
 }
 
 type worktreeStatusCacheEntry struct {
@@ -127,33 +135,41 @@ func computeWorktreeFingerprint(wtPath string) (worktreeGitFingerprint, string, 
 	hdMod, _ := statModSize(filepath.Join(commonDir, "refs", "heads"))
 	rmMod, _ := statModSize(filepath.Join(commonDir, "refs", "remotes", "origin"))
 	var brMod int64
+	var rbrMod int64
 	if headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD")); err == nil {
 		hline := strings.TrimSpace(string(headRaw))
 		if strings.HasPrefix(hline, "ref:") {
 			refRel := strings.TrimSpace(strings.TrimPrefix(hline, "ref:"))
 			if refRel != "" {
 				brMod, _ = statModSize(filepath.Join(commonDir, filepath.FromSlash(refRel)))
+				if strings.HasPrefix(refRel, "refs/heads/") {
+					branchName := strings.TrimPrefix(refRel, "refs/heads/")
+					if branchName != "" {
+						rbrMod, _ = statModSize(filepath.Join(commonDir, "refs", "remotes", "origin", filepath.FromSlash(branchName)))
+					}
+				}
 			}
 		}
 	}
 	return worktreeGitFingerprint{
-		GitDir:         gitDir,
-		CommonDir:      commonDir,
-		WorktreeDirMod: wtMod,
-		HeadMod:        headMod,
-		HeadSize:       headSz,
-		IndexMod:       idxMod,
-		IndexSize:      idxSz,
-		PackedRefsMod:  prMod,
-		PackedRefsSize: prSz,
-		HeadsDirMod:    hdMod,
-		RemotesDirMod:  rmMod,
-		BranchRefMod:   brMod,
+		GitDir:             gitDir,
+		CommonDir:          commonDir,
+		WorktreeDirMod:     wtMod,
+		HeadMod:            headMod,
+		HeadSize:           headSz,
+		IndexMod:           idxMod,
+		IndexSize:          idxSz,
+		PackedRefsMod:      prMod,
+		PackedRefsSize:     prSz,
+		HeadsDirMod:        hdMod,
+		RemotesDirMod:      rmMod,
+		BranchRefMod:       brMod,
+		RemoteBranchRefMod: rbrMod,
 	}, repoRoot, true
 }
 
 func loadWorktreeStatusCache(vaultDir string) map[string]worktreeStatusCacheEntry {
-	if vaultDir == "" || store.InGoTest() {
+	if vaultDir == "" || !worktreeDiskCacheEnabled() {
 		return nil
 	}
 	data, err := os.ReadFile(worktreeStatusCachePath(vaultDir))
@@ -168,7 +184,7 @@ func loadWorktreeStatusCache(vaultDir string) map[string]worktreeStatusCacheEntr
 }
 
 func saveWorktreeStatusCache(vaultDir string, entries map[string]worktreeStatusCacheEntry) {
-	if vaultDir == "" || store.InGoTest() {
+	if vaultDir == "" || !worktreeDiskCacheEnabled() {
 		return
 	}
 	cf := worktreeStatusCacheFile{
@@ -179,7 +195,7 @@ func saveWorktreeStatusCache(vaultDir string, entries map[string]worktreeStatusC
 	if err != nil {
 		return
 	}
-	_ = store.WriteAtomic(worktreeStatusCachePath(vaultDir), append(raw, '\n'), 0o644)
+	_ = store.WriteAtomic(worktreeStatusCachePath(vaultDir), append(raw, '\n'), 0o600)
 }
 
 func worktreeHeadAndBranch(wtDir string) (branch, headSHA string) {

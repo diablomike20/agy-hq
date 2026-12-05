@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
@@ -618,16 +619,21 @@ type fdTranscriptStamp struct {
 }
 
 var (
-	fdReconcileMu    sync.Mutex
-	fdReconcileCache = make(map[string]fdTranscriptStamp)
+	fdReconcileMu            sync.Mutex
+	fdReconcileCache         = make(map[string]fdTranscriptStamp)
+	forceFDStampCacheForTest atomic.Bool
 )
+
+func fdStampDiskCacheEnabled() bool {
+	return !store.InGoTest() || forceFDStampCacheForTest.Load()
+}
 
 func fdReconcileStampPath(vaultDir string) string {
 	return filepath.Join(vaultDir, "memory", "obs", "fd_reconcile_stamp.json")
 }
 
 func loadDiskFDReconcileStamp(vaultDir string) (fdTranscriptStamp, bool) {
-	if vaultDir == "" || store.InGoTest() {
+	if vaultDir == "" || !fdStampDiskCacheEnabled() {
 		return fdTranscriptStamp{}, false
 	}
 	raw, err := os.ReadFile(fdReconcileStampPath(vaultDir))
@@ -642,14 +648,14 @@ func loadDiskFDReconcileStamp(vaultDir string) (fdTranscriptStamp, bool) {
 }
 
 func saveDiskFDReconcileStamp(vaultDir string, st fdTranscriptStamp) {
-	if vaultDir == "" || store.InGoTest() {
+	if vaultDir == "" || !fdStampDiskCacheEnabled() {
 		return
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return
 	}
-	_ = store.WriteAtomic(fdReconcileStampPath(vaultDir), append(raw, '\n'), 0o644)
+	_ = store.WriteAtomic(fdReconcileStampPath(vaultDir), append(raw, '\n'), 0o600)
 }
 
 func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {

@@ -3,6 +3,7 @@ package metrics
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,7 +94,7 @@ func TestSpanCounterGaugeFlushAndAggregate(t *testing.T) {
 	}
 }
 
-func TestPruneOldFilesAndDaemonRing(t *testing.T) {
+func TestPruneOldFilesAndDaemonCrossProcessVisibility(t *testing.T) {
 	vaultDir := t.TempDir()
 	dir := MetricsDir(vaultDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -116,12 +117,84 @@ func TestPruneOldFilesAndDaemonRing(t *testing.T) {
 		t.Fatalf("expected recent file kept: %v", err)
 	}
 
-	stop := EnableDaemonMode(vaultDir, 50*time.Millisecond)
-	defer stop()
+	// Simulate an external hook process writing a record directly to disk while daemon mode is active.
+	stop1 := EnableDaemonMode(vaultDir, 50*time.Millisecond)
+	stop2 := EnableDaemonMode(vaultDir, 50*time.Millisecond)
+	defer stop2()
+	// Calling superseded stop1 must not cancel stop2.
+	stop1()
+
+	curNow := time.Now().UTC()
+	todayFile := DailyFilePath(vaultDir, curNow)
+	extLine := `{"ts":"` + curNow.Format("2006-01-02T15:04:05.000Z") + `","k":"timer","name":"hook.pre_tool","v":11.5,"u":"ms","ok":true}` + "\n"
+	if err := os.WriteFile(todayFile, []byte(extLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Also emit an in-process daemon record (not yet flushed).
 	Observe(vaultDir, "daemon.fast_tick", 12.5, true)
-	ringRecs, ok := ReadDaemonRing(vaultDir, time.Now().UTC().Add(-1*time.Minute))
-	if !ok || len(ringRecs) != 1 || ringRecs[0].Name != "daemon.fast_tick" {
-		t.Fatalf("expected daemon ring snapshot with 1 record, got ok=%v recs=%+v", ok, ringRecs)
+
+	// ReadRecords must see BOTH the external disk record AND the unflushed daemon record.
+	recs := ReadRecords(vaultDir, curNow.Add(-1*time.Minute), curNow)
+	seen := make(map[string]bool)
+	for _, r := range recs {
+		seen[r.Name] = true
+	}
+	if !seen["hook.pre_tool"] || !seen["daemon.fast_tick"] {
+		t.Fatalf("expected both external hook.pre_tool and in-process daemon.fast_tick, got %+v", recs)
+	}
+
+	// Append an oversized (>512KB) corrupted line followed by a valid record and verify incremental tail cache survives.
+	f, err := os.OpenFile(todayFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(strings.Repeat("x", maxMetricLineBytes+128) + "\n")
+	_, _ = f.WriteString(`{"ts":"` + curNow.Add(time.Second).Format("2006-01-02T15:04:05.000Z") + `","k":"timer","name":"cli.status","v":14.2,"u":"ms","ok":true}` + "\n")
+	_ = f.Close()
+
+	recs2 := ReadRecords(vaultDir, curNow.Add(-1*time.Minute), curNow.Add(2*time.Second))
+	foundCLI := false
+	for _, r := range recs2 {
+		if r.Name == "cli.status" {
+			foundCLI = true
+		}
+	}
+	if !foundCLI {
+		t.Fatalf("expected cli.status after oversized line in incremental tail read, got %+v", recs2)
+	}
+}
+
+func TestStrictAttrSanitizerAndTimestampOrdering(t *testing.T) {
+	badVals := []string{
+		"Jane Doe",              // space / name
+		"+1-555-0100 ",          // '+' rejected
+		"user@example.com",      // email
+		"/tmp/example/secret",   // path
+		"foo\x1b[31mbar",        // ANSI escape
+		"abc\x00def",            // NUL
+		"abc\u202edef",          // bidi override
+		strings.Repeat("a", 49), // >48 bytes
+		"valid_but_unicode_é",   // non-ASCII
+	}
+	for _, v := range badVals {
+		if got := sanitizeAttrValue(v); got != "" {
+			t.Fatalf("expected unsafe attr %q to be dropped, got %q", v, got)
+		}
+	}
+	goodVals := []string{"task", "ls", "hit", "gchat:core-eng", "gemini-4-neon-medium", "v0.1.0"}
+	for _, v := range goodVals {
+		if got := sanitizeAttrValue(v); got != v {
+			t.Fatalf("expected safe attr %q to pass unchanged, got %q", v, got)
+		}
+	}
+
+	// Mixed timezone formats must order Latest chronologically, not lexicographically.
+	rep := Aggregate([]Record{
+		{Timestamp: "2026-12-05T10:00:00-08:00", Kind: KindGauge, Name: "agent.context.tokens", Value: 50000, Unit: "tokens"},
+		{Timestamp: "2026-12-05T17:00:00Z", Kind: KindGauge, Name: "agent.context.tokens", Value: 20000, Unit: "tokens"},
+	}, QueryOptions{})
+	if len(rep.Metrics) != 1 || rep.Metrics[0].Latest != 50000 {
+		t.Fatalf("expected Latest=50000 (18:00Z > 17:00Z), got %+v", rep.Metrics)
 	}
 }
 

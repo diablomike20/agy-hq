@@ -23,6 +23,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/monitors"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/outbox"
 	"github.com/zjshen14/agy-hq/internal/plugin"
 	"github.com/zjshen14/agy-hq/internal/routing"
@@ -715,30 +716,49 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 	}
 
 	// 22. Check Harness Observability & Latency SLOs (RFC-0033)
-	rt := obsSum.RuntimeMetrics
-	if rt == nil {
-		rt = obs.BuildRuntimeMetricsSummary(vaultDir, now)
-	}
-	var sloWarns []string
-	if rt != nil {
-		for _, s := range rt.SLOs {
-			if s.Status == "WARN" {
-				sloWarns = append(sloWarns, s.Label)
-			}
-		}
-	}
-	if len(sloWarns) > 0 {
+	if metrics.IsDisabled() {
 		results = append(results, CheckResult{
 			Name:   "Harness Telemetry & SLOs",
-			Status: "WARN",
-			Detail: fmt.Sprintf("%d breached SLO(s) in 24h (%s) — run 'hq obs latency'", len(sloWarns), strings.Join(sloWarns, ", ")),
+			Status: "NO_DATA",
+			Detail: "Harness telemetry disabled via HQ_TELEMETRY=0 / HQ_OBS_METRICS=0",
 		})
 	} else {
-		results = append(results, CheckResult{
-			Name:   "Harness Telemetry & SLOs",
-			Status: "PASS",
-			Detail: "All monitored 24h SLOs within budget (run 'hq obs latency' or 'hq obs metrics')",
-		})
+		rt := obsSum.RuntimeMetrics
+		if rt == nil {
+			rt = obs.BuildRuntimeMetricsSummary(vaultDir, now)
+		}
+		var sloWarns []string
+		passSLOs := 0
+		if rt != nil {
+			for _, s := range rt.SLOs {
+				switch s.Status {
+				case "WARN":
+					sloWarns = append(sloWarns, s.Label)
+				case "PASS":
+					passSLOs++
+				}
+			}
+		}
+		switch {
+		case len(sloWarns) > 0:
+			results = append(results, CheckResult{
+				Name:   "Harness Telemetry & SLOs",
+				Status: "WARN",
+				Detail: fmt.Sprintf("%d breached SLO(s) in 24h (%s) — run 'hq obs latency'", len(sloWarns), strings.Join(sloWarns, ", ")),
+			})
+		case passSLOs == 0:
+			results = append(results, CheckResult{
+				Name:   "Harness Telemetry & SLOs",
+				Status: "NO_DATA",
+				Detail: "Collecting 24h baseline samples (run 'hq obs latency' or 'hq obs metrics')",
+			})
+		default:
+			results = append(results, CheckResult{
+				Name:   "Harness Telemetry & SLOs",
+				Status: "PASS",
+				Detail: "All monitored 24h SLOs within budget (run 'hq obs latency' or 'hq obs metrics')",
+			})
+		}
 	}
 
 	return results

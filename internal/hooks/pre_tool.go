@@ -914,6 +914,9 @@ func enforceFrontDeskGuardrails(w io.Writer, vaultDir string, payload ToolCallPa
 					}
 					return writePreToolAllowOverwrite(w, overwriteArgs)
 				}
+				if trimmed == "{{HQ_SYNC}}" {
+					return writePreToolDeny(w, "Blocked by agy-hq console sync guard: ground-truth console files were not ready on disk to hydrate {{HQ_SYNC}}. Run `hq status` once to materialize CONSOLE.md and retry.")
+				}
 			}
 		}
 

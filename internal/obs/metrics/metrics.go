@@ -65,18 +65,23 @@ func sanitizeKey(raw string) string {
 	return b.String()
 }
 
-// sanitizeAttrValue enforces a strict non-PII, low-cardinality enum contract:
-// drops or redacts strings containing filesystem paths, emails, or control whitespace.
+// sanitizeAttrValue enforces a strict non-PII, low-cardinality ASCII allowlist contract:
+// only `[a-zA-Z0-9_.:-]` values up to 48 bytes are accepted; anything containing spaces,
+// paths, emails, phone numbers, control/ANSI/NUL/bidi bytes, or non-ASCII text is dropped.
 func sanitizeAttrValue(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || len(s) > 48 {
 		return ""
 	}
-	if strings.ContainsAny(s, "/\\@\r\n\t") {
-		return ""
-	}
-	if len(s) > 64 {
-		s = s[:64]
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		ok := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '_' || ch == '.' || ch == ':' || ch == '-'
+		if !ok {
+			return ""
+		}
 	}
 	return s
 }
@@ -112,6 +117,7 @@ func boolPtr(b bool) *bool {
 }
 
 // Span measures a single timed operation with optional sub-phase durations and enum attributes.
+// Span is not goroutine-safe; mutate and End it from the owning goroutine.
 type Span struct {
 	vaultDir string
 	name     string

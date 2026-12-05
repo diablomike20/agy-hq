@@ -415,8 +415,22 @@ type ManagedWorktreeStatus struct {
 	PruneAction    string `json:"pruneAction,omitempty"`
 }
 
+// InspectWorktreesOptions configures InspectWorktreesWithOptions behavior.
+type InspectWorktreesOptions struct {
+	// NoCache bypasses worktree_status_cache.json so destructive operations (such as
+	// PruneOrphanWorktrees) always verify live working-tree cleanliness directly with git.
+	NoCache bool
+}
+
 // InspectWorktrees inspects all directories under <vault>/worktrees/ and cross-references them against live hot tasks.
+// Display callers (status/console/doctor) benefit from the short-lived worktree_status_cache.json;
+// destructive callers must use InspectWorktreesWithOptions(..., InspectWorktreesOptions{NoCache: true}).
 func InspectWorktrees(vaultDir string, now time.Time) ([]ManagedWorktreeStatus, error) {
+	return InspectWorktreesWithOptions(vaultDir, now, InspectWorktreesOptions{})
+}
+
+// InspectWorktreesWithOptions inspects managed git worktrees with explicit caching controls.
+func InspectWorktreesWithOptions(vaultDir string, now time.Time, opts InspectWorktreesOptions) ([]ManagedWorktreeStatus, error) {
 	span := metrics.Begin(vaultDir, "worktree.inspect")
 	if now.IsZero() {
 		now = time.Now()
@@ -503,7 +517,10 @@ func InspectWorktrees(vaultDir string, now time.Time) ([]ManagedWorktreeStatus, 
 		})
 	}
 
-	diskCache := loadWorktreeStatusCache(vaultDir)
+	var diskCache map[string]worktreeStatusCacheEntry
+	if !opts.NoCache {
+		diskCache = loadWorktreeStatusCache(vaultDir)
+	}
 	statuses := make([]ManagedWorktreeStatus, len(jobs))
 	nextCache := make(map[string]worktreeStatusCacheEntry, len(jobs))
 	var cacheMu sync.Mutex
@@ -621,7 +638,7 @@ func PruneOrphanWorktrees(vaultDir string, opts PruneWorktreesOptions) (*PruneWo
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
-	statuses, err := InspectWorktrees(vaultDir, opts.Now)
+	statuses, err := InspectWorktreesWithOptions(vaultDir, opts.Now, InspectWorktreesOptions{NoCache: true})
 	if err != nil {
 		return nil, err
 	}

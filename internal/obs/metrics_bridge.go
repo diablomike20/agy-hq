@@ -2,8 +2,10 @@ package obs
 
 import (
 	"math"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/obs/metrics"
@@ -47,11 +49,28 @@ type LatencyReport struct {
 	TurnsByModel []TurnLatencyRow    `json:"turnsByModel,omitempty"`
 }
 
+type runtimeMetricsMemo struct {
+	stamp   string
+	builtAt time.Time
+	summary *RuntimeMetricsSummary
+}
+
+var (
+	runtimeMetricsMu  sync.Mutex
+	runtimeMetricsByV = make(map[string]runtimeMetricsMemo)
+	runtimeMetricsTTL = 30 * time.Second
+)
+
 func loadRecentMetricRecords(vaultDir string, since, now time.Time) []metrics.Record {
-	if ringRecs, ok := metrics.ReadDaemonRing(vaultDir, since); ok {
-		return ringRecs
-	}
 	return metrics.ReadRecords(vaultDir, since, now)
+}
+
+func cloneRuntimeMetricsSummary(src *RuntimeMetricsSummary) *RuntimeMetricsSummary {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
 }
 
 // BuildRuntimeMetricsSummary aggregates the last 24h of pushed harness metrics & SLOs
@@ -65,8 +84,22 @@ func BuildRuntimeMetricsSummary(vaultDir string, now time.Time) *RuntimeMetricsS
 	} else {
 		now = now.UTC()
 	}
+	cleanV := filepath.Clean(vaultDir)
+	stamp := metrics.DailyFilesStamp(cleanV, now)
+
+	runtimeMetricsMu.Lock()
+	if memo, ok := runtimeMetricsByV[cleanV]; ok && memo.summary != nil && memo.stamp == stamp {
+		age := now.Sub(memo.builtAt)
+		if age >= 0 && age <= runtimeMetricsTTL {
+			out := cloneRuntimeMetricsSummary(memo.summary)
+			runtimeMetricsMu.Unlock()
+			return out
+		}
+	}
+	runtimeMetricsMu.Unlock()
+
 	since := now.Add(-24 * time.Hour)
-	recs := loadRecentMetricRecords(vaultDir, since, now)
+	recs := loadRecentMetricRecords(cleanV, since, now)
 	rep := metrics.Aggregate(recs, metrics.QueryOptions{
 		Since:        since,
 		SlowestLimit: 5,
@@ -117,6 +150,14 @@ func BuildRuntimeMetricsSummary(vaultDir string, now time.Time) *RuntimeMetricsS
 	sort.Slice(out.KeyTimers, func(i, j int) bool {
 		return keyTimerOrder[out.KeyTimers[i].Name] < keyTimerOrder[out.KeyTimers[j].Name]
 	})
+
+	runtimeMetricsMu.Lock()
+	runtimeMetricsByV[cleanV] = runtimeMetricsMemo{
+		stamp:   stamp,
+		builtAt: now,
+		summary: cloneRuntimeMetricsSummary(out),
+	}
+	runtimeMetricsMu.Unlock()
 	return out
 }
 
@@ -142,11 +183,12 @@ func ProjectIndexMetrics(idx *ObsIndex, since time.Time) []metrics.Record {
 			if ts == "" {
 				ts = t.StartedAt
 			}
-			if hasSince {
-				pt := transcript.ParseStepTime(ts)
-				if pt.IsZero() || pt.UTC().Before(sinceUTC) {
-					continue
-				}
+			pt := transcript.ParseStepTime(ts)
+			if hasSince && (pt.IsZero() || pt.UTC().Before(sinceUTC)) {
+				continue
+			}
+			if !pt.IsZero() {
+				ts = pt.UTC().Format(time.RFC3339Nano)
 			}
 			tModel := t.Model
 			if tModel == "" {

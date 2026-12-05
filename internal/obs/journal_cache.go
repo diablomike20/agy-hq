@@ -4,11 +4,64 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
-const currentJournalHintsCacheVersion = 1
+const (
+	currentJournalHintsCacheVersion = 2
+	journalClockGuardWindow         = 50 * time.Millisecond
+)
+
+var forceDiskCachesForTest atomic.Bool
+
+func diskCachesEnabled() bool {
+	return !store.InGoTest() || forceDiskCachesForTest.Load()
+}
+
+type journalBucketStamp struct {
+	DirModNano     int64 `json:"m"`
+	FileCount      int   `json:"fc"`
+	TotalBytes     int64 `json:"tb"`
+	MaxFileModNano int64 `json:"fm"`
+}
+
+func computeJournalBucketStamp(datePath string, dirModNano int64) (journalBucketStamp, []os.DirEntry) {
+	files, err := os.ReadDir(datePath)
+	if err != nil {
+		return journalBucketStamp{DirModNano: dirModNano}, nil
+	}
+	st := journalBucketStamp{DirModNano: dirModNano}
+	for _, f := range files {
+		if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		info, iErr := f.Info()
+		if iErr != nil {
+			continue
+		}
+		st.FileCount++
+		st.TotalBytes += info.Size()
+		if mt := info.ModTime().UnixNano(); mt > st.MaxFileModNano {
+			st.MaxFileModNano = mt
+		}
+	}
+	return st, files
+}
+
+func journalBucketCacheable(st journalBucketStamp, now time.Time) bool {
+	if st.DirModNano == 0 {
+		return false
+	}
+	latest := st.DirModNano
+	if st.MaxFileModNano > latest {
+		latest = st.MaxFileModNano
+	}
+	return now.UnixNano()-latest >= journalClockGuardWindow.Nanoseconds()
+}
 
 type journalHintDiskRecord struct {
 	ConvID         string             `json:"c"`
@@ -19,8 +72,8 @@ type journalHintDiskRecord struct {
 }
 
 type journalDateDiskEntry struct {
-	DirModNano int64                   `json:"m"`
-	Hints      []journalHintDiskRecord `json:"h,omitempty"`
+	Stamp journalBucketStamp      `json:"st"`
+	Hints []journalHintDiskRecord `json:"h,omitempty"`
 }
 
 type journalArchiveDiskEntry struct {
@@ -82,7 +135,7 @@ func fromDiskHints(recs []journalHintDiskRecord) []transcriptCandidate {
 func loadJournalHintsDiskCache(vaultDir string) (map[string]journalDateCacheEntry, map[string]journalArchiveCacheEntry) {
 	dates := make(map[string]journalDateCacheEntry)
 	archives := make(map[string]journalArchiveCacheEntry)
-	if vaultDir == "" || store.InGoTest() {
+	if vaultDir == "" || !diskCachesEnabled() {
 		return dates, archives
 	}
 	data, err := os.ReadFile(journalHintsCacheFilePath(vaultDir))
@@ -95,8 +148,8 @@ func loadJournalHintsDiskCache(vaultDir string) (map[string]journalDateCacheEntr
 	}
 	for k, v := range disk.Dates {
 		dates[k] = journalDateCacheEntry{
-			dirModNano: v.DirModNano,
-			hints:      fromDiskHints(v.Hints),
+			stamp: v.Stamp,
+			hints: fromDiskHints(v.Hints),
 		}
 	}
 	for k, v := range disk.Archives {
@@ -110,7 +163,7 @@ func loadJournalHintsDiskCache(vaultDir string) (map[string]journalDateCacheEntr
 }
 
 func saveJournalHintsDiskCache(vaultDir string, dates map[string]journalDateCacheEntry, archives map[string]journalArchiveCacheEntry) {
-	if vaultDir == "" || store.InGoTest() {
+	if vaultDir == "" || !diskCachesEnabled() {
 		return
 	}
 	disk := journalHintsCacheFile{
@@ -120,8 +173,8 @@ func saveJournalHintsDiskCache(vaultDir string, dates map[string]journalDateCach
 	}
 	for k, v := range dates {
 		disk.Dates[k] = journalDateDiskEntry{
-			DirModNano: v.dirModNano,
-			Hints:      toDiskHints(v.hints),
+			Stamp: v.stamp,
+			Hints: toDiskHints(v.hints),
 		}
 	}
 	for k, v := range archives {
@@ -135,5 +188,5 @@ func saveJournalHintsDiskCache(vaultDir string, dates map[string]journalDateCach
 	if err != nil {
 		return
 	}
-	_ = store.WriteAtomic(journalHintsCacheFilePath(vaultDir), append(raw, '\n'), 0o644)
+	_ = store.WriteAtomic(journalHintsCacheFilePath(vaultDir), append(raw, '\n'), 0o600)
 }

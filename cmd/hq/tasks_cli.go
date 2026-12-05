@@ -548,7 +548,7 @@ func runSpawnCLI(rootDir, vaultDir string, args []string) {
 			Status:         "active",
 		})
 	}
-	_ = webui.SyncConsoleFast(vaultDir)
+	_ = webui.SyncMarkdownConsole(vaultDir)
 	fmt.Println(out)
 
 }
@@ -932,10 +932,10 @@ func runSubagentSpawnCLI(rootDir, vaultDir, cmdLabel, parentConv, role, scope, r
 		fullPrompt = fmt.Sprintf("Work inside the isolated git worktree at %s.\n\nTask: %s", wtDir, prompt)
 	}
 	out, err := kernel.SpawnSubagent(vaultDir, parentConv, subRole, fullPrompt, resolvedModel, workDir, dryRun, isForced)
-	_ = webui.SyncConsoleFast(vaultDir)
+	_ = webui.SyncMarkdownConsole(vaultDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s error: %v\n", cmdLabel, err)
-		os.Exit(1)
+		exitWithMetrics(1)
 	}
 	fmt.Println(out)
 }

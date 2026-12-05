@@ -35,7 +35,28 @@ func mdCell(s string, maxRunes int) string {
 // SyncMarkdownConsole deterministically regenerates `local/CONSOLE.md` and (if present)
 // `<artifactDirectoryPath>/hq_console.md` from live Vault state in 0 LLM tokens.
 func SyncMarkdownConsole(vaultDir string) error {
-	return syncMarkdownConsole(vaultDir, 60*time.Second)
+	return syncMarkdownConsoleWithTrigger(vaultDir, 60*time.Second, "sync")
+}
+
+// SyncMarkdownConsoleSynchronous renders CONSOLE.md and hq_console_live.html synchronously
+// (bypassing async daemon delegation), bounded by timeout when > 0. Used on cold `{{HQ_SYNC}}`
+// hydration when ground-truth console files do not yet exist on disk.
+func SyncMarkdownConsoleSynchronous(vaultDir string, timeout time.Duration) {
+	if timeout <= 0 || store.InGoTest() {
+		_ = syncMarkdownConsoleWithTrigger(vaultDir, 5*time.Minute, "cold_sync")
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = syncMarkdownConsoleWithTrigger(vaultDir, 5*time.Minute, "cold_sync")
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 // SyncMarkdownConsoleForHook refreshes CONSOLE.md / hq_console.md on hook hot paths
@@ -47,13 +68,13 @@ func SyncMarkdownConsoleForHook(vaultDir string, timeout time.Duration) {
 		return
 	}
 	if timeout <= 0 || store.InGoTest() {
-		_ = syncMarkdownConsole(vaultDir, 5*time.Minute)
+		_ = syncMarkdownConsoleWithTrigger(vaultDir, 5*time.Minute, "hook_sync")
 		return
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = syncMarkdownConsole(vaultDir, 5*time.Minute)
+		_ = syncMarkdownConsoleWithTrigger(vaultDir, 5*time.Minute, "hook_sync")
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -63,9 +84,16 @@ func SyncMarkdownConsoleForHook(vaultDir string, timeout time.Duration) {
 	}
 }
 
-func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
-	span := metrics.Begin(vaultDir, "console.sync")
-	defer func() { span.End(nil) }()
+func syncMarkdownConsoleWithTrigger(vaultDir string, obsCacheMaxAge time.Duration, trigger string) (syncErr error) {
+	unlock := lockConsoleRender(vaultDir)
+	defer unlock()
+	defer func() {
+		if syncErr == nil {
+			consoleRenderGen.Add(1)
+		}
+	}()
+	span := metrics.Begin(vaultDir, "console.sync", metrics.Attr("trigger", trigger))
+	defer func() { span.End(syncErr) }()
 	invalidateStateCache(vaultDir)
 	tRec := time.Now()
 	kernel.ReconcileFrontDeskFromTranscript(vaultDir, "")
@@ -464,7 +492,7 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 	passCount := 0
 	tokPassDetail := ""
 	for _, h := range state.Health {
-		if h.Status == "PASS" {
+		if h.Status == "PASS" || h.Status == "NO_DATA" || h.Status == "INFO" {
 			passCount++
 			if h.Name == "Token Budget & Context Health" {
 				tokPassDetail = h.Detail

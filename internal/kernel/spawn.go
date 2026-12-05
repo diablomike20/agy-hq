@@ -327,21 +327,29 @@ func recordSpawnErrorQuota(vaultDir, trigger, skill, modelID, rawErr string, isI
 
 // SpawnTaskWithOptions is SpawnTask with explicit options (see SpawnTaskOptions).
 func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID string, dryRun bool, opts SpawnTaskOptions) (out string, spawnErr error) {
-	span := metrics.Begin(vaultDir, "spawn.task")
-	if dryRun {
-		span.Attr("path", "dry_run")
+	var span *metrics.Span
+	if !dryRun {
+		span = metrics.Begin(vaultDir, "spawn.task")
+		defer func() {
+			if spawnErr != nil {
+				metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "task"), metrics.Attr("result", "error"))
+			} else {
+				metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "task"), metrics.Attr("result", "ok"))
+			}
+			span.End(spawnErr)
+		}()
 	}
-	defer func() {
-		if spawnErr != nil {
-			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "task"), metrics.Attr("result", "error"))
-		} else {
-			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "task"), metrics.Attr("result", "ok"))
-		}
-		span.End(spawnErr)
-	}()
 	isForced := opts.Force
 	if modelID == "" {
-		modelID, _, _ = ResolveVaultModelThrottled(vaultDir, prompt, "", "", "", isForced)
+		var resolvedTier string
+		modelID, resolvedTier, _ = ResolveVaultModelThrottled(vaultDir, prompt, "", "", "", isForced)
+		if span != nil && resolvedTier != "" {
+			span.Attr("tier", resolvedTier)
+		}
+	} else if span != nil {
+		if _, resolvedTier, _ := ResolveVaultModel(vaultDir, prompt, modelID, "", ""); resolvedTier != "" {
+			span.Attr("tier", resolvedTier)
+		}
 	}
 	isInteractive := isInteractiveSpawnTrigger(trigger)
 	if !isInteractive && !isForced {
@@ -486,18 +494,18 @@ func recordFrontDeskSubagentQuota(vaultDir, slug, role, modelID, status, outcome
 // via LanguageServerService/StartCascade (with parentConversationId, subagentDescriptor, and agentScriptItem)
 // followed by delivering the initial prompt from parentConvID.
 func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (out string, subErr error) {
-	span := metrics.Begin(vaultDir, "spawn.subagent", metrics.Attr("path", "ls"))
-	if dryRun {
-		span.Attr("path", "dry_run")
+	var span *metrics.Span
+	if !dryRun {
+		span = metrics.Begin(vaultDir, "spawn.subagent", metrics.Attr("path", "ls"))
+		defer func() {
+			if subErr != nil {
+				metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "subagent"), metrics.Attr("result", "error"))
+			} else {
+				metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "subagent"), metrics.Attr("result", "ok"))
+			}
+			span.End(subErr)
+		}()
 	}
-	defer func() {
-		if subErr != nil {
-			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "subagent"), metrics.Attr("result", "error"))
-		} else {
-			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "subagent"), metrics.Attr("result", "ok"))
-		}
-		span.End(subErr)
-	}()
 	parentConvID = strings.TrimSpace(parentConvID)
 	if parentConvID == "" {
 		parentConvID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
@@ -518,6 +526,9 @@ func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir s
 	isFrontDesk := IsFrontDeskConversation(vaultDir, parentConvID)
 
 	tier, scope, _, title, slug := ParseSubagentRole(role, modelID)
+	if span != nil && tier != "" {
+		span.Attr("tier", tier)
+	}
 
 	if dryRun {
 		output := fmt.Sprintf("[dry-run] hq subagent --parent=%s --model=%s --role=%q", parentConvID, modelID, role)

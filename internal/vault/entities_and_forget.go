@@ -758,6 +758,24 @@ func forgetMemoryInner(vaultDir, query, topicSlug, entitySlug string, blockPII, 
 		}
 	}
 
+	// Purge derived observability/search/worktree disk caches so forgotten text/PII
+	// or conversation paths can never persist in cache files.
+	if !dryRun {
+		obsCacheDir := filepath.Join(vaultDir, "memory", "obs")
+		for _, cacheName := range []string{
+			"journal_search_cache.json",
+			"journal_hints_cache.json",
+			"summary_cache.json",
+			"worktree_status_cache.json",
+			"fd_reconcile_stamp.json",
+		} {
+			p := filepath.Join(obsCacheDir, cacheName)
+			if err := os.Remove(p); err == nil {
+				rep.DeletedFiles = append(rep.DeletedFiles, filepath.ToSlash(filepath.Join("memory", "obs", cacheName)))
+			}
+		}
+	}
+
 	sort.Strings(rep.DeletedFiles)
 	sort.Strings(rep.ScrubbedFiles)
 	sort.Strings(rep.SourceConvIDs)

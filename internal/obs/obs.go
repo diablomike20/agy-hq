@@ -505,8 +505,8 @@ func currentObsMetaStamps(vaultDir, brainDir string) obsMetaStamps {
 }
 
 type journalDateCacheEntry struct {
-	dirModNano int64
-	hints      []transcriptCandidate
+	stamp journalBucketStamp
+	hints []transcriptCandidate
 }
 
 type obsMemCacheEntry struct {
@@ -749,6 +749,7 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 			sortedDates = append(sortedDates, d)
 		}
 		sort.Slice(sortedDates, func(i, j int) bool { return sortedDates[i].Name() < sortedDates[j].Name() })
+		nowSnap := time.Now()
 		for _, d := range sortedDates {
 			dateName := d.Name()
 			seenDates[dateName] = true
@@ -757,16 +758,16 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 			if dInfo, iErr := d.Info(); iErr == nil {
 				dirMod = dInfo.ModTime().UnixNano()
 			}
+			curStamp, files := computeJournalBucketStamp(datePath, dirMod)
 			var dateHints []transcriptCandidate
-			if journalCache != nil && dirMod != 0 {
-				if cachedDate, ok := journalCache[dateName]; ok && cachedDate.dirModNano == dirMod {
+			if journalCache != nil && curStamp.DirModNano != 0 {
+				if cachedDate, ok := journalCache[dateName]; ok && cachedDate.stamp == curStamp {
 					dateHints = cachedDate.hints
 				}
 			}
 			if dateHints == nil {
-				files, _ := os.ReadDir(datePath)
 				for _, f := range files {
-					if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+					if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".json") {
 						continue
 					}
 					b, rErr := os.ReadFile(filepath.Join(datePath, f.Name()))
@@ -797,10 +798,10 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 				if dateHints == nil {
 					dateHints = []transcriptCandidate{}
 				}
-				if journalCache != nil && dirMod != 0 {
+				if journalCache != nil && journalBucketCacheable(curStamp, nowSnap) {
 					journalCache[dateName] = journalDateCacheEntry{
-						dirModNano: dirMod,
-						hints:      dateHints,
+						stamp: curStamp,
+						hints: dateHints,
 					}
 					hintsDirty = true
 				}
@@ -1521,6 +1522,8 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	brainDir := resolveBrainDir(vaultDir)
+	preStamps := captureSummaryPreComputeStamps(vaultDir, brainDir, now.Format("2006-01-02"))
 	budget := LoadBudgetConfig(vaultDir)
 	sum := DashboardSummary{
 		UpdatedAt:              now.Format("15:04:05"),
@@ -1606,7 +1609,7 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 		sum.Anomalies = allAnomalies
 	}
 	sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
-	saveSummaryCache(vaultDir, resolveBrainDir(vaultDir), now, sum)
+	saveSummaryCache(vaultDir, brainDir, now, sum, preStamps)
 	return sum
 }
 
@@ -1618,13 +1621,13 @@ func GetFrontDeskContextStatus(vaultDir, transcriptPath string) (currentTokens i
 	if !ok || fd.ConversationID == "" {
 		return 0, budget, ""
 	}
-	if transcriptPath == "" && fd.ArtifactDir != "" {
-		transcriptPath, _, _ = resolveTranscriptInDirWithStat(fd.ArtifactDir)
+	if transcriptPath == "" {
+		_, transcriptPath, _, _ = FrontDeskTranscriptStamp(vaultDir)
 	}
 	compactedPending := false
-	// Fast-path: reuse fresh summary_cache.json when FD transcript stamp matches (avoids full transcript/index scan on SessionStart).
-	if !store.InGoTest() {
-		if cachedSum, hit := loadSummaryCache(vaultDir, resolveBrainDir(vaultDir), time.Now(), 10*time.Minute); hit && strings.EqualFold(cachedSum.FrontDeskConvID, fd.ConversationID) {
+	// Fast-path: reuse fresh summary_cache.json when FD transcript stamp matches (without re-scanning runtime metrics).
+	if diskCachesEnabled() {
+		if cachedSum, hit := loadSummaryCacheCore(vaultDir, resolveBrainDir(vaultDir), time.Now(), 10*time.Minute, false); hit && strings.EqualFold(cachedSum.FrontDeskConvID, fd.ConversationID) {
 			currentTokens = cachedSum.FrontDeskContextTokens
 			compactedPending = cachedSum.FrontDeskCompactedPending
 			goto evaluateNudge
@@ -1634,7 +1637,7 @@ func GetFrontDeskContextStatus(vaultDir, transcriptPath string) (currentTokens i
 		tm := ParseSingleTurnSlice(transcriptPath, 0)
 		currentTokens = tm.CurrentContextTokens
 		compactedPending = tm.CompactedPendingNextTurn
-	} else if !store.InGoTest() {
+	} else if diskCachesEnabled() {
 		// On Turn-1 before transcript.jsonl exists, do not trigger a full LoadOrRefreshIndex rescan.
 		return 0, budget, ""
 	} else if idx, err := LoadOrRefreshIndex(vaultDir); err == nil {

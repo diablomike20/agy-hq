@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,8 +16,52 @@ import (
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
-var asyncConsoleSyncHTTPClient = &http.Client{
-	Timeout: 150 * time.Millisecond,
+const consoleSyncDebounceWindow = 250 * time.Millisecond
+
+var (
+	asyncConsoleSyncHTTPClient = &http.Client{
+		Timeout: 150 * time.Millisecond,
+	}
+	consoleRenderMapMu sync.Mutex
+	consoleRenderLocks = make(map[string]*sync.Mutex)
+	consoleRenderGen   atomic.Uint64
+)
+
+func lockConsoleRender(vaultDir string) func() {
+	key := filepath.Clean(strings.TrimSpace(vaultDir))
+	consoleRenderMapMu.Lock()
+	mu := consoleRenderLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		consoleRenderLocks[key] = mu
+	}
+	consoleRenderMapMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func verifyDaemonHealthz(addr string) bool {
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := asyncConsoleSyncHTTPClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var body struct {
+		Status             string `json:"status"`
+		Version            string `json:"version"`
+		VaultSchemaVersion int    `json:"vaultSchemaVersion"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&body) != nil {
+		return false
+	}
+	return body.Status == "ok" && body.Version != "" && body.VaultSchemaVersion > 0
 }
 
 func readActiveDaemonAddrFast(vaultDir string) (string, bool) {
@@ -71,6 +116,9 @@ func RequestDaemonConsoleSync(vaultDir string) bool {
 	if tok == "" {
 		return false
 	}
+	if !verifyDaemonHealthz(addr) {
+		return false
+	}
 	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/console-sync", nil)
 	if err != nil {
 		return false
@@ -122,20 +170,54 @@ func registerConsoleSyncRoute(mux *http.ServeMux, vaultDir, csrfToken string) {
 		dirty.Store(true)
 		if inFlight.CompareAndSwap(false, true) {
 			go func() {
-				defer inFlight.Store(false)
-				for dirty.Swap(false) {
-					_ = syncMarkdownConsole(vaultDir, 60*time.Second)
+				for {
+					func() {
+						defer func() { _ = recover() }()
+						// Coalesce bursty hook/CLI wakeups before running a full console render.
+						if !store.InGoTest() {
+							time.Sleep(consoleSyncDebounceWindow)
+						}
+						for dirty.Swap(false) {
+							_ = syncMarkdownConsoleWithTrigger(vaultDir, 60*time.Second, "daemon_async")
+						}
+					}()
+					inFlight.Store(false)
+					// Close the lost-wakeup window if a new request set dirty right before inFlight.Store(false).
+					if !dirty.Load() || !inFlight.CompareAndSwap(false, true) {
+						return
+					}
 				}
 			}()
 		}
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{"ok": true, "queued": true})
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"ok":     true,
+			"queued": true,
+			"gen":    consoleRenderGen.Load(),
+		})
 	})
+}
+
+type statusCapturingWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCapturingWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCapturingWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 func observeHTTPHandler(vaultDir, route string, fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		t0 := time.Now()
-		fn(w, r)
-		metrics.Observe(vaultDir, "webui.http", float64(time.Since(t0).Microseconds())/1000.0, true, metrics.Attr("route", route))
+		sw := &statusCapturingWriter{ResponseWriter: w, status: http.StatusOK}
+		fn(sw, r)
+		metrics.Observe(vaultDir, "webui.http", float64(time.Since(t0).Microseconds())/1000.0, sw.status < 500, metrics.Attr("route", route))
 	}
 }

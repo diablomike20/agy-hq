@@ -305,7 +305,7 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 			http.Error(w, "forbidden cross-origin request", http.StatusForbidden)
 			return
 		}
-		writeJSON(w, http.StatusOK, obs.BuildDashboardSummaryCached(vaultDir, time.Now(), 15*time.Second))
+		writeJSON(w, http.StatusOK, obs.BuildDashboardSummaryCachedWithMetrics(vaultDir, time.Now(), 15*time.Second, false))
 	}))
 	registerConsoleSyncRoute(mux, vaultDir, csrfToken)
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -538,6 +539,24 @@ func collectMarkdownSearchDocs(vaultDir, rootDir, layer string, includeArchive b
 	return docs
 }
 
+const (
+	journalSearchCacheVersion = 2
+	searchClockGuardWindow    = 50 * time.Millisecond
+)
+
+var forceSearchCacheForTest atomic.Bool
+
+func searchDiskCacheEnabled() bool {
+	return !store.InGoTest() || forceSearchCacheForTest.Load()
+}
+
+type journalSearchBucketStamp struct {
+	DirModNano     int64 `json:"m"`
+	FileCount      int   `json:"fc"`
+	TotalBytes     int64 `json:"tb"`
+	MaxFileModNano int64 `json:"fm"`
+}
+
 type journalSearchCacheDoc struct {
 	Title      string `json:"t"`
 	AbsPath    string `json:"ap"`
@@ -553,12 +572,12 @@ type journalSearchCacheFile struct {
 }
 
 type journalSearchDateBucket struct {
-	DirModNano int64                   `json:"m"`
-	Docs       []journalSearchCacheDoc `json:"docs,omitempty"`
+	Stamp journalSearchBucketStamp `json:"st"`
+	Docs  []journalSearchCacheDoc  `json:"docs,omitempty"`
 }
 
 func collectJournalSearchDocs(vaultDir string, includeArchive bool) []bm25Doc {
-	if !includeArchive && !store.InGoTest() && vaultDir != "" {
+	if !includeArchive && searchDiskCacheEnabled() && vaultDir != "" {
 		if docs, ok := collectJournalSearchDocsCached(vaultDir); ok {
 			return docs
 		}
@@ -598,6 +617,29 @@ func collectJournalSearchDocs(vaultDir string, includeArchive bool) []bm25Doc {
 	return docs
 }
 
+func computeJournalSearchBucketStamp(datePath string, dirModNano int64) (journalSearchBucketStamp, []os.DirEntry) {
+	files, err := os.ReadDir(datePath)
+	if err != nil {
+		return journalSearchBucketStamp{DirModNano: dirModNano}, nil
+	}
+	st := journalSearchBucketStamp{DirModNano: dirModNano}
+	for _, f := range files {
+		if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		info, iErr := f.Info()
+		if iErr != nil {
+			continue
+		}
+		st.FileCount++
+		st.TotalBytes += info.Size()
+		if mt := info.ModTime().UnixNano(); mt > st.MaxFileModNano {
+			st.MaxFileModNano = mt
+		}
+	}
+	return st, files
+}
+
 func collectJournalSearchDocsCached(vaultDir string) ([]bm25Doc, bool) {
 	journalRoot := filepath.Join(vaultDir, "memory", "journal")
 	dateDirs, err := os.ReadDir(journalRoot)
@@ -609,18 +651,19 @@ func collectJournalSearchDocsCached(vaultDir string) ([]bm25Doc, bool) {
 	if raw, rErr := os.ReadFile(cachePath); rErr == nil {
 		_ = json.Unmarshal(raw, &disk)
 	}
-	if disk.Version != 1 || disk.Dates == nil {
+	if disk.Version != journalSearchCacheVersion || disk.Dates == nil {
 		disk = journalSearchCacheFile{
-			Version: 1,
+			Version: journalSearchCacheVersion,
 			Dates:   make(map[string]journalSearchDateBucket),
 		}
 	}
 
+	nowNano := time.Now().UnixNano()
 	dirty := false
 	seen := make(map[string]bool, len(dateDirs))
 	var out []bm25Doc
 	for _, d := range dateDirs {
-		if !d.IsDir() || d.Type()&os.ModeSymlink != 0 || d.Name() == "archive" {
+		if !d.IsDir() || d.Type()&os.ModeSymlink != 0 || d.Name() == "archive" || strings.HasPrefix(d.Name(), ".") {
 			continue
 		}
 		dateName := d.Name()
@@ -630,13 +673,10 @@ func collectJournalSearchDocsCached(vaultDir string) ([]bm25Doc, bool) {
 			continue
 		}
 		dirMod := info.ModTime().UnixNano()
+		datePath := filepath.Join(journalRoot, dateName)
+		curStamp, files := computeJournalSearchBucketStamp(datePath, dirMod)
 		bucket, hit := disk.Dates[dateName]
-		if !hit || bucket.DirModNano != dirMod {
-			datePath := filepath.Join(journalRoot, dateName)
-			files, fErr := os.ReadDir(datePath)
-			if fErr != nil {
-				continue
-			}
+		if !hit || bucket.Stamp != curStamp {
 			var cachedDocs []journalSearchCacheDoc
 			for _, f := range files {
 				if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".json") {
@@ -669,9 +709,18 @@ func collectJournalSearchDocsCached(vaultDir string) ([]bm25Doc, bool) {
 					RecencyDay: day,
 				})
 			}
-			bucket = journalSearchDateBucket{DirModNano: dirMod, Docs: cachedDocs}
-			disk.Dates[dateName] = bucket
-			dirty = true
+			bucket = journalSearchDateBucket{Stamp: curStamp, Docs: cachedDocs}
+			latestMod := curStamp.DirModNano
+			if curStamp.MaxFileModNano > latestMod {
+				latestMod = curStamp.MaxFileModNano
+			}
+			if latestMod > 0 && nowNano-latestMod >= searchClockGuardWindow.Nanoseconds() {
+				disk.Dates[dateName] = bucket
+				dirty = true
+			} else if _, had := disk.Dates[dateName]; had {
+				delete(disk.Dates, dateName)
+				dirty = true
+			}
 		}
 		for _, cd := range bucket.Docs {
 			out = append(out, bm25Doc{
@@ -695,7 +744,7 @@ func collectJournalSearchDocsCached(vaultDir string) ([]bm25Doc, bool) {
 	}
 	if dirty {
 		if raw, mErr := json.Marshal(disk); mErr == nil {
-			_ = store.WriteAtomic(cachePath, append(raw, '\n'), 0o644)
+			_ = store.WriteAtomic(cachePath, append(raw, '\n'), 0o600)
 		}
 	}
 	return out, true

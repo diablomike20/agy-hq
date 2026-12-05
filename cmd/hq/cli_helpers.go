@@ -80,13 +80,13 @@ func printJSONUnescaped(v interface{}) {
 func dieIfErr(context string, err error) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", context, err)
-		os.Exit(1)
+		exitWithMetrics(1)
 	}
 }
 
 func fatalf(format string, args ...interface{}) {
 	fmt.Fprintf(os.Stderr, format+"\n", args...)
-	os.Exit(1)
+	exitWithMetrics(1)
 }
 
 func newJSONFlagSet(name string) (*flag.FlagSet, *bool) {

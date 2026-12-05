@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	maxWindowModels    = 14
+	maxWindowModels    = 32
 	maxWindowRootTrees = 12
 	maxTreeChildren    = 8
 )
