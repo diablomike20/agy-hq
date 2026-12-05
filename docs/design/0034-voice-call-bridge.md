@@ -1,6 +1,6 @@
 # RFC-0034: Gemini Live Voice-Call Bridge — Pure-Stdlib Session Engine, macOS Continuity + BlackHole Prototype & Pluggable Call Transports
 
-- **Status:** Proposed (Phase 1 RFC — Ready for Review)
+- **Status:** Approved (All Phase 1 Design Decisions Locked — Ready for Phase 2)
 - **Created:** 2026-12-05
 - **Authors:** `agy-hq` Architecture
 - **Companion Research:** [Research 29: Gemini Live Voice-Call Bridge — Pure-Stdlib Architecture, macOS Continuity + BlackHole Audio Topology, Approval Safety & Pluggable PSTN Transports](../research/voice-call-bridge.md)
@@ -51,6 +51,8 @@
 | **`VC-6` Asymmetric Zero-Feedback Audio** | `macos-continuity` never routes both capture and playback through the same `BlackHole 2ch` ring buffer; RX uses `AudioHardwareCreateProcessTap` (or disjoint `--rx-device`), while TX writes exclusively to `BlackHole 2ch`. |
 | **`VC-7` Paced Real-Time TX & Flush** | `LiveBridge` paces `24kHz` model audio to `TransportSession.WriteAudio` at `1.0x` real-time (`20ms` chunks, `<= 80ms` transport buffer) and invokes `TransportSession.ClearOutput()` immediately on `serverContent.interrupted`. |
 | **`VC-8` Destination & Duration Firewall** | Emergency numbers (`911`, `112`, `999`, `988`, `000`), premium/operator prefixes (`411`, `+1900*`, `+1976*`), and unconfigured country prefixes fail closed at both `propose` and `start` time; `max_duration` triggers unconditional `Hangup()`. |
+| **`VC-9` Pre-Call Mic Snapshot & Restore** | Before binding FaceTime/Phone input to `BlackHole 2ch`, `hq-macos-continuity-helper` snapshots `kAudioHardwarePropertyDefaultInputDevice` and restores the user's real Mac microphone deterministically on `takeover_mac`, `hangup`, or helper `SIGTERM`/exit. |
+| **`VC-10` Dual-Path Takeover Kill-Switch** | Whether the owner clicks `[Take Over on Mac]` (`hq call takeover`) or taps the active Continuity green call pill on their iPhone (`S1` call stays connected while `S3` `avconferenced` local audio IO drops), `CallSupervisor` closes the Gemini Live WebSocket, stops all AI capture/TTS, and restores local audio within `< 300ms`. |
 
 ---
 
@@ -199,11 +201,14 @@ To avoid `cgo` inside `bin/hq` and keep macOS TCC permissions (`NSAudioCaptureUs
   - `fd 0` (`stdin`, Go -> Helper JSONL):
     - `{"proto":"hq-voice-transport/v1","op":"dial","call_id":"call-01","e164":"+18005550199","tx_device_uid":"BlackHole2ch_UID","rx_mode":"process_tap","monitor_audio":false}`
     - `{"op":"clear_output"}`
+    - `{"op":"set_monitor","enabled":true}` *(live `"Listen In"` toggle: switches `CATapDescription.muteBehavior` between `.mutedWhenTapped` and `.unmuted` mid-call)*
+    - `{"op":"takeover_mac"}` *(stops `BlackHole 2ch` + `ProcessTap`, unmutes Mac call audio, and restores the pre-call default Mac microphone)*
     - `{"op":"dtmf_ax","digits":"1"}` *(optional AX fallback; primary DTMF flows in-band over `fd 4`)*
     - `{"op":"hangup","reason":"completed"}`
   - `fd 1` (`stdout`, Helper -> Go JSONL):
-    - `{"event":"ready","tap_active":true,"tx_device":"BlackHole 2ch","sample_rate_rx":16000,"sample_rate_tx":24000}`
+    - `{"event":"ready","tap_active":true,"tx_device":"BlackHole 2ch","restorable_mic_uid":"BuiltInMicrophoneDevice","sample_rate_rx":16000,"sample_rate_tx":24000}`
     - `{"event":"state","state":"dialing"|"ringing"|"connected","detail":"ax_call_clicked"}`
+    - `{"event":"human_joined","surface":"mac"|"iphone"}` *(emitted on `takeover_mac` OR when iPhone green-pill handoff pulls audio off `avconferenced` while `S1` remains connected)*
     - `{"event":"telemetry","rx_rms_dbfs":-28.4,"avconferenced_io":true,"call_timer_sec":42}`
     - `{"event":"ended","reason":"remote_hangup"|"busy"|"failed"|"local_hangup","signals":["S1","S3"]}`
   - `fd 3` (`ExtraFiles[0]`, Helper -> Go binary pipe): Raw `16kHz`, `16-bit LE`, mono PCM (`640 bytes` per `20ms`).
@@ -220,10 +225,11 @@ package voice
 type CallState string
 
 const (
-    StateDialing   CallState = "dialing"
-    StateRinging   CallState = "ringing"
-    StateConnected CallState = "connected"
-    StateEnded     CallState = "ended"
+    StateDialing     CallState = "dialing"
+    StateRinging     CallState = "ringing"
+    StateConnected   CallState = "connected"
+    StateHumanJoined CallState = "human_joined"
+    StateEnded       CallState = "ended"
 )
 
 type DisconnectReason string
@@ -268,6 +274,8 @@ type TransportSession interface {
     ReadAudio(p []byte) (n int, err error)      // 16kHz, 16-bit LE, mono PCM
     WriteAudio(pcm24k []byte) error             // 24kHz, 16-bit LE, mono PCM
     ClearOutput() error                         // <50ms playback queue flush on barge-in
+    SetMonitorAudio(enabled bool) error         // Live "Listen In" speaker/headphone toggle
+    TakeoverLocal(ctx context.Context) error    // 1-click Mac takeover (restore real Mac mic & unmute)
     SendDTMF(ctx context.Context, digits string) error
     Events() <-chan TransportEvent
     Hangup(ctx context.Context, reason DisconnectReason) error
@@ -495,19 +503,12 @@ hq call hangup --call=<id>                          # Immediate deterministic te
 
 ---
 
-## 9. Locked Defaults & Remaining UX Decisions for Review
+## 9. Locked Design Decisions
 
-### Locked in Review
-- **Default Per-Call Safety Ceilings:** **`max_duration = 30m` (`1800s`)** and **`max_cost_usd = $1.00`** on `hq call propose` when not explicitly overridden via flags.
-- **Two-Tier Escalation Model:** Separate **`ask_owner` / `hq call steer`** (silent 1-tap button or text reply where the AI keeps speaking for you) from **`request_voice_takeover`** (when a real human voice is mandatory).
+All Phase 1 UX and safety parameters are locked for Phase 2 implementation:
 
-### Remaining Two UX Choices Before Phase 2A Coding
-
-1. **Should your Mac play the phone call out loud while the AI is working, or stay quiet by default?**
-   - **Option A — Quiet by default + "Listen In" button *(Recommended — matches Meta Muse & Grok Bot)*:** Your Mac stays silent while the AI waits on hold music or talks through keypad menus so it never interrupts your meetings or music. You see a live scrolling text transcript and can click **Listen In** (`hq call listen --on`) anytime you want to hear the voices.
-   - **Option B — Play out loud by default:** You immediately hear the call in your room/headphones without glancing at the transcript, at the cost of hearing all hold music and risking laptop-speaker echo if you aren't wearing headphones.
-
-2. **For the ~20% of calls where you DO need to speak with your own voice (`request_voice_takeover`), which handoff path should Phase 2B build?**
-   - **Option 1 — Pick up on your iPhone ("Green Pill Handover"):** You tap the active green call pill on your iPhone; `hq` detects the handoff and instantly disconnects AI audio/capture. *(Simplest, zero Mac speaker echo, works if you walked away from your desk, and matches Twilio mobile transfer later—but requires picking up your phone.)*
-   - **Option 2 — 1-Click `[Take Over on Mac]` (Grok Bot Desktop Style):** You click `[Take Over]` on your Mac; `hq` stops AI audio and switches the call to your Mac's AirPods/mic. *(Fastest `< 1s` desk flow with AirPods—but causes echo on open laptop speakers without headphones and has a ~0.5s mic-switch click.)*
-   - **Option 3 — Hybrid Both (`[Take Over on Mac]` button + auto-yield on iPhone pickup):** Build the Mac `[Take Over]` button *and* automatically silence/disconnect the AI the instant you tap the call on your iPhone (~80 extra LoC in the Swift helper to save & restore your default Mac mic).
+1. **Default Per-Call Safety Ceilings:** **`max_duration = 30m` (`1800s`)** and **`max_cost_usd = $1.00`** on `hq call propose` unless overridden via `--max-duration` / `--max-cost`.
+2. **Call Audio While AI Works (`Quiet by Default + Listen In`):** Calls run **silently by default** (`monitor_audio_default = false`, `CATapDescription.muteBehavior = .mutedWhenTapped`) paired with a live redacted transcript and an instant **`Listen In`** toggle (`hq call listen --call=<id> --on|--off` / `:4242` drawer button) to eavesdrop on demand without interrupting meetings or music.
+3. **Two-Tier Escalation + Hybrid Dual-Path Voice Takeover (`Mac + iPhone`):**
+   - **Tier 1 (`~80%` — Option/Constraint Decisions):** Handled silently via **`ask_owner`** (1-tap `DecisionOption` buttons in chat/`:4242`) and **`hq call steer`**, injecting the owner's choice into Gemini 3.8 Live (`clientContent`) so the AI speaks the answer.
+   - **Tier 2 (`~20%` — Human Voice Required):** Supports **both** 1-click **`[Take Over on Mac]`** (`hq call takeover`, restoring the saved pre-call Mac microphone and unmuting Mac audio) **and** automatic yield when the owner taps the active Continuity green call pill on their **iPhone** (`VC-9`, `VC-10`), immediately closing the Gemini Live WebSocket and stopping all AI capture/TTS.
