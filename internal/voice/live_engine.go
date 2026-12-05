@@ -93,9 +93,7 @@ func (e *NativeLiveEngine) connectAndSetup(ctx context.Context, resumeHandle str
 		voiceName = DefaultAssistantVoice
 	}
 
-	resumptionCfg := map[string]interface{}{
-		"transparent": true,
-	}
+	resumptionCfg := map[string]interface{}{}
 	if resumeHandle != "" {
 		resumptionCfg["handle"] = resumeHandle
 	}
@@ -226,6 +224,25 @@ func (e *NativeLiveEngine) SendToolResponse(callID, name string, response map[st
 	return e.sendClientJSON(map[string]interface{}{
 		"toolResponse": map[string]interface{}{
 			"functionResponses": []map[string]interface{}{fr},
+		},
+	})
+}
+
+// SendDiagnosticPrompt sends a one-shot text turn for `hq call test-live` connectivity testing.
+// Never used during live phone calls (owner steering uses DeliverOwnerDirective via toolResponse).
+func (e *NativeLiveEngine) SendDiagnosticPrompt(text string) error {
+	if e.closed.Load() {
+		return ws.ErrClosed
+	}
+	return e.sendClientJSON(map[string]interface{}{
+		"clientContent": map[string]interface{}{
+			"turns": []map[string]interface{}{
+				{
+					"role":  "user",
+					"parts": []map[string]string{{"text": text}},
+				},
+			},
+			"turnComplete": true,
 		},
 	})
 }

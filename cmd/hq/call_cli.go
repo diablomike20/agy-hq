@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -41,6 +42,8 @@ func runCallCLI(rootDir, vaultDir string, args []string) {
 		runCallSetupCLI(vaultDir, rest)
 	case "doctor":
 		runCallDoctorCLI(vaultDir, rest)
+	case "test-live":
+		runCallTestLiveCLI(vaultDir, rest)
 	case "propose":
 		runCallProposeCLI(vaultDir, rest)
 	case "start":
@@ -74,6 +77,7 @@ Subcommands:
   voice <enroll|import|status|test|revoke>             Manage optional personal voice replication (--voice=my-voice)
   setup [--transport=macos-continuity]                 Compile embedded HQContinuityHelper.app & stage trust.json proposal
   doctor [--transport=...] [--repair] [--json]         Verify bundle trust, BlackHole 2ch, TCC, Twilio, or repair mic state
+  test-live [--prompt="..."] [--play]                  Verify real Gemini Live API WebSocket auth & 24kHz audio synthesis
   propose --to=<E.164> --callee="..." --goal="..."     Stage an approval-bound outbound call proposal (30m / $1.00 defaults)
   status [--call=<id>] [--json]                        Show active/recent call status, cost meter & transport (taint-free)
   transcript [--call=<id>] [--json]                    Read scrubbed call transcript (marks caller LLM session tainted)
@@ -302,6 +306,101 @@ func runCallDoctorCLI(vaultDir string, args []string) {
 	for _, c := range checks {
 		fmt.Printf("[%s] %-26s %s\n", c.Status, c.Name, c.Detail)
 	}
+}
+
+func runCallTestLiveCLI(vaultDir string, args []string) {
+	fs := flag.NewFlagSet("call test-live", flag.ExitOnError)
+	prompt := fs.String("prompt", "Say a friendly one-sentence test greeting confirming that the Gemini Live voice bridge is working.", "Prompt to speak")
+	play := fs.Bool("play", false, "Play synthesized 24kHz reply via macOS afplay")
+	outWAV := fs.String("out", "", "Optional output WAV path")
+	_ = fs.Parse(args)
+
+	cfg, err := voice.LoadConfig(vaultDir)
+	dieIfErr("hq call test-live load config", err)
+
+	plan := voice.CallPlan{
+		SchemaVersion:    1,
+		CallID:           voice.NewCallID(),
+		DestinationE164:  "+18005550199",
+		CalleeName:       "Self Diagnostic",
+		Goal:             "Verify live Gemini WebSocket voice synthesis",
+		Transport:        "loopback-mock",
+		VoiceMode:        voice.VoiceModeAssistant,
+		MaxDurationSecs:  60,
+		MaxCostUSD:       0.10,
+		OwnerDisplayName: cfg.OwnerDisplayName,
+	}
+	eng := voice.NewNativeLiveEngine(cfg, plan)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	t0 := time.Now()
+	dieIfErr("hq call test-live connect", eng.Start(ctx))
+	defer eng.Close()
+	connectMS := time.Since(t0).Milliseconds()
+
+	t1 := time.Now()
+	dieIfErr("hq call test-live prompt", eng.SendDiagnosticPrompt(*prompt))
+
+	var pcm24k []byte
+	var transcript strings.Builder
+	var firstAudioMS int64 = -1
+	for {
+		select {
+		case <-ctx.Done():
+			fatalf("hq call test-live timed out waiting for Gemini Live reply (audio=%d bytes)", len(pcm24k))
+		case ev := <-eng.Events():
+			if ev.Err != nil {
+				fatalf("hq call test-live stream error: %v", ev.Err)
+			}
+			if len(ev.Audio24k) > 0 {
+				if firstAudioMS < 0 {
+					firstAudioMS = time.Since(t1).Milliseconds()
+				}
+				pcm24k = append(pcm24k, ev.Audio24k...)
+			}
+			if ev.OutputTranscript != "" {
+				transcript.WriteString(ev.OutputTranscript)
+			}
+			if ev.TurnComplete {
+				durSec := float64(len(pcm24k)) / (24000.0 * 2.0)
+				fmt.Printf("Gemini Live OK! connect=%dms firstAudio=%dms audio=%d bytes (%.2fs @ 24kHz)\n",
+					connectMS, firstAudioMS, len(pcm24k), durSec)
+				if s := strings.TrimSpace(transcript.String()); s != "" {
+					fmt.Printf("Transcript: %s\n", s)
+				}
+				wavTarget := strings.TrimSpace(*outWAV)
+				if wavTarget == "" && *play {
+					wavTarget = filepath.Join(os.TempDir(), "hq-test-live.wav")
+				}
+				if wavTarget != "" && len(pcm24k) > 0 {
+					dieIfErr("write wav", writePCM24kWAV(wavTarget, pcm24k))
+					if *play {
+						_ = exec.Command("/usr/bin/afplay", wavTarget).Run()
+					}
+				}
+				return
+			}
+		}
+	}
+}
+
+func writePCM24kWAV(path string, pcm []byte) error {
+	hdr := make([]byte, 44)
+	copy(hdr[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(36+len(pcm)))
+	copy(hdr[8:12], "WAVE")
+	copy(hdr[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(hdr[16:20], 16)
+	binary.LittleEndian.PutUint16(hdr[20:22], 1)     // PCM
+	binary.LittleEndian.PutUint16(hdr[22:24], 1)     // mono
+	binary.LittleEndian.PutUint32(hdr[24:28], 24000) // 24kHz
+	binary.LittleEndian.PutUint32(hdr[28:32], 48000) // byte rate
+	binary.LittleEndian.PutUint16(hdr[32:34], 2)     // block align
+	binary.LittleEndian.PutUint16(hdr[34:36], 16)    // bits/sample
+	copy(hdr[36:40], "data")
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(pcm)))
+	return os.WriteFile(path, append(hdr, pcm...), 0o600)
 }
 
 func runCallProposeCLI(vaultDir string, args []string) {

@@ -3,8 +3,9 @@ import CoreAudio
 import AudioToolbox
 import ApplicationServices
 import AppKit
+import Darwin
 
-// HQContinuityHelper — Bundle-scoped macOS Continuity + BlackHole 2ch audio leaf
+// HQContinuityHelper — Bundle-scoped macOS Continuity + BlackHole 2ch full-duplex audio leaf
 // for agy-hq RFC-0034. Launched via LaunchServices (`open -n -a`) so TCC System Audio
 // Capture & Accessibility grants bind strictly to com.agyhq.continuity-helper.
 
@@ -14,24 +15,42 @@ let kFrameKindRXPCM16k: UInt8 = 2
 let kFrameKindTXPCM24k: UInt8 = 3
 let kFrameKindTXCredit: UInt8 = 4
 let kBlackHole2chUID = "BlackHole2ch_UID"
+let kContinuityBundleIDs = ["com.apple.mobilephone", "com.apple.FaceTime", "com.apple.notificationcenterui"]
 
 // MARK: - CoreAudio Helpers
 
-func getDeviceUID(_ deviceID: AudioDeviceID) -> String? {
+func getCFStringProperty(_ objectID: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
     var addr = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyDeviceUID,
+        mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
-    var uid: CFString = "" as CFString
-    var size = UInt32(MemoryLayout<CFString>.size)
-    let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid)
-    return status == noErr ? (uid as String) : nil
+    var ref: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    let status = AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &ref)
+    guard status == noErr, let unwrapped = ref else { return nil }
+    return unwrapped.takeRetainedValue() as String
+}
+
+func getDeviceUID(_ deviceID: AudioDeviceID) -> String? {
+    return getCFStringProperty(deviceID, kAudioDevicePropertyDeviceUID)
 }
 
 func getDefaultInputDevice() -> AudioDeviceID {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var devID = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
+    return devID
+}
+
+func getDefaultOutputDevice() -> AudioDeviceID {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
@@ -66,6 +85,18 @@ func isDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
     return running != 0
 }
 
+func getDeviceNominalSampleRate(_ deviceID: AudioDeviceID) -> Double {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyNominalSampleRate,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var rate: Double = 48000.0
+    var size = UInt32(MemoryLayout<Double>.size)
+    _ = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate)
+    return rate > 0 ? rate : 48000.0
+}
+
 func findAudioDeviceByUID(_ targetUID: String) -> AudioDeviceID? {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDevices,
@@ -88,13 +119,66 @@ func findAudioDeviceByUID(_ targetUID: String) -> AudioDeviceID? {
     return nil
 }
 
-// MARK: - Lock-Free / Atomic Epoch Ring Buffer (TX 24kHz PCM)
+func processPathForPID(_ pid: pid_t) -> String {
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let ret = proc_pidpath(pid, &buf, UInt32(buf.count))
+    if ret <= 0 { return "" }
+    return String(cString: buf)
+}
+
+func findContinuityAudioProcessObjects() -> [AudioObjectID] {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+          size > 0 else { return [] }
+    let count = Int(size) / MemoryLayout<AudioObjectID>.size
+    var objs = [AudioObjectID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &objs) == noErr else {
+        return []
+    }
+
+    var preferred: [AudioObjectID] = []
+    var fallback: [AudioObjectID] = []
+    for obj in objs {
+        var pidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var pidSize = UInt32(MemoryLayout<pid_t>.size)
+        if AudioObjectGetPropertyData(obj, &pidAddr, 0, nil, &pidSize, &pid) == noErr && pid > 0 {
+            let path = processPathForPID(pid).lowercased()
+            if path.hasSuffix("/avconferenced") || path.contains("avconferenced") {
+                preferred.append(obj)
+                continue
+            }
+        }
+        if let rawBid = getCFStringProperty(obj, kAudioProcessPropertyBundleID) {
+            let bid = rawBid.lowercased()
+            if bid.contains("avconferenced") {
+                preferred.append(obj)
+            } else if bid == "com.apple.mobilephone" || bid == "com.apple.facetime" {
+                fallback.append(obj)
+            }
+        }
+    }
+    return preferred.isEmpty ? fallback : preferred
+}
+
+// MARK: - Epoch Audio Ring Buffer (TX 24kHz Int16 -> Any Output Rate Float32)
 
 final class EpochAudioRing {
     private let lock = NSLock()
     private var activeEpoch: UInt32 = 0
     private var samples: [Int16] = []
-    private let maxSamples = 24000 / 10 // 100ms hard ceiling
+    private let maxSamples = 24000 / 4 // 250ms ceiling
+    private var fracPos: Double = 0.0
+    private var consumedSinceCredit: Int = 0
 
     func push(epoch: UInt32, pcmBytes: Data) {
         lock.lock()
@@ -103,6 +187,7 @@ final class EpochAudioRing {
         if epoch > activeEpoch {
             activeEpoch = epoch
             samples.removeAll(keepingCapacity: true)
+            fracPos = 0.0
         }
         let count = pcmBytes.count / 2
         pcmBytes.withUnsafeBytes { raw in
@@ -113,6 +198,7 @@ final class EpochAudioRing {
         }
         if samples.count > maxSamples {
             samples.removeFirst(samples.count - maxSamples)
+            fracPos = 0.0
         }
     }
 
@@ -120,22 +206,374 @@ final class EpochAudioRing {
         lock.lock()
         activeEpoch = max(activeEpoch, newEpoch)
         samples.removeAll(keepingCapacity: true)
+        fracPos = 0.0
         lock.unlock()
     }
 
-    func pop(count: Int) -> [Int16] {
+    // Pulls `outFrames` mono Float32 samples resampled from 24kHz -> `outRate` Hz.
+    // Returns (monoSamples, creditsToGrant).
+    func pullResampled(outFrames: Int, outRate: Double) -> ([Float], Int) {
         lock.lock()
         defer { lock.unlock() }
-        if samples.isEmpty {
-            return [Int16](repeating: 0, count: count)
+        var out = [Float](repeating: 0.0, count: outFrames)
+        let step = 24000.0 / max(outRate, 8000.0)
+        let expectedSrc = Int(Double(outFrames) * step)
+
+        if samples.count >= 2 {
+            var pos = fracPos
+            var i = 0
+            while i < outFrames {
+                let idx = Int(pos)
+                if idx + 1 >= samples.count { break }
+                let frac = Float(pos - Double(idx))
+                let s0 = Float(samples[idx]) / 32768.0
+                let s1 = Float(samples[idx + 1]) / 32768.0
+                out[i] = s0 + (s1 - s0) * frac
+                pos += step
+                i += 1
+            }
+            let drop = min(Int(pos), samples.count)
+            if drop > 0 {
+                samples.removeFirst(drop)
+                fracPos = pos - Double(drop)
+            } else {
+                fracPos = pos
+            }
         }
-        let take = min(count, samples.count)
-        var out = Array(samples[0..<take])
-        samples.removeFirst(take)
-        if take < count {
-            out.append(contentsOf: repeatElement(0, count: count - take))
+
+        consumedSinceCredit += max(expectedSrc, 1)
+        let credits = consumedSinceCredit / 480 // 480 samples = 20ms @ 24kHz
+        consumedSinceCredit %= 480
+        return (out, credits)
+    }
+}
+
+// MARK: - Software "Listen In" Speaker Monitor Engine
+
+final class MonitorSpeakerEngine {
+    private let lock = NSLock()
+    private var ring: [Float] = []
+    private let maxSamples = 48000 / 4
+    private var devID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
+    private var running = false
+    private var outRate: Double = 48000.0
+
+    func setEnabled(_ enabled: Bool) {
+        if enabled { start() } else { stop() }
+    }
+
+    func pushMono(_ samples: [Float], srcRate: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !running { return }
+        let ratio = outRate / max(srcRate, 8000.0)
+        if abs(ratio - 1.0) < 0.01 {
+            ring.append(contentsOf: samples)
+        } else {
+            let outCount = max(1, Int(Double(samples.count) * ratio))
+            for i in 0..<outCount {
+                let srcIdx = min(samples.count - 1, Int(Double(i) / ratio))
+                ring.append(samples[srcIdx])
+            }
         }
-        return out
+        if ring.count > maxSamples {
+            ring.removeFirst(ring.count - maxSamples)
+        }
+    }
+
+    private func start() {
+        lock.lock()
+        if running { lock.unlock(); return }
+        let outDev = getDefaultOutputDevice()
+        guard outDev != AudioDeviceID(kAudioObjectUnknown) else { lock.unlock(); return }
+        // Never monitor onto BlackHole itself.
+        if getDeviceUID(outDev) == kBlackHole2chUID { lock.unlock(); return }
+        self.devID = outDev
+        self.outRate = getDeviceNominalSampleRate(outDev)
+        self.ring.removeAll(keepingCapacity: true)
+        lock.unlock()
+
+        var procID: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&procID, outDev, nil) { [weak self] _, _, _, outOutputData, _ in
+            guard let self = self else { return }
+            let abl = UnsafeMutableAudioBufferListPointer(outOutputData)
+            guard let first = abl.first, first.mDataByteSize > 0 else { return }
+            let chCount = max(Int(first.mNumberChannels), 1)
+            let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * chCount)
+            var mono = [Float](repeating: 0.0, count: frameCount)
+            self.lock.lock()
+            let take = min(frameCount, self.ring.count)
+            if take > 0 {
+                for i in 0..<take { mono[i] = self.ring[i] }
+                self.ring.removeFirst(take)
+            }
+            self.lock.unlock()
+            for buf in abl {
+                guard let mData = buf.mData else { continue }
+                let ptr = mData.assumingMemoryBound(to: Float.self)
+                let bCh = max(Int(buf.mNumberChannels), 1)
+                let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * bCh)
+                let lim = min(frames, frameCount)
+                for f in 0..<lim {
+                    let v = mono[f] * 0.85
+                    for c in 0..<bCh { ptr[f * bCh + c] = v }
+                }
+            }
+        }
+        guard status == noErr, let validProc = procID else { return }
+        if AudioDeviceStart(outDev, validProc) == noErr {
+            lock.lock()
+            self.ioProcID = validProc
+            self.running = true
+            lock.unlock()
+        } else {
+            _ = AudioDeviceDestroyIOProcID(outDev, validProc)
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let wasRunning = running
+        let proc = ioProcID
+        let dev = devID
+        running = false
+        ioProcID = nil
+        ring.removeAll(keepingCapacity: false)
+        lock.unlock()
+        if wasRunning, let p = proc, dev != AudioDeviceID(kAudioObjectUnknown) {
+            _ = AudioDeviceStop(dev, p)
+            _ = AudioDeviceDestroyIOProcID(dev, p)
+        }
+    }
+}
+
+// MARK: - CoreAudio TX Engine (24kHz EpochRing -> BlackHole 2ch)
+
+final class BlackHoleTXEngine {
+    private let devID: AudioDeviceID
+    private let txRing: EpochAudioRing
+    private let monitor: MonitorSpeakerEngine
+    private let onCredits: (Int) -> Void
+    private var ioProcID: AudioDeviceIOProcID?
+    private let outRate: Double
+
+    init(devID: AudioDeviceID, txRing: EpochAudioRing, monitor: MonitorSpeakerEngine, onCredits: @escaping (Int) -> Void) {
+        self.devID = devID
+        self.txRing = txRing
+        self.monitor = monitor
+        self.onCredits = onCredits
+        self.outRate = getDeviceNominalSampleRate(devID)
+    }
+
+    func start() -> Bool {
+        var procID: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&procID, devID, nil) { [weak self] _, _, _, outOutputData, _ in
+            guard let self = self else { return }
+            let abl = UnsafeMutableAudioBufferListPointer(outOutputData)
+            guard let first = abl.first, first.mDataByteSize > 0 else { return }
+            let firstCh = max(Int(first.mNumberChannels), 1)
+            let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * firstCh)
+            let (mono, credits) = self.txRing.pullResampled(outFrames: frameCount, outRate: self.outRate)
+            for buf in abl {
+                guard let mData = buf.mData else { continue }
+                let ptr = mData.assumingMemoryBound(to: Float.self)
+                let bCh = max(Int(buf.mNumberChannels), 1)
+                let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * bCh)
+                let lim = min(frames, mono.count)
+                for f in 0..<lim {
+                    let v = mono[f]
+                    for c in 0..<bCh { ptr[f * bCh + c] = v }
+                }
+            }
+            self.monitor.pushMono(mono, srcRate: self.outRate)
+            if credits > 0 {
+                self.onCredits(credits)
+            }
+        }
+        guard status == noErr, let validProc = procID else { return false }
+        if AudioDeviceStart(devID, validProc) != noErr {
+            _ = AudioDeviceDestroyIOProcID(devID, validProc)
+            return false
+        }
+        self.ioProcID = validProc
+        return true
+    }
+
+    func stop() {
+        guard let proc = ioProcID else { return }
+        ioProcID = nil
+        _ = AudioDeviceStop(devID, proc)
+        _ = AudioDeviceDestroyIOProcID(devID, proc)
+    }
+}
+
+// MARK: - CoreAudio ProcessTap RX Engine (avconferenced -> 16kHz s16le PCM)
+
+@available(macOS 14.2, *)
+final class ProcessTapRXEngine {
+    private let onPCM16k: (Data) -> Void
+    private let monitor: MonitorSpeakerEngine
+    private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    private var aggDevID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
+    private var tapRate: Double = 48000.0
+    private var phase: Double = 0.0
+    private var pcmAccum = Data()
+    private let accumLock = NSLock()
+    private(set) var attached = false
+
+    init(monitor: MonitorSpeakerEngine, onPCM16k: @escaping (Data) -> Void) {
+        self.monitor = monitor
+        self.onPCM16k = onPCM16k
+    }
+
+    func tryAttach(processes: [AudioObjectID]) -> Bool {
+        if attached || processes.isEmpty { return attached }
+        let desc = CATapDescription(stereoMixdownOfProcesses: processes)
+        desc.name = "HQContinuityRXTap"
+        desc.isPrivate = true
+        desc.muteBehavior = .mutedWhenTapped
+
+        var newTapID = AudioObjectID(kAudioObjectUnknown)
+        let tapStatus = AudioHardwareCreateProcessTap(desc, &newTapID)
+        guard tapStatus == noErr, newTapID != AudioObjectID(kAudioObjectUnknown) else {
+            return false
+        }
+
+        // Read tap UID & dynamic AudioStreamBasicDescription format.
+        guard let tapUID = getCFStringProperty(newTapID, kAudioTapPropertyUID), !tapUID.isEmpty else {
+            _ = AudioHardwareDestroyProcessTap(newTapID)
+            return false
+        }
+
+        var fmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var asbd = AudioStreamBasicDescription()
+        var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        if AudioObjectGetPropertyData(newTapID, &fmtAddr, 0, nil, &fmtSize, &asbd) == noErr && asbd.mSampleRate > 0 {
+            self.tapRate = asbd.mSampleRate
+        } else {
+            self.tapRate = 48000.0
+        }
+
+        let aggUID = "com.agyhq.tap-agg.\(UUID().uuidString)"
+        let aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey as String: "HQContinuityTapAgg",
+            kAudioAggregateDeviceUIDKey as String: aggUID,
+            kAudioAggregateDeviceIsPrivateKey as String: true,
+            kAudioAggregateDeviceTapAutoStartKey as String: true,
+            kAudioAggregateDeviceTapListKey as String: [
+                [
+                    kAudioSubTapUIDKey as String: tapUID,
+                    kAudioSubTapDriftCompensationKey as String: true
+                ]
+            ]
+        ]
+
+        var newAggID = AudioDeviceID(kAudioObjectUnknown)
+        let aggStatus = AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &newAggID)
+        guard aggStatus == noErr, newAggID != AudioDeviceID(kAudioObjectUnknown) else {
+            _ = AudioHardwareDestroyProcessTap(newTapID)
+            return false
+        }
+
+        var procID: AudioDeviceIOProcID?
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, newAggID, nil) { [weak self] _, inInputData, _, _, _ in
+            guard let self = self else { return }
+            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+            guard let first = abl.first, first.mDataByteSize > 0, let firstData = first.mData else { return }
+
+            let firstCh = max(Int(first.mNumberChannels), 1)
+            let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * firstCh)
+            guard frameCount > 0 else { return }
+
+            // Downmix interleaved or planar Float32 buffers to mono.
+            var mono = [Float](repeating: 0.0, count: frameCount)
+            if abl.count == 1 {
+                let ptr = firstData.assumingMemoryBound(to: Float.self)
+                let inv = 1.0 / Float(firstCh)
+                for f in 0..<frameCount {
+                    var sum: Float = 0.0
+                    for c in 0..<firstCh { sum += ptr[f * firstCh + c] }
+                    mono[f] = sum * inv
+                }
+            } else {
+                let inv = 1.0 / Float(abl.count)
+                for buf in abl {
+                    guard let mData = buf.mData else { continue }
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    let lim = min(frameCount, Int(buf.mDataByteSize) / MemoryLayout<Float>.size)
+                    for f in 0..<lim { mono[f] += ptr[f] * inv }
+                }
+            }
+
+            self.monitor.pushMono(mono, srcRate: self.tapRate)
+
+            // Linear resample tapRate -> 16000 Hz Int16 LE.
+            let step = self.tapRate / 16000.0
+            var chunk = Data()
+            chunk.reserveCapacity(frameCount)
+            var pos = self.phase
+            while Int(pos) + 1 < frameCount {
+                let idx = Int(pos)
+                let frac = Float(pos - Double(idx))
+                let v = max(-1.0, min(1.0, mono[idx] + (mono[idx + 1] - mono[idx]) * frac))
+                var s = Int16(v * 32767.0).littleEndian
+                withUnsafeBytes(of: &s) { chunk.append(contentsOf: $0) }
+                pos += step
+            }
+            self.phase = pos - Double(frameCount)
+            if self.phase < 0 { self.phase = 0 }
+
+            var readyFrames: [Data] = []
+            self.accumLock.lock()
+            self.pcmAccum.append(chunk)
+            while self.pcmAccum.count >= 640 { // 20ms @ 16kHz s16le mono
+                readyFrames.append(Data(self.pcmAccum.prefix(640)))
+                self.pcmAccum.removeFirst(640)
+            }
+            self.accumLock.unlock()
+            for frame in readyFrames {
+                self.onPCM16k(frame)
+            }
+        }
+        guard ioStatus == noErr, let validProc = procID else {
+            _ = AudioHardwareDestroyAggregateDevice(newAggID)
+            _ = AudioHardwareDestroyProcessTap(newTapID)
+            return false
+        }
+        if AudioDeviceStart(newAggID, validProc) != noErr {
+            _ = AudioDeviceDestroyIOProcID(newAggID, validProc)
+            _ = AudioHardwareDestroyAggregateDevice(newAggID)
+            _ = AudioHardwareDestroyProcessTap(newTapID)
+            return false
+        }
+        self.tapID = newTapID
+        self.aggDevID = newAggID
+        self.ioProcID = validProc
+        self.attached = true
+        return true
+    }
+
+    func stop() {
+        attached = false
+        if let proc = ioProcID, aggDevID != AudioDeviceID(kAudioObjectUnknown) {
+            _ = AudioDeviceStop(aggDevID, proc)
+            _ = AudioDeviceDestroyIOProcID(aggDevID, proc)
+            ioProcID = nil
+        }
+        if aggDevID != AudioDeviceID(kAudioObjectUnknown) {
+            _ = AudioHardwareDestroyAggregateDevice(aggDevID)
+            aggDevID = AudioDeviceID(kAudioObjectUnknown)
+        }
+        if tapID != AudioObjectID(kAudioObjectUnknown) {
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
     }
 }
 
@@ -237,19 +675,24 @@ final class UnixFrameSocket {
     }
 }
 
-// MARK: - Continuity AX & Mic Restore Controller
+// MARK: - Continuity AX, CoreAudio & Mic Restore Controller
 
 final class ContinuityController {
     private let sock: UnixFrameSocket
+    private let sendQueue = DispatchQueue(label: "com.agyhq.continuity.send", qos: .userInteractive)
     private let txRing = EpochAudioRing()
+    private let monitor = MonitorSpeakerEngine()
     private let micRestorePath: String
     private var prevInputUID: String?
+    private var txEngine: BlackHoleTXEngine?
+    private var rxTapTimer: DispatchSourceTimer?
+    private var rxEngineAny: AnyObject?
     private var monitorAudio = false
     private var humanJoined = false
     private var stopped = false
     private var logProcess: Process?
-    private var creditTimer: DispatchSourceTimer?
     private var txSeq: UInt32 = 0
+    private var rxSeq: UInt32 = 0
 
     init(sock: UnixFrameSocket, micRestorePath: String) {
         self.sock = sock
@@ -268,6 +711,7 @@ final class ContinuityController {
             txRing.clear(newEpoch: epoch)
         case "set_monitor_audio":
             monitorAudio = msg["enabled"] as? Bool ?? false
+            monitor.setEnabled(monitorAudio && !humanJoined && !stopped)
             sock.sendJSON(["event": "monitor_updated", "enabled": monitorAudio])
         case "send_dtmf":
             let digits = msg["digits"] as? String ?? ""
@@ -275,6 +719,7 @@ final class ContinuityController {
         case "handover":
             let mode = msg["mode"] as? String ?? "desktop"
             humanJoined = true
+            stopAudioEngines()
             restoreDefaultInput()
             sock.sendJSON(["event": "state", "state": "human_joined", "handoverVia": mode])
         case "hangup":
@@ -299,38 +744,75 @@ final class ContinuityController {
             return
         }
         guard let bhID = findAudioDeviceByUID(kBlackHole2chUID) else {
-            sock.sendJSON(["event": "error", "detail": "BlackHole 2ch (BlackHole2ch_UID) not found; install BlackHole 2ch first"])
+            sock.sendJSON(["event": "error", "detail": "BlackHole 2ch (BlackHole2ch_UID) not found; run `brew install blackhole-2ch && sudo killall coreaudiod`"])
             return
         }
-        if let uid = getDeviceUID(curIn) {
+        if let uid = getDeviceUID(curIn), uid != kBlackHole2chUID {
             prevInputUID = uid
             saveMicRestore(prevUID: uid, callID: callID)
         }
         _ = setDefaultInputDevice(bhID)
+
+        monitor.setEnabled(monitorAudio)
+
+        let tx = BlackHoleTXEngine(devID: bhID, txRing: txRing, monitor: monitor) { [weak self] credits in
+            guard let self = self, !self.stopped, !self.humanJoined else { return }
+            self.sendQueue.async {
+                for _ in 0..<credits {
+                    self.txSeq &+= 1
+                    self.sock.sendFrame(kind: kFrameKindTXCredit, epoch: 0, seq: self.txSeq, payload: Data([1]))
+                }
+            }
+        }
+        if tx.start() {
+            self.txEngine = tx
+        }
+
+        startProcessTapAttachLoop()
 
         if let url = URL(string: "tel://\(destination)") {
             NSWorkspace.shared.open(url)
         }
         sock.sendJSON(["event": "state", "state": "dialing"])
         startTelephonyLogObserver()
-        startPullCreditLoop()
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.clickOutboundCallConfirm()
+        // Click outbound Call confirmation dialog on macOS Phone / FaceTime / Notification Center.
+        for delay in [0.9, 1.8, 2.8] {
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.stopped else { return }
+                self.clickOutboundCallConfirm()
+            }
         }
     }
 
-    private func startPullCreditLoop() {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(20))
-        timer.setEventHandler { [weak self] in
-            guard let self = self, !self.stopped, !self.humanJoined else { return }
-            self.txSeq &+= 1
-            _ = self.txRing.pop(count: 480) // 20ms @ 24kHz pull cadence
-            self.sock.sendFrame(kind: kFrameKindTXCredit, epoch: 0, seq: self.txSeq, payload: Data([1]))
+    private func startProcessTapAttachLoop() {
+        if #available(macOS 14.2, *) {
+            let rx = ProcessTapRXEngine(monitor: monitor) { [weak self] pcm16k in
+                guard let self = self, !self.stopped, !self.humanJoined else { return }
+                self.sendQueue.async {
+                    self.rxSeq &+= 1
+                    self.sock.sendFrame(kind: kFrameKindRXPCM16k, epoch: 0, seq: self.rxSeq, payload: pcm16k)
+                }
+            }
+            self.rxEngineAny = rx
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(350))
+            timer.setEventHandler { [weak self, weak rx] in
+                guard let self = self, let rx = rx, !self.stopped, !self.humanJoined else { return }
+                if rx.attached {
+                    self.rxTapTimer?.cancel()
+                    self.rxTapTimer = nil
+                    return
+                }
+                let procs = findContinuityAudioProcessObjects()
+                if !procs.isEmpty && rx.tryAttach(processes: procs) {
+                    self.rxTapTimer?.cancel()
+                    self.rxTapTimer = nil
+                }
+            }
+            timer.resume()
+            self.rxTapTimer = timer
         }
-        timer.resume()
-        self.creditTimer = timer
     }
 
     private func startTelephonyLogObserver() {
@@ -359,50 +841,67 @@ final class ContinuityController {
 
     private func clickOutboundCallConfirm() {
         guard AXIsProcessTrusted() else { return }
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.apple.FaceTime" {
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            clickAXButton(root: axApp, title: "Call")
+            if clickAXButton(root: axApp, title: "Call") {
+                return
+            }
         }
     }
 
     private func pressAXEndButton() {
         guard AXIsProcessTrusted() else { return }
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.apple.FaceTime" {
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            clickAXButton(root: axApp, title: "End")
+            if clickAXButton(root: axApp, title: "End") || clickAXButton(root: axApp, title: "Leave") {
+                return
+            }
         }
     }
 
     private func pressAXKeypadDigits(_ digits: String) {
         guard AXIsProcessTrusted() else { return }
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.apple.FaceTime" {
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             for ch in digits {
                 if ch == "w" {
                     Thread.sleep(forTimeInterval: 0.5)
                     continue
                 }
-                clickAXButton(root: axApp, title: String(ch))
+                _ = clickAXButton(root: axApp, title: String(ch))
                 Thread.sleep(forTimeInterval: 0.15)
             }
         }
     }
 
-    private func clickAXButton(root: AXUIElement, title: String) {
+    @discardableResult
+    private func clickAXButton(root: AXUIElement, title: String) -> Bool {
         var childrenObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenObj) == .success,
-              let children = childrenObj as? [AXUIElement] else { return }
+              let children = childrenObj as? [AXUIElement] else { return false }
         for child in children {
             var roleObj: CFTypeRef?
             var titleObj: CFTypeRef?
+            var descObj: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleObj)
             _ = AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleObj)
-            if (roleObj as? String) == kAXButtonRole as String, (titleObj as? String) == title {
-                _ = AXUIElementPerformAction(child, kAXPressAction as CFString)
-                return
+            _ = AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descObj)
+            if (roleObj as? String) == kAXButtonRole as String {
+                let t = (titleObj as? String) ?? ""
+                let d = (descObj as? String) ?? ""
+                if t == title || d == title {
+                    _ = AXUIElementPerformAction(child, kAXPressAction as CFString)
+                    return true
+                }
             }
-            clickAXButton(root: child, title: title)
+            if clickAXButton(root: child, title: title) {
+                return true
+            }
         }
+        return false
     }
 
     private func saveMicRestore(prevUID: String, callID: String) {
@@ -427,10 +926,22 @@ final class ContinuityController {
         }
     }
 
+    private func stopAudioEngines() {
+        rxTapTimer?.cancel()
+        rxTapTimer = nil
+        if #available(macOS 14.2, *), let rx = rxEngineAny as? ProcessTapRXEngine {
+            rx.stop()
+        }
+        rxEngineAny = nil
+        txEngine?.stop()
+        txEngine = nil
+        monitor.stop()
+    }
+
     func shutdown(reason: String) {
         if stopped { return }
         stopped = true
-        creditTimer?.cancel()
+        stopAudioEngines()
         logProcess?.terminate()
         restoreDefaultInput()
         sock.sendJSON(["event": "state", "state": "ended", "reason": reason])
