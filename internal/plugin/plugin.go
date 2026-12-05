@@ -1033,8 +1033,20 @@ func EnsureDaemonSynced(vaultDir, targetBin, workDir string, forceRestart bool) 
 	return true
 }
 
+// StatusOptions tunes expensive checks inside StatusWithOptions (e.g., skipping 54 MB binary SHA-256
+// hashing and redundant systemctl probes when invoked from `hq doctor` / Console renders).
+type StatusOptions struct {
+	SkipBinaryHash bool
+	DaemonInfo     *kernel.DaemonInfo
+}
+
 // Status inspects binary, project/global plugin bundle, version sync, and Vault resolution state.
 func Status(vaultDir, rootDir string) (*StatusReport, error) {
+	return StatusWithOptions(vaultDir, rootDir, StatusOptions{})
+}
+
+// StatusWithOptions inspects binary, plugin bundle, version sync, and Vault resolution state with optional fast-paths.
+func StatusWithOptions(vaultDir, rootDir string, opts StatusOptions) (*StatusReport, error) {
 	resolvedVault, source, err := vault.ResolveVaultDirWithSource()
 	if err != nil {
 		resolvedVault = vaultDir
@@ -1093,11 +1105,13 @@ func Status(vaultDir, rootDir string) (*StatusReport, error) {
 
 	if isExistingFile(globalBin) {
 		rep.GlobalBinaryInstalled = true
-		rep.GlobalBinarySHA256, _ = ComputeFileSHA256(globalBin)
+		if !opts.SkipBinaryHash {
+			rep.GlobalBinarySHA256, _ = ComputeFileSHA256(globalBin)
+		}
 	}
 	if sourceRepo != "" {
 		repoBin := filepath.Join(sourceRepo, "bin", "hq")
-		if isExistingFile(repoBin) {
+		if isExistingFile(repoBin) && !opts.SkipBinaryHash {
 			rep.SourceBinarySHA256, _ = ComputeFileSHA256(repoBin)
 		}
 	}
@@ -1137,7 +1151,12 @@ func Status(vaultDir, rootDir string) (*StatusReport, error) {
 		rep.VersionInSync = !rep.WorkspacePluginFound || rep.WorkspacePluginVer == version.Version
 	}
 
-	dInfo := kernel.GetDaemonInfo(resolvedVault)
+	var dInfo kernel.DaemonInfo
+	if opts.DaemonInfo != nil {
+		dInfo = *opts.DaemonInfo
+	} else {
+		dInfo = kernel.GetDaemonInfo(resolvedVault)
+	}
 	if dInfo.Running {
 		if ok, dVer, dCom := ProbeDaemonHealth(dInfo.Addr); ok {
 			rep.DaemonRunning = true

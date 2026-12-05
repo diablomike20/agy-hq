@@ -14,6 +14,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/transcript"
@@ -94,6 +95,8 @@ type TokenRollup struct {
 	CacheHitRatio     float64 `json:"cacheHitRatio"`
 	PeakContextTokens int64   `json:"peakContextTokens"`
 	CompactionCount   int     `json:"compactionCount"`
+	LLMLatencyMs      int64   `json:"llmLatencyMs,omitempty"`
+	ToolLatencyMs     int64   `json:"toolLatencyMs,omitempty"`
 	ActiveLatencyMs   int64   `json:"activeLatencyMs"`
 	HumanWaitMs       int64   `json:"humanWaitMs"`
 	QuotaUnits        float64 `json:"quotaUnits"`
@@ -305,6 +308,7 @@ type DashboardSummary struct {
 	TotalAnomalies             int                        `json:"totalAnomalies,omitempty"`
 	Anomalies                  []TokenAnomaly             `json:"anomalies,omitempty"`
 	TaskBadges                 map[string]TaskTokenBadge  `json:"taskBadges,omitempty"`
+	RuntimeMetrics             *RuntimeMetricsSummary     `json:"runtimeMetrics,omitempty"`
 }
 
 // normalizeTier infers "quick", "standard", or "deep" from tier and model strings.
@@ -347,6 +351,8 @@ func addTurnToRollup(r *TokenRollup, t TurnMetrics) {
 		r.PeakContextTokens = t.PeakContextTokens
 	}
 	r.CompactionCount += t.CompactionCount
+	r.LLMLatencyMs += t.LLMLatencyMs
+	r.ToolLatencyMs += t.ToolLatencyMs
 	r.ActiveLatencyMs += t.ActiveLatencyMs
 	r.HumanWaitMs += t.HumanWaitMs
 	r.QuotaUnits += t.QuotaUnits
@@ -380,6 +386,8 @@ func AddRollup(a, b TokenRollup) TokenRollup {
 		GrossTokens:       a.GrossTokens + b.GrossTokens,
 		PeakContextTokens: a.PeakContextTokens,
 		CompactionCount:   a.CompactionCount + b.CompactionCount,
+		LLMLatencyMs:      a.LLMLatencyMs + b.LLMLatencyMs,
+		ToolLatencyMs:     a.ToolLatencyMs + b.ToolLatencyMs,
 		ActiveLatencyMs:   a.ActiveLatencyMs + b.ActiveLatencyMs,
 		HumanWaitMs:       a.HumanWaitMs + b.HumanWaitMs,
 		QuotaUnits:        a.QuotaUnits + b.QuotaUnits,
@@ -508,6 +516,7 @@ type obsMemCacheEntry struct {
 	brainDir      string
 	lastCheckedAt time.Time
 	journalByDate map[string]journalDateCacheEntry
+	archiveByFile map[string]journalArchiveCacheEntry
 }
 
 var (
@@ -698,8 +707,9 @@ func buildJournalHintFromRaw(raw []byte, filename string) (transcriptCandidate, 
 	}, true
 }
 
-func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalDateCacheEntry) []transcriptCandidate {
+func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalDateCacheEntry, archiveCache map[string]journalArchiveCacheEntry) ([]transcriptCandidate, bool) {
 	byConv := make(map[string]transcriptCandidate)
+	hintsDirty := false
 
 	// 1. Scan brain directory (<brainDir>/<convId>/.system_generated/logs/transcript.jsonl)
 	brainDir := resolveBrainDir(vaultDir)
@@ -784,11 +794,15 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 					}
 					return ti < tj
 				})
+				if dateHints == nil {
+					dateHints = []transcriptCandidate{}
+				}
 				if journalCache != nil && dirMod != 0 {
 					journalCache[dateName] = journalDateCacheEntry{
 						dirModNano: dirMod,
 						hints:      dateHints,
 					}
+					hintsDirty = true
 				}
 			}
 			for _, h := range dateHints {
@@ -799,30 +813,70 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 			for k := range journalCache {
 				if !seenDates[k] {
 					delete(journalCache, k)
+					hintsDirty = true
 				}
 			}
 		}
 	}
 
-	// 3b. Scan cold journal archives (memory/journal/archive/*.jsonl) for archived conversations
+	// 3b. Scan cold journal archives (memory/journal/archive/*.jsonl) using persisted (size, mtime) cache
 	archDir := filepath.Join(journalRoot, "archive")
 	if archEntries, aErr := os.ReadDir(archDir); aErr == nil {
+		seenArch := make(map[string]bool, len(archEntries))
 		for _, ae := range archEntries {
 			if ae.IsDir() || ae.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(ae.Name(), ".jsonl") {
 				continue
 			}
-			af, oErr := os.Open(filepath.Join(archDir, ae.Name()))
-			if oErr != nil {
-				continue
+			archName := ae.Name()
+			seenArch[archName] = true
+			archPath := filepath.Join(archDir, archName)
+			var archSize, archMod int64
+			if st, sErr := os.Stat(archPath); sErr == nil {
+				archSize = st.Size()
+				archMod = st.ModTime().UnixNano()
 			}
-			sc := bufio.NewScanner(af)
-			sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-			for sc.Scan() {
-				if hint, ok := buildJournalHintFromRaw(sc.Bytes(), ""); ok {
-					mergeJournalCandidate(byConv, hint, true)
+			var archHints []transcriptCandidate
+			if archiveCache != nil && archMod != 0 {
+				if cachedArch, ok := archiveCache[archName]; ok && cachedArch.size == archSize && cachedArch.modNano == archMod {
+					archHints = cachedArch.hints
 				}
 			}
-			_ = af.Close()
+			if archHints == nil {
+				af, oErr := os.Open(archPath)
+				if oErr != nil {
+					continue
+				}
+				sc := bufio.NewScanner(af)
+				sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+				for sc.Scan() {
+					if hint, ok := buildJournalHintFromRaw(sc.Bytes(), ""); ok {
+						archHints = append(archHints, hint)
+					}
+				}
+				_ = af.Close()
+				if archHints == nil {
+					archHints = []transcriptCandidate{}
+				}
+				if archiveCache != nil && archMod != 0 {
+					archiveCache[archName] = journalArchiveCacheEntry{
+						size:    archSize,
+						modNano: archMod,
+						hints:   archHints,
+					}
+					hintsDirty = true
+				}
+			}
+			for _, h := range archHints {
+				mergeJournalCandidate(byConv, h, true)
+			}
+		}
+		if archiveCache != nil {
+			for k := range archiveCache {
+				if !seenArch[k] {
+					delete(archiveCache, k)
+					hintsDirty = true
+				}
+			}
 		}
 	}
 
@@ -849,7 +903,7 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].convID < out[j].convID
 	})
-	return out
+	return out, hintsDirty
 }
 
 // LoadOrRefreshIndex incrementally parses new/modified transcripts and builds the full
@@ -857,6 +911,9 @@ func discoverTranscriptsCached(vaultDir string, journalCache map[string]journalD
 // Concurrent callers within the same process are serialized via obsCacheMu and share the
 // parsed in-memory index so large index.json files are never unmarshaled or rewritten redundantly.
 func LoadOrRefreshIndex(vaultDir string) (*ObsIndex, error) {
+	span := metrics.Begin(vaultDir, "obs.index_load")
+	defer func() { span.End(nil) }()
+
 	cleanVault := filepath.Clean(vaultDir)
 	obsCacheMu.Lock()
 	defer obsCacheMu.Unlock()
@@ -869,25 +926,44 @@ func LoadOrRefreshIndex(vaultDir string) (*ObsIndex, error) {
 
 	mem, hasMem := obsMemByV[cleanVault]
 	if !hasMem || mem.idx == nil || mem.brainDir != curBrainDir || mem.indexStamp != diskStamp {
+		tLoad := time.Now()
 		loaded := loadCachedIndex(vaultDir)
-		jCache := make(map[string]journalDateCacheEntry)
+		span.MarkSince("json_load_ms", tLoad)
+		var jCache map[string]journalDateCacheEntry
+		var aCache map[string]journalArchiveCacheEntry
 		if hasMem && mem.journalByDate != nil && mem.brainDir == curBrainDir {
 			jCache = mem.journalByDate
+			aCache = mem.archiveByFile
+		} else {
+			jCache, aCache = loadJournalHintsDiskCache(vaultDir)
+		}
+		if jCache == nil {
+			jCache = make(map[string]journalDateCacheEntry)
+		}
+		if aCache == nil {
+			aCache = make(map[string]journalArchiveCacheEntry)
 		}
 		mem = &obsMemCacheEntry{
 			idx:           loaded,
 			indexStamp:    diskStamp,
 			brainDir:      curBrainDir,
 			journalByDate: jCache,
+			archiveByFile: aCache,
 		}
 		obsMemByV[cleanVault] = mem
 		hasMem = false // force at least one DAG/stat verification pass after disk load
 	} else if !store.InGoTest() && now.Sub(mem.lastCheckedAt) < 10*time.Second && mem.metaStamps == metaStamps {
+		span.Attr("cache", "mem_hit")
 		return shallowCopyObsIndex(mem.idx), nil
 	}
 
 	idx := mem.idx
-	candidates := discoverTranscriptsCached(vaultDir, mem.journalByDate)
+	tDisc := time.Now()
+	candidates, hintsDirty := discoverTranscriptsCached(vaultDir, mem.journalByDate, mem.archiveByFile)
+	span.MarkSince("discover_ms", tDisc)
+	if hintsDirty {
+		saveJournalHintsDiskCache(vaultDir, mem.journalByDate, mem.archiveByFile)
+	}
 	dirty := false
 
 	seen := make(map[string]bool, len(candidates))
@@ -944,14 +1020,24 @@ func LoadOrRefreshIndex(vaultDir string) (*ObsIndex, error) {
 
 	// Only re-run DAG metadata enrichment when transcripts changed, metadata files changed, or after cold load.
 	if !hasMem || dirty || mem.metaStamps != metaStamps {
+		tDAG := time.Now()
 		if enrichAndBuildDAG(vaultDir, idx) {
 			dirty = true
 		}
+		span.MarkSince("dag_ms", tDAG)
 	}
 
 	if dirty {
+		span.Attr("dirty", "true")
+		tSave := time.Now()
 		_ = saveCachedIndex(vaultDir, idx)
+		span.MarkSince("json_save_ms", tSave)
 		mem.indexStamp = statFileStamp(idxPath)
+	} else {
+		span.Attr("dirty", "false")
+	}
+	if mem.indexStamp.size > 0 {
+		metrics.Gauge(vaultDir, "obs.index.bytes", float64(mem.indexStamp.size), "bytes")
 	}
 	mem.metaStamps = metaStamps
 	mem.lastCheckedAt = now
@@ -1519,6 +1605,7 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 	} else {
 		sum.Anomalies = allAnomalies
 	}
+	sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
 	saveSummaryCache(vaultDir, resolveBrainDir(vaultDir), now, sum)
 	return sum
 }
@@ -1535,16 +1622,28 @@ func GetFrontDeskContextStatus(vaultDir, transcriptPath string) (currentTokens i
 		transcriptPath, _, _ = resolveTranscriptInDirWithStat(fd.ArtifactDir)
 	}
 	compactedPending := false
+	// Fast-path: reuse fresh summary_cache.json when FD transcript stamp matches (avoids full transcript/index scan on SessionStart).
+	if !store.InGoTest() {
+		if cachedSum, hit := loadSummaryCache(vaultDir, resolveBrainDir(vaultDir), time.Now(), 10*time.Minute); hit && strings.EqualFold(cachedSum.FrontDeskConvID, fd.ConversationID) {
+			currentTokens = cachedSum.FrontDeskContextTokens
+			compactedPending = cachedSum.FrontDeskCompactedPending
+			goto evaluateNudge
+		}
+	}
 	if transcriptPath != "" {
 		tm := ParseSingleTurnSlice(transcriptPath, 0)
 		currentTokens = tm.CurrentContextTokens
 		compactedPending = tm.CompactedPendingNextTurn
+	} else if !store.InGoTest() {
+		// On Turn-1 before transcript.jsonl exists, do not trigger a full LoadOrRefreshIndex rescan.
+		return 0, budget, ""
 	} else if idx, err := LoadOrRefreshIndex(vaultDir); err == nil {
 		if cm, exists := idx.Conversations[strings.ToLower(fd.ConversationID)]; exists {
 			currentTokens = cm.CurrentContextTokens
 			compactedPending = cm.CompactedPendingNextTurn
 		}
 	}
+evaluateNudge:
 	if !compactedPending && budget.NudgeContextTokens > 0 && currentTokens >= budget.NudgeContextTokens {
 		nudgeBanner = fmt.Sprintf(
 			"## 💡 Front Desk Context Health (`%s` / `%s` tokens)\n"+

@@ -12,6 +12,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/living"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/timers"
 )
@@ -38,10 +39,13 @@ func SyncMarkdownConsole(vaultDir string) error {
 }
 
 // SyncMarkdownConsoleForHook refreshes CONSOLE.md / hq_console.md on hook hot paths
-// (SessionStart, PreToolUse, Stop) using the fast persisted observability summary cache
-// and bounding total wall time so cosmetic console sync can never push a hook over its
-// SIGKILL timeout budget. Inside Go tests it runs synchronously for deterministic assertions.
+// (SessionStart, PreToolUse, Stop). When `hq daemon` is active, it delegates asynchronously
+// (~1ms loopback POST /api/console-sync) so hooks never block on console renders; otherwise it
+// falls back to bounded in-process sync (and synchronous execution inside Go tests).
 func SyncMarkdownConsoleForHook(vaultDir string, timeout time.Duration) {
+	if !store.InGoTest() && RequestDaemonConsoleSync(vaultDir) {
+		return
+	}
 	if timeout <= 0 || store.InGoTest() {
 		_ = syncMarkdownConsole(vaultDir, 5*time.Minute)
 		return
@@ -60,11 +64,15 @@ func SyncMarkdownConsoleForHook(vaultDir string, timeout time.Duration) {
 }
 
 func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
+	span := metrics.Begin(vaultDir, "console.sync")
+	defer func() { span.End(nil) }()
 	invalidateStateCache(vaultDir)
+	tRec := time.Now()
 	kernel.ReconcileFrontDeskFromTranscript(vaultDir, "")
 	_, _ = approvals.ReconcileAskRejections(vaultDir, "", "", time.Now())
 	_, _ = approvals.ReconcileLocalGitProposals(vaultDir, time.Now())
-	state := loadStateWithObsMaxAge(vaultDir, "", obsCacheMaxAge)
+	span.MarkSince("reconcile_ms", tRec)
+	state := loadStateWithObsMaxAgeTimed(vaultDir, "", obsCacheMaxAge, span)
 	var b strings.Builder
 
 	fmt.Fprintf(&b, "# 🏛️ agy-hq Console & Live Status (%s)\n\n", time.Now().Format("2006-01-02 15:04:05"))
@@ -513,6 +521,8 @@ func syncMarkdownConsole(vaultDir string, obsCacheMaxAge time.Duration) error {
 			)
 		}
 	}
+	tHTML := time.Now()
 	_ = SyncConsoleLiveArtifact(vaultDir, state, unchangedBody)
+	span.MarkSince("render_html_ms", tHTML)
 	return nil
 }

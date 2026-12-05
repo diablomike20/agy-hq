@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
@@ -113,6 +114,8 @@ func tokenizeForBM25(text string) []string {
 // Unconditionally excludes private/**, approvals/**, inbox/**, worktrees/**, repos/**,
 // memory/{channels,outbox,events*,taint,pending}/**, all symlinks, and tainted journal entries.
 func SearchMemory(vaultDir string, opts SearchOptions) ([]SearchResult, error) {
+	span := metrics.Begin(vaultDir, "memory.search")
+	defer func() { span.End(nil) }()
 	q := strings.TrimSpace(opts.Query)
 	if q == "" {
 		return nil, fmt.Errorf("search query is required")
@@ -145,23 +148,36 @@ func SearchMemory(vaultDir string, opts SearchOptions) ([]SearchResult, error) {
 
 	var docs []bm25Doc
 	if layerSet["facts"] {
+		t0 := time.Now()
 		docs = append(docs, collectFactSearchDocs(vaultDir, opts.IncludeArchive)...)
+		span.MarkSince("facts_ms", t0)
 	}
 	if layerSet["topics"] {
+		t0 := time.Now()
 		docs = append(docs, collectMarkdownSearchDocs(vaultDir, filepath.Join(vaultDir, "memory", "topics"), "topics", opts.IncludeArchive)...)
+		span.MarkSince("topics_ms", t0)
 	}
 	if layerSet["entities"] {
+		t0 := time.Now()
 		docs = append(docs, collectMarkdownSearchDocs(vaultDir, filepath.Join(vaultDir, "memory", "entities"), "entities", opts.IncludeArchive)...)
+		span.MarkSince("entities_ms", t0)
 	}
 	if layerSet["notes"] {
+		t0 := time.Now()
 		docs = append(docs, collectMarkdownSearchDocs(vaultDir, filepath.Join(vaultDir, "notes"), "notes", opts.IncludeArchive)...)
+		span.MarkSince("notes_ms", t0)
 	}
 	if layerSet["progress"] {
+		t0 := time.Now()
 		docs = append(docs, collectMarkdownSearchDocs(vaultDir, filepath.Join(vaultDir, "memory", "progress"), "progress", opts.IncludeArchive)...)
+		span.MarkSince("progress_ms", t0)
 	}
 	if layerSet["journal"] {
+		t0 := time.Now()
 		docs = append(docs, collectJournalSearchDocs(vaultDir, opts.IncludeArchive)...)
+		span.MarkSince("journal_ms", t0)
 	}
+	metrics.Gauge(vaultDir, "memory.search.docs", float64(len(docs)), "count")
 
 	if len(docs) == 0 {
 		return nil, nil
@@ -522,7 +538,31 @@ func collectMarkdownSearchDocs(vaultDir, rootDir, layer string, includeArchive b
 	return docs
 }
 
+type journalSearchCacheDoc struct {
+	Title      string `json:"t"`
+	AbsPath    string `json:"ap"`
+	RelPath    string `json:"rp"`
+	Text       string `json:"x"`
+	Archived   bool   `json:"a,omitempty"`
+	RecencyDay int    `json:"d,omitempty"`
+}
+
+type journalSearchCacheFile struct {
+	Version int                                `json:"version"`
+	Dates   map[string]journalSearchDateBucket `json:"dates,omitempty"`
+}
+
+type journalSearchDateBucket struct {
+	DirModNano int64                   `json:"m"`
+	Docs       []journalSearchCacheDoc `json:"docs,omitempty"`
+}
+
 func collectJournalSearchDocs(vaultDir string, includeArchive bool) []bm25Doc {
+	if !includeArchive && !store.InGoTest() && vaultDir != "" {
+		if docs, ok := collectJournalSearchDocsCached(vaultDir); ok {
+			return docs
+		}
+	}
 	var docs []bm25Doc
 	_ = WalkJournals(vaultDir, time.Time{}, includeArchive, func(p string, rec JournalRecord) bool {
 		// Unconditionally exclude tainted sessions from search recall
@@ -556,6 +596,109 @@ func collectJournalSearchDocs(vaultDir string, includeArchive bool) []bm25Doc {
 		return true
 	})
 	return docs
+}
+
+func collectJournalSearchDocsCached(vaultDir string) ([]bm25Doc, bool) {
+	journalRoot := filepath.Join(vaultDir, "memory", "journal")
+	dateDirs, err := os.ReadDir(journalRoot)
+	if err != nil {
+		return nil, false
+	}
+	cachePath := filepath.Join(vaultDir, "memory", "obs", "journal_search_cache.json")
+	var disk journalSearchCacheFile
+	if raw, rErr := os.ReadFile(cachePath); rErr == nil {
+		_ = json.Unmarshal(raw, &disk)
+	}
+	if disk.Version != 1 || disk.Dates == nil {
+		disk = journalSearchCacheFile{
+			Version: 1,
+			Dates:   make(map[string]journalSearchDateBucket),
+		}
+	}
+
+	dirty := false
+	seen := make(map[string]bool, len(dateDirs))
+	var out []bm25Doc
+	for _, d := range dateDirs {
+		if !d.IsDir() || d.Type()&os.ModeSymlink != 0 || d.Name() == "archive" {
+			continue
+		}
+		dateName := d.Name()
+		seen[dateName] = true
+		info, iErr := d.Info()
+		if iErr != nil {
+			continue
+		}
+		dirMod := info.ModTime().UnixNano()
+		bucket, hit := disk.Dates[dateName]
+		if !hit || bucket.DirModNano != dirMod {
+			datePath := filepath.Join(journalRoot, dateName)
+			files, fErr := os.ReadDir(datePath)
+			if fErr != nil {
+				continue
+			}
+			var cachedDocs []journalSearchCacheDoc
+			for _, f := range files {
+				if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".json") {
+					continue
+				}
+				p := filepath.Join(datePath, f.Name())
+				b, bErr := os.ReadFile(p)
+				if bErr != nil {
+					continue
+				}
+				var rec JournalRecord
+				if json.Unmarshal(b, &rec) != nil || rec.TaintedSession {
+					continue
+				}
+				text := strings.TrimSpace(rec.UserPrompt + "\n" + rec.ResponseSummary)
+				if text == "" {
+					continue
+				}
+				absPath, _ := filepath.Abs(p)
+				rel, _ := filepath.Rel(vaultDir, p)
+				day := 0
+				if ts, ok := parseAnyTimestamp(rec.Timestamp); ok {
+					day = int(ts.Unix() / 86400)
+				}
+				cachedDocs = append(cachedDocs, journalSearchCacheDoc{
+					Title:      fmt.Sprintf("Journal %s (turn %d)", store.ShortConvID(rec.ConversationID), rec.ExecutionNum),
+					AbsPath:    absPath,
+					RelPath:    filepath.ToSlash(rel),
+					Text:       text,
+					RecencyDay: day,
+				})
+			}
+			bucket = journalSearchDateBucket{DirModNano: dirMod, Docs: cachedDocs}
+			disk.Dates[dateName] = bucket
+			dirty = true
+		}
+		for _, cd := range bucket.Docs {
+			out = append(out, bm25Doc{
+				layer:      "journal",
+				title:      cd.Title,
+				absPath:    cd.AbsPath,
+				relPath:    cd.RelPath,
+				lineStart:  1,
+				lineEnd:    1,
+				text:       cd.Text,
+				archived:   cd.Archived,
+				recencyDay: cd.RecencyDay,
+			})
+		}
+	}
+	for k := range disk.Dates {
+		if !seen[k] {
+			delete(disk.Dates, k)
+			dirty = true
+		}
+	}
+	if dirty {
+		if raw, mErr := json.Marshal(disk); mErr == nil {
+			_ = store.WriteAtomic(cachePath, append(raw, '\n'), 0o644)
+		}
+	}
+	return out, true
 }
 
 // NormalizeScope canonicalizes a single scope tag (e.g. "repo:agy-hq", "domain:investing", "global").

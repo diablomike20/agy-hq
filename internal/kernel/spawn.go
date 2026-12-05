@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/routing"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
@@ -325,7 +326,19 @@ func recordSpawnErrorQuota(vaultDir, trigger, skill, modelID, rawErr string, isI
 }
 
 // SpawnTaskWithOptions is SpawnTask with explicit options (see SpawnTaskOptions).
-func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID string, dryRun bool, opts SpawnTaskOptions) (string, error) {
+func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID string, dryRun bool, opts SpawnTaskOptions) (out string, spawnErr error) {
+	span := metrics.Begin(vaultDir, "spawn.task")
+	if dryRun {
+		span.Attr("path", "dry_run")
+	}
+	defer func() {
+		if spawnErr != nil {
+			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "task"), metrics.Attr("result", "error"))
+		} else {
+			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "task"), metrics.Attr("result", "ok"))
+		}
+		span.End(spawnErr)
+	}()
 	isForced := opts.Force
 	if modelID == "" {
 		modelID, _, _ = ResolveVaultModelThrottled(vaultDir, prompt, "", "", "", isForced)
@@ -353,8 +366,11 @@ func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID strin
 		output = fmt.Sprintf("[dry-run] agentapi new-conversation --model=%s --title=%q (skill=%s)", modelID, title, skill)
 	} else {
 		workDir, projectID := resolveSpawnTarget(vaultDir, trigger)
+		tLS := time.Now()
 		lsOut, lsModel, useAgentAPI, fbReason, lsErr := spawnTaskViaLS(vaultDir, title, prompt, modelID, workDir, projectID, opts.OnCascadeCreated)
 		if !useAgentAPI {
+			span.Attr("path", "ls")
+			span.MarkSince("ls_rpc_ms", tLS)
 			if lsModel != "" {
 				modelID = lsModel
 			}
@@ -367,6 +383,9 @@ func SpawnTaskWithOptions(vaultDir, trigger, skill, title, prompt, modelID strin
 			}
 			output = lsOut
 		} else {
+			span.Attr("path", "agentapi")
+			tAgent := time.Now()
+			defer func() { span.MarkSince("agentapi_ms", tAgent) }()
 			if fbReason != "" {
 				fallbackNote = fbReason
 				fmt.Fprintf(os.Stderr, "[hq spawn] falling back to agentapi (%s)\n", fbReason)
@@ -466,7 +485,19 @@ func recordFrontDeskSubagentQuota(vaultDir, slug, role, modelID, status, outcome
 // Antigravity model (including cross-family models such as claude-opus-5-5-high or claude-sonnet-5-5-high)
 // via LanguageServerService/StartCascade (with parentConversationId, subagentDescriptor, and agentScriptItem)
 // followed by delivering the initial prompt from parentConvID.
-func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (string, error) {
+func SpawnSubagent(vaultDir, parentConvID, role, prompt, modelID, workspaceDir string, dryRun bool, force ...bool) (out string, subErr error) {
+	span := metrics.Begin(vaultDir, "spawn.subagent", metrics.Attr("path", "ls"))
+	if dryRun {
+		span.Attr("path", "dry_run")
+	}
+	defer func() {
+		if subErr != nil {
+			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "subagent"), metrics.Attr("result", "error"))
+		} else {
+			metrics.Count(vaultDir, "spawn.outcome", 1, metrics.Attr("kind", "subagent"), metrics.Attr("result", "ok"))
+		}
+		span.End(subErr)
+	}()
 	parentConvID = strings.TrimSpace(parentConvID)
 	if parentConvID == "" {
 		parentConvID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))

@@ -608,17 +608,49 @@ func parseGenericCronLaunchContent(content string) (taskID, cronExpr, prompt str
 // (if present on disk) to backfill ConsolePinned, harness ArmedTriggers (with TaskIDs), AdHocCrons,
 // and KilledTaskIDs.
 type fdTranscriptStamp struct {
-	transcriptPath string
-	tSize          int64
-	tModNano       int64
-	fdSize         int64
-	fdModNano      int64
+	TranscriptPath  string `json:"tp"`
+	TSize           int64  `json:"ts"`
+	TModNano        int64  `json:"tm"`
+	FDSize          int64  `json:"fs"`
+	FDModNano       int64  `json:"fm"`
+	TriggersModNano int64  `json:"trm"`
+	ExtModNano      int64  `json:"exm"`
 }
 
 var (
 	fdReconcileMu    sync.Mutex
 	fdReconcileCache = make(map[string]fdTranscriptStamp)
 )
+
+func fdReconcileStampPath(vaultDir string) string {
+	return filepath.Join(vaultDir, "memory", "obs", "fd_reconcile_stamp.json")
+}
+
+func loadDiskFDReconcileStamp(vaultDir string) (fdTranscriptStamp, bool) {
+	if vaultDir == "" || store.InGoTest() {
+		return fdTranscriptStamp{}, false
+	}
+	raw, err := os.ReadFile(fdReconcileStampPath(vaultDir))
+	if err != nil {
+		return fdTranscriptStamp{}, false
+	}
+	var st fdTranscriptStamp
+	if json.Unmarshal(raw, &st) != nil || st.TranscriptPath == "" {
+		return fdTranscriptStamp{}, false
+	}
+	return st, true
+}
+
+func saveDiskFDReconcileStamp(vaultDir string, st fdTranscriptStamp) {
+	if vaultDir == "" || store.InGoTest() {
+		return
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = store.WriteAtomic(fdReconcileStampPath(vaultDir), append(raw, '\n'), 0o644)
+}
 
 func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 	fd, ok := GetFrontDesk(vaultDir)
@@ -636,14 +668,22 @@ func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 		return false
 	}
 	fdInfo, _ := os.Stat(frontDeskPath(vaultDir))
+	trInfo, _ := os.Stat(filepath.Join(vaultDir, "triggers.yaml"))
+	exInfo, _ := os.Stat(filepath.Join(vaultDir, "extensions.json"))
 	curStamp := fdTranscriptStamp{
-		transcriptPath: transcriptPath,
-		tSize:          tInfo.Size(),
-		tModNano:       tInfo.ModTime().UnixNano(),
+		TranscriptPath: transcriptPath,
+		TSize:          tInfo.Size(),
+		TModNano:       tInfo.ModTime().UnixNano(),
 	}
 	if fdInfo != nil {
-		curStamp.fdSize = fdInfo.Size()
-		curStamp.fdModNano = fdInfo.ModTime().UnixNano()
+		curStamp.FDSize = fdInfo.Size()
+		curStamp.FDModNano = fdInfo.ModTime().UnixNano()
+	}
+	if trInfo != nil {
+		curStamp.TriggersModNano = trInfo.ModTime().UnixNano()
+	}
+	if exInfo != nil {
+		curStamp.ExtModNano = exInfo.ModTime().UnixNano()
 	}
 	cacheKey := filepath.Clean(vaultDir)
 	fdReconcileMu.Lock()
@@ -652,7 +692,10 @@ func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 	if hasPrev && prevStamp == curStamp {
 		return false
 	}
-	if _, err := os.Stat(transcriptPath); err != nil {
+	if diskStamp, okDisk := loadDiskFDReconcileStamp(vaultDir); okDisk && diskStamp == curStamp {
+		fdReconcileMu.Lock()
+		fdReconcileCache[cacheKey] = curStamp
+		fdReconcileMu.Unlock()
 		return false
 	}
 
@@ -837,10 +880,11 @@ func ReconcileFrontDeskFromTranscript(vaultDir, transcriptPath string) bool {
 		fd.UpdatedAt = time.Now().Format(time.RFC3339)
 		_ = saveFrontDeskLease(vaultDir, fd)
 		if fdInfoAfter, err := os.Stat(frontDeskPath(vaultDir)); err == nil {
-			curStamp.fdSize = fdInfoAfter.Size()
-			curStamp.fdModNano = fdInfoAfter.ModTime().UnixNano()
+			curStamp.FDSize = fdInfoAfter.Size()
+			curStamp.FDModNano = fdInfoAfter.ModTime().UnixNano()
 		}
 	}
+	saveDiskFDReconcileStamp(vaultDir, curStamp)
 	fdReconcileMu.Lock()
 	fdReconcileCache[cacheKey] = curStamp
 	fdReconcileMu.Unlock()

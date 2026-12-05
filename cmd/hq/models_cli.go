@@ -89,10 +89,11 @@ func runModelsCLI(vaultDir string, args []string) {
 		})
 
 		catEntries, catSource, catUpdatedAt := kernel.ListCatalogModels(vaultDir)
-		statsByModel := make(map[string]obs.BucketMetrics)
-		if rep, err := obs.BuildSummaryReport(vaultDir, "7d", "model", time.Now()); err == nil && rep != nil {
-			for _, b := range rep.Buckets {
-				statsByModel[strings.ToLower(strings.TrimSpace(b.Key))] = b
+		statsByModel := make(map[string]obs.ModelBurnRow)
+		dashSum := obs.BuildDashboardSummaryCached(vaultDir, time.Now(), 5*time.Minute)
+		if w7, ok := dashSum.Windows["7d"]; ok {
+			for _, m := range w7.ByModel {
+				statsByModel[strings.ToLower(strings.TrimSpace(m.Model))] = m
 			}
 		}
 
@@ -106,9 +107,9 @@ func runModelsCLI(vaultDir string, args []string) {
 				Tier:    classifier.CanonicalTier(c.ModelID),
 			}
 			if b, ok := statsByModel[strings.ToLower(strings.TrimSpace(c.ModelID))]; ok {
-				row.Turns7d = b.Rollup.TurnCount
-				row.Uncached7d = b.Rollup.UncachedTokens
-				row.CacheHitRatio7 = b.Rollup.CacheHitRatio
+				row.Turns7d = b.TurnCount
+				row.Uncached7d = b.UncachedTokens
+				row.CacheHitRatio7 = b.CacheHitRatio
 			}
 			catRows = append(catRows, row)
 		}

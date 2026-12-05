@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/approvals"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/outbox"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
@@ -549,6 +550,7 @@ func syncAndFlushSinglePass(ctx context.Context, vaultDir string, now time.Time,
 				t0 := time.Now()
 				stdout, _, runErr := InvokeBridge(ctx, vaultDir, w.Bridge.PackID, w.Bridge.PackDir, w.Bridge.Spec, w.Bridge.PrivateCfg.Config.CredentialFile, req)
 				lat := time.Since(t0).Milliseconds()
+				metrics.Observe(vaultDir, "channel.delivery", float64(time.Since(t0).Microseconds())/1000.0, runErr == nil, metrics.Attr("op", "bind_desk"))
 				var parsed BindDeskResponse
 				if len(stdout) > 0 {
 					_ = json.Unmarshal(stdout, &parsed)

@@ -408,7 +408,10 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 	})
 
 	// 11. Check Plugin & Binary Sync (RFC-0015 — project-scoped by default, --global opt-in)
-	if pSt, pErr := plugin.Status(vaultDir, rootDir); pErr == nil && pSt != nil {
+	if pSt, pErr := plugin.StatusWithOptions(vaultDir, rootDir, plugin.StatusOptions{
+		SkipBinaryHash: true,
+		DaemonInfo:     &dInfo,
+	}); pErr == nil && pSt != nil {
 		switch {
 		case pSt.DaemonSkewed:
 			results = append(results, CheckResult{
@@ -708,6 +711,33 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 			Name:   "Active TZ, Live Monitors & Corroboration",
 			Status: "PASS",
 			Detail: fmt.Sprintf("%s · active monitors=%d · verify-before-interrupt ready", tzSummary, len(monList)),
+		})
+	}
+
+	// 22. Check Harness Observability & Latency SLOs (RFC-0033)
+	rt := obsSum.RuntimeMetrics
+	if rt == nil {
+		rt = obs.BuildRuntimeMetricsSummary(vaultDir, now)
+	}
+	var sloWarns []string
+	if rt != nil {
+		for _, s := range rt.SLOs {
+			if s.Status == "WARN" {
+				sloWarns = append(sloWarns, s.Label)
+			}
+		}
+	}
+	if len(sloWarns) > 0 {
+		results = append(results, CheckResult{
+			Name:   "Harness Telemetry & SLOs",
+			Status: "WARN",
+			Detail: fmt.Sprintf("%d breached SLO(s) in 24h (%s) — run 'hq obs latency'", len(sloWarns), strings.Join(sloWarns, ", ")),
+		})
+	} else {
+		results = append(results, CheckResult{
+			Name:   "Harness Telemetry & SLOs",
+			Status: "PASS",
+			Detail: "All monitored 24h SLOs within budget (run 'hq obs latency' or 'hq obs metrics')",
 		})
 	}
 

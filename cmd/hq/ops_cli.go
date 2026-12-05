@@ -25,6 +25,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/monitors"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/plugin"
 	"github.com/zjshen14/agy-hq/internal/pulse"
 	"github.com/zjshen14/agy-hq/internal/timers"
@@ -107,6 +108,8 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 	}
 
 	if !*readOnly {
+		stopDaemonMetrics := metrics.EnableDaemonMode(vaultDir, 2*time.Second)
+		defer stopDaemonMetrics()
 		if err := kernel.RecordDaemonStart(vaultDir, *addr); err != nil {
 			fmt.Fprintf(os.Stderr, "hq daemon error: %v\n", err)
 			os.Exit(1)
@@ -130,6 +133,9 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 		// Background event-driven wake channel, 15s fast timer/inbox/outbox tick, 30s gatekeeper tick, & 30m full heartbeat loop
 		go func() {
 			var wsMaintRunning atomic.Bool
+			var cronTickRunning atomic.Bool
+			var monitorTickRunning atomic.Bool
+			var pulseTickRunning atomic.Bool
 			triggerWorkspaceMaintenance := func(tickNow time.Time) {
 				if *dryRun || !wsMaintRunning.CompareAndSwap(false, true) {
 					return
@@ -161,6 +167,7 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 			for {
 				select {
 				case <-wakeCh:
+					sp := metrics.Begin(vaultDir, "daemon.wake")
 					now := time.Now()
 					acts, dErr := kernel.DispatchPendingEvents(vaultDir, now, *dryRun)
 					if dErr != nil {
@@ -171,7 +178,9 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 					if kernel.HasMaterialDispatchActions(acts) || outDelivered > 0 || chRep.BindsSent > 0 || chRep.NotificationsSent > 0 {
 						_ = webui.SyncMarkdownConsole(vaultDir)
 					}
+					sp.End(dErr)
 				case <-fastTicker.C:
+					sp := metrics.Begin(vaultDir, "daemon.fast_tick")
 					now := time.Now()
 					fired, _ := timers.EvaluateDue(vaultDir, now)
 					_ = kernel.EnqueueInboxFiles(vaultDir, now)
@@ -196,37 +205,65 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 					if len(fired) > 0 || dlgRep.ItemsProcessed > 0 || kernel.HasMaterialDispatchActions(acts) || outDelivered > 0 || chRep.BindsSent > 0 || chRep.NotificationsSent > 0 || syncedSidebar > 0 || fdTranscriptChanged {
 						_ = webui.SyncMarkdownConsole(vaultDir)
 					}
+					sp.End(dErr)
 				case <-cronTicker.C:
-					now := time.Now()
-					_, _ = voice.ReapOrphanCalls(context.Background(), vaultDir)
-					gkActs, _, _ := kernel.EvaluateDaemonGatekeepers(vaultDir, now, false, *dryRun)
-					snapsPublished, _ := delegates.SyncDueSnapshots(context.Background(), vaultDir, now, *dryRun)
-					acts, _ := kernel.DispatchPendingEvents(vaultDir, now, *dryRun)
-					// RFC-0025: non-blocking single-flight probe drain + cadence-gated status refresh (no-op without a ledger).
-					triggerWorkspaceMaintenance(now)
-					if len(gkActs) > 0 || snapsPublished > 0 || kernel.HasMaterialDispatchActions(acts) {
-						_ = webui.SyncMarkdownConsole(vaultDir)
+					if cronTickRunning.CompareAndSwap(false, true) {
+						go func(now time.Time) {
+							defer cronTickRunning.Store(false)
+							sp := metrics.Begin(vaultDir, "daemon.cron_tick")
+							_, _ = voice.ReapOrphanCalls(context.Background(), vaultDir)
+							gkActs, _, _ := kernel.EvaluateDaemonGatekeepers(vaultDir, now, false, *dryRun)
+							snapsPublished, _ := delegates.SyncDueSnapshots(context.Background(), vaultDir, now, *dryRun)
+							acts, _ := kernel.DispatchPendingEvents(vaultDir, now, *dryRun)
+							// RFC-0025: non-blocking single-flight probe drain + cadence-gated status refresh (no-op without a ledger).
+							triggerWorkspaceMaintenance(now)
+							if len(gkActs) > 0 || snapsPublished > 0 || kernel.HasMaterialDispatchActions(acts) {
+								_ = webui.SyncMarkdownConsole(vaultDir)
+							}
+							sp.End(nil)
+						}(time.Now())
+					} else {
+						metrics.Count(vaultDir, "daemon.tick_skipped", 1, metrics.Attr("tick", "cron"))
 					}
 				case <-monitorTicker.C:
-					now := time.Now()
-					if mRep, mErr := monitors.RunDue(context.Background(), vaultDir, monitors.RunOptions{Now: now, DryRun: *dryRun}); mErr == nil && (mRep.Alerted > 0 || mRep.Completed > 0 || mRep.Expired > 0) {
-						_, _ = kernel.DispatchOutboxToFrontDesk(vaultDir, now, *dryRun)
-						_, _ = channels.SyncAndFlush(context.Background(), vaultDir, now, *dryRun)
-						_ = webui.SyncMarkdownConsole(vaultDir)
+					if monitorTickRunning.CompareAndSwap(false, true) {
+						go func(now time.Time) {
+							defer monitorTickRunning.Store(false)
+							sp := metrics.Begin(vaultDir, "daemon.monitor_tick")
+							if mRep, mErr := monitors.RunDue(context.Background(), vaultDir, monitors.RunOptions{Now: now, DryRun: *dryRun}); mErr == nil && (mRep.Alerted > 0 || mRep.Completed > 0 || mRep.Expired > 0) {
+								_, _ = kernel.DispatchOutboxToFrontDesk(vaultDir, now, *dryRun)
+								_, _ = channels.SyncAndFlush(context.Background(), vaultDir, now, *dryRun)
+								_ = webui.SyncMarkdownConsole(vaultDir)
+							}
+							sp.End(nil)
+						}(time.Now())
+					} else {
+						metrics.Count(vaultDir, "daemon.tick_skipped", 1, metrics.Attr("tick", "monitor"))
 					}
 				case <-pulseTicker.C:
-					now := time.Now()
-					if pRep, pErr := pulse.RunPrecheck(context.Background(), vaultDir, pulse.PrecheckOptions{Now: now, DryRun: *dryRun}); pErr == nil && pRep.EmittedCount > 0 {
-						_, _ = kernel.DispatchOutboxToFrontDesk(vaultDir, now, *dryRun)
-						_, _ = channels.SyncAndFlush(context.Background(), vaultDir, now, *dryRun)
-						_ = webui.SyncMarkdownConsole(vaultDir)
+					if pulseTickRunning.CompareAndSwap(false, true) {
+						go func(now time.Time) {
+							defer pulseTickRunning.Store(false)
+							sp := metrics.Begin(vaultDir, "daemon.pulse_tick")
+							if pRep, pErr := pulse.RunPrecheck(context.Background(), vaultDir, pulse.PrecheckOptions{Now: now, DryRun: *dryRun}); pErr == nil && pRep.EmittedCount > 0 {
+								_, _ = kernel.DispatchOutboxToFrontDesk(vaultDir, now, *dryRun)
+								_, _ = channels.SyncAndFlush(context.Background(), vaultDir, now, *dryRun)
+								_ = webui.SyncMarkdownConsole(vaultDir)
+							}
+							sp.End(nil)
+						}(time.Now())
+					} else {
+						metrics.Count(vaultDir, "daemon.tick_skipped", 1, metrics.Attr("tick", "pulse"))
 					}
 				case <-hbTicker.C:
+					sp := metrics.Begin(vaultDir, "daemon.heartbeat")
 					now := time.Now()
 					_, _ = kernel.RunHeartbeatWithOptions(vaultDir, now, *dryRun, kernel.HeartbeatOptions{SkipWorkspaceMaintenance: true})
 					triggerWorkspaceMaintenance(now)
 					_ = channels.CompactAuditLog(context.Background(), vaultDir)
+					_ = metrics.PruneOldFiles(vaultDir, metrics.DefaultRetentionDays, now)
 					_ = webui.SyncMarkdownConsole(vaultDir)
+					sp.End(nil)
 				}
 			}
 		}()
@@ -731,6 +768,12 @@ func runObsCLI(vaultDir string, args []string) {
 			}
 		}
 
+	case "metrics", "telemetry":
+		runObsMetricsCLI(vaultDir, args)
+
+	case "latency":
+		runObsLatencyCLI(vaultDir, args)
+
 	case "anomalies":
 		fs := flag.NewFlagSet("obs anomalies", flag.ExitOnError)
 		since := fs.String("since", "24h", "Time window for turn/subagent anomalies (24h, 7d, 30d, all)")
@@ -1130,7 +1173,7 @@ func runStatusCLI(vaultDir string, args []string) {
 	fs, asJSON := newJSONFlagSet("status")
 	quiet := fs.Bool("quiet", false, "Suppress normal status output")
 	_ = fs.Parse(args)
-	_ = webui.SyncMarkdownConsole(vaultDir)
+	_ = webui.SyncConsoleFast(vaultDir)
 	pending, _ := approvals.List(vaultDir)
 	wts, _ := worktree.List(vaultDir)
 	bridges, _ := channels.ListBridgeSummaries(vaultDir)

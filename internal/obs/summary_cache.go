@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
@@ -180,11 +181,12 @@ func loadSummaryCache(vaultDir, brainDir string, now time.Time, maxAge time.Dura
 		sum.TaskBadges = make(map[string]TaskTokenBadge)
 	}
 	applyBudgetPcts(&sum, LoadBudgetConfig(vaultDir))
+	sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
 	return sum, true
 }
 
 // BuildDashboardSummaryCached returns a recently persisted DashboardSummary from
-// local/memory/obs/summary_cache.json (~3 KB) when fresh within maxAge, avoiding full
+// local/memory/obs/summary_cache.json when fresh within maxAge, avoiding full
 // index.json unmarshaling and brain-directory rescans on cold hook/CLI invocations.
 // Inside Go tests it always computes fresh to preserve deterministic test isolation.
 func BuildDashboardSummaryCached(vaultDir string, now time.Time, maxAge time.Duration) DashboardSummary {
@@ -193,8 +195,10 @@ func BuildDashboardSummaryCached(vaultDir string, now time.Time, maxAge time.Dur
 	}
 	if maxAge > 0 && !store.InGoTest() {
 		if sum, ok := loadSummaryCache(vaultDir, resolveBrainDir(vaultDir), now, maxAge); ok {
+			metrics.Count(vaultDir, "obs.summary_cache", 1, metrics.Attr("result", "hit"))
 			return sum
 		}
+		metrics.Count(vaultDir, "obs.summary_cache", 1, metrics.Attr("result", "miss"))
 	}
 	return BuildDashboardSummary(vaultDir, now)
 }

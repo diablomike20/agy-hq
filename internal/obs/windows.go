@@ -1,9 +1,11 @@
 package obs
 
 import (
+	"math"
 	"sort"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/routing"
 )
 
@@ -27,20 +29,24 @@ type HourlyBurnPoint struct {
 
 // ModelBurnRow summarizes token usage, prefix-cache hit ratio, and API-equivalent USD cost for one model or family.
 type ModelBurnRow struct {
-	Model           string  `json:"model"`
-	Family          string  `json:"family"`
-	Tier            string  `json:"tier"`
-	ConvCount       int     `json:"convCount"`
-	TurnCount       int     `json:"turnCount"`
-	InputTokens     int64   `json:"inputTokens"`
-	CacheReadTokens int64   `json:"cacheReadTokens"`
-	OutputTokens    int64   `json:"outputTokens"`
-	UncachedTokens  int64   `json:"uncachedTokens"`
-	GrossTokens     int64   `json:"grossTokens"`
-	CacheHitRatio   float64 `json:"cacheHitRatio"`
-	EstCostUSD      float64 `json:"estCostUsd"`
-	CacheSavedUSD   float64 `json:"cacheSavedUsd"`
-	SharePct        float64 `json:"sharePct"`
+	Model            string  `json:"model"`
+	Family           string  `json:"family"`
+	Tier             string  `json:"tier"`
+	ConvCount        int     `json:"convCount"`
+	TurnCount        int     `json:"turnCount"`
+	InputTokens      int64   `json:"inputTokens"`
+	CacheReadTokens  int64   `json:"cacheReadTokens"`
+	OutputTokens     int64   `json:"outputTokens"`
+	UncachedTokens   int64   `json:"uncachedTokens"`
+	GrossTokens      int64   `json:"grossTokens"`
+	CacheHitRatio    float64 `json:"cacheHitRatio"`
+	EstCostUSD       float64 `json:"estCostUsd"`
+	CacheSavedUSD    float64 `json:"cacheSavedUsd"`
+	SharePct         float64 `json:"sharePct"`
+	TurnLatencyP50Ms float64 `json:"turnLatencyP50Ms,omitempty"`
+	TurnLatencyP95Ms float64 `json:"turnLatencyP95Ms,omitempty"`
+	LLMLatencyP50Ms  float64 `json:"llmLatencyP50Ms,omitempty"`
+	ToolLatencyP50Ms float64 `json:"toolLatencyP50Ms,omitempty"`
 }
 
 // TaskTreeChildRow summarizes a direct child subagent subtree inside a root task tree within a window.
@@ -84,23 +90,28 @@ type TaskTreeBurnRow struct {
 
 // WindowBreakdown pre-aggregates token usage for a selectable Console window ("today", "7d", "30d", "all").
 type WindowBreakdown struct {
-	Window          string            `json:"window"`
-	TurnCount       int               `json:"turnCount"`
-	ConvCount       int               `json:"convCount"`
-	InputTokens     int64             `json:"inputTokens"`
-	CacheReadTokens int64             `json:"cacheReadTokens"`
-	OutputTokens    int64             `json:"outputTokens"`
-	UncachedTokens  int64             `json:"uncachedTokens"`
-	GrossTokens     int64             `json:"grossTokens"`
-	DeepUncached    int64             `json:"deepUncachedTokens"`
-	CacheHitRatio   float64           `json:"cacheHitRatio"`
-	EstCostUSD      float64           `json:"estCostUsd"`
-	CacheSavedUSD   float64           `json:"cacheSavedUsd"`
-	ColdSpikes      int               `json:"coldSpikes,omitempty"`
-	ColdSpikeTokens int64             `json:"coldSpikeTokens,omitempty"`
-	ByModel         []ModelBurnRow    `json:"byModel,omitempty"`
-	ByFamily        []ModelBurnRow    `json:"byFamily,omitempty"`
-	TopRootTrees    []TaskTreeBurnRow `json:"topRootTrees,omitempty"`
+	Window           string            `json:"window"`
+	TurnCount        int               `json:"turnCount"`
+	ConvCount        int               `json:"convCount"`
+	InputTokens      int64             `json:"inputTokens"`
+	CacheReadTokens  int64             `json:"cacheReadTokens"`
+	OutputTokens     int64             `json:"outputTokens"`
+	UncachedTokens   int64             `json:"uncachedTokens"`
+	GrossTokens      int64             `json:"grossTokens"`
+	DeepUncached     int64             `json:"deepUncachedTokens"`
+	CacheHitRatio    float64           `json:"cacheHitRatio"`
+	EstCostUSD       float64           `json:"estCostUsd"`
+	CacheSavedUSD    float64           `json:"cacheSavedUsd"`
+	ColdSpikes       int               `json:"coldSpikes,omitempty"`
+	ColdSpikeTokens  int64             `json:"coldSpikeTokens,omitempty"`
+	LLMLatencyMs     int64             `json:"llmLatencyMs,omitempty"`
+	ToolLatencyMs    int64             `json:"toolLatencyMs,omitempty"`
+	ActiveLatencyMs  int64             `json:"activeLatencyMs,omitempty"`
+	TurnLatencyP50Ms float64           `json:"turnLatencyP50Ms,omitempty"`
+	TurnLatencyP95Ms float64           `json:"turnLatencyP95Ms,omitempty"`
+	ByModel          []ModelBurnRow    `json:"byModel,omitempty"`
+	ByFamily         []ModelBurnRow    `json:"byFamily,omitempty"`
+	TopRootTrees     []TaskTreeBurnRow `json:"topRootTrees,omitempty"`
 }
 
 func resolveDirectChildUnderRoot(idx *ObsIndex, cid, rootID string) string {
@@ -126,8 +137,11 @@ func resolveDirectChildUnderRoot(idx *ObsIndex, cid, rootID string) string {
 }
 
 type modelAcc struct {
-	row   ModelBurnRow
-	convs map[string]bool
+	row      ModelBurnRow
+	convs    map[string]bool
+	activeMs []float64
+	llmMs    []float64
+	toolMs   []float64
 }
 
 type childAcc struct {
@@ -145,6 +159,7 @@ type windowAcc struct {
 	cutoff     time.Time
 	wb         WindowBreakdown
 	quotaUnits float64
+	activeMs   []float64
 	convsSeen  map[string]bool
 	byModel    map[string]*modelAcc
 	byFamily   map[string]*modelAcc
@@ -188,6 +203,11 @@ func addModelAcc(m map[string]*modelAcc, key, model, family, tier, cid string, t
 	acc.row.GrossTokens += t.GrossTokens
 	acc.row.EstCostUSD += t.EstCostUSD
 	acc.row.CacheSavedUSD += t.CacheSavedUSD
+	if t.ActiveLatencyMs > 0 {
+		acc.activeMs = append(acc.activeMs, float64(t.ActiveLatencyMs))
+		acc.llmMs = append(acc.llmMs, float64(t.LLMLatencyMs))
+		acc.toolMs = append(acc.toolMs, float64(t.ToolLatencyMs))
+	}
 }
 
 func finalizeModelRows(m map[string]*modelAcc, totalUncached int64, tieBreakByFamily bool) []ModelBurnRow {
@@ -199,6 +219,15 @@ func finalizeModelRows(m map[string]*modelAcc, totalUncached int64, tieBreakByFa
 		}
 		if totalUncached > 0 {
 			r.SharePct = (float64(r.UncachedTokens) / float64(totalUncached)) * 100.0
+		}
+		if len(acc.activeMs) > 0 {
+			sort.Float64s(acc.activeMs)
+			sort.Float64s(acc.llmMs)
+			sort.Float64s(acc.toolMs)
+			r.TurnLatencyP50Ms = math.Round(metrics.Percentile(acc.activeMs, 50)*10) / 10
+			r.TurnLatencyP95Ms = math.Round(metrics.Percentile(acc.activeMs, 95)*10) / 10
+			r.LLMLatencyP50Ms = math.Round(metrics.Percentile(acc.llmMs, 50)*10) / 10
+			r.ToolLatencyP50Ms = math.Round(metrics.Percentile(acc.toolMs, 50)*10) / 10
 		}
 		rows = append(rows, r)
 	}
@@ -227,6 +256,12 @@ func (wa *windowAcc) observeTurn(idx *ObsIndex, cid, rootID, directChildID strin
 	wa.wb.GrossTokens += t.GrossTokens
 	wa.wb.EstCostUSD += t.EstCostUSD
 	wa.wb.CacheSavedUSD += t.CacheSavedUSD
+	wa.wb.LLMLatencyMs += t.LLMLatencyMs
+	wa.wb.ToolLatencyMs += t.ToolLatencyMs
+	wa.wb.ActiveLatencyMs += t.ActiveLatencyMs
+	if t.ActiveLatencyMs > 0 {
+		wa.activeMs = append(wa.activeMs, float64(t.ActiveLatencyMs))
+	}
 	wa.quotaUnits += t.QuotaUnits
 	if t.ColdStartInputTokens >= 50_000 {
 		wa.wb.ColdSpikes++
@@ -300,6 +335,11 @@ func (wa *windowAcc) finalize() WindowBreakdown {
 	wb.ConvCount = len(wa.convsSeen)
 	if denom := wb.InputTokens + wb.CacheReadTokens; denom > 0 {
 		wb.CacheHitRatio = float64(wb.CacheReadTokens) / float64(denom)
+	}
+	if len(wa.activeMs) > 0 {
+		sort.Float64s(wa.activeMs)
+		wb.TurnLatencyP50Ms = math.Round(metrics.Percentile(wa.activeMs, 50)*10) / 10
+		wb.TurnLatencyP95Ms = math.Round(metrics.Percentile(wa.activeMs, 95)*10) / 10
 	}
 
 	models := finalizeModelRows(wa.byModel, wb.UncachedTokens, false)

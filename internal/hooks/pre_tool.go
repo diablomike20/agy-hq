@@ -879,13 +879,15 @@ func enforceFrontDeskGuardrails(w io.Writer, vaultDir string, payload ToolCallPa
 		baseName := filepath.Base(cleanPath)
 		isMDConsole := baseName == "hq_console.md"
 		isLiveConsole := baseName == "hq_console_live.html"
-		if isMDConsole {
+		wasMDPinned := fd.ConsolePinned
+		wasLivePinned := fd.LiveConsolePinned
+		if isMDConsole && !wasMDPinned {
 			_ = kernel.MarkConsolePinned(vaultDir, payload.ConversationID)
 			if mutatedConsole != nil {
 				*mutatedConsole = true
 			}
 		}
-		if isLiveConsole {
+		if isLiveConsole && !wasLivePinned {
 			_ = kernel.MarkLiveConsolePinned(vaultDir, payload.ConversationID)
 			if mutatedConsole != nil {
 				*mutatedConsole = true

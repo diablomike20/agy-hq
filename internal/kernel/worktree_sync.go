@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/workspace"
 )
 
@@ -285,36 +287,7 @@ func isWorktreeMergedIntoDefaultBranch(vaultDir, wtDir string) bool {
 		return false
 	}
 	defaultRefs := candidateDefaultBranchRefs(repoRoot)
-	if len(defaultRefs) == 0 {
-		return false
-	}
-	for _, ref := range defaultRefs {
-		if sanitizedGitCmd("-C", repoRoot, "merge-base", "--is-ancestor", headSHA, ref).Run() == nil {
-			return true
-		}
-		if cherryOut, cErr := sanitizedGitCmd("-C", repoRoot, "cherry", ref, headSHA).Output(); cErr == nil {
-			lines := strings.Split(strings.TrimSpace(string(cherryOut)), "\n")
-			hasMinus := false
-			hasPlus := false
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				if strings.HasPrefix(line, "+") {
-					hasPlus = true
-					break
-				}
-				if strings.HasPrefix(line, "-") {
-					hasMinus = true
-				}
-			}
-			if hasMinus && !hasPlus {
-				return true
-			}
-		}
-	}
-	return false
+	return isHeadMergedIntoRefs(repoRoot, headSHA, defaultRefs)
 }
 
 func isWorktreePushedToOrigin(vaultDir, wtDir string) bool {
@@ -444,6 +417,7 @@ type ManagedWorktreeStatus struct {
 
 // InspectWorktrees inspects all directories under <vault>/worktrees/ and cross-references them against live hot tasks.
 func InspectWorktrees(vaultDir string, now time.Time) ([]ManagedWorktreeStatus, error) {
+	span := metrics.Begin(vaultDir, "worktree.inspect")
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -451,8 +425,10 @@ func InspectWorktrees(vaultDir string, now time.Time) ([]ManagedWorktreeStatus, 
 	entries, err := os.ReadDir(wtRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
+			recordWorktreeInspectTelemetry(vaultDir, span, 0, 0)
 			return nil, nil
 		}
+		span.End(err)
 		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -468,7 +444,17 @@ func InspectWorktrees(vaultDir string, now time.Time) ([]ManagedWorktreeStatus, 
 		}
 	}
 
-	var statuses []ManagedWorktreeStatus
+	type wtJob struct {
+		name        string
+		wtPath      string
+		modTime     time.Time
+		ownerSlug   string
+		ownerStatus string
+		fp          worktreeGitFingerprint
+		repoHint    string
+		hasFP       bool
+	}
+	var jobs []wtJob
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -504,30 +490,108 @@ func InspectWorktrees(vaultDir string, now time.Time) ([]ManagedWorktreeStatus, 
 				}
 			}
 		}
-
-		clean := isWorktreeCleanOrAbsent(wtPath)
-		merged := isWorktreeMergedIntoDefaultBranch(vaultDir, wtPath)
-		pushed := isWorktreePushedToOrigin(vaultDir, wtPath)
-		repoRoot := resolveRepoRootForWorktree(vaultDir, wtPath)
-		branch := worktreeBranchName(wtPath)
-		updatedStr := ""
-		if !modTime.IsZero() {
-			updatedStr = modTime.UTC().Format(time.RFC3339)
-		}
-
-		statuses = append(statuses, ManagedWorktreeStatus{
-			Name:           e.Name(),
-			Path:           wtPath,
-			RepoRoot:       repoRoot,
-			Branch:         branch,
-			OwnerTaskSlug:  ownerSlug,
-			OwnerStatus:    ownerStatus,
-			Clean:          clean,
-			MergedIntoMain: merged,
-			PushedToOrigin: pushed,
-			UpdatedAt:      updatedStr,
+		fp, repoHint, hasFP := computeWorktreeFingerprint(wtPath)
+		jobs = append(jobs, wtJob{
+			name:        e.Name(),
+			wtPath:      wtPath,
+			modTime:     modTime,
+			ownerSlug:   ownerSlug,
+			ownerStatus: ownerStatus,
+			fp:          fp,
+			repoHint:    repoHint,
+			hasFP:       hasFP,
 		})
 	}
+
+	diskCache := loadWorktreeStatusCache(vaultDir)
+	statuses := make([]ManagedWorktreeStatus, len(jobs))
+	nextCache := make(map[string]worktreeStatusCacheEntry, len(jobs))
+	var cacheMu sync.Mutex
+	var defaultRefsCache sync.Map
+	cacheHits := 0
+	cacheDirty := false
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	sem := make(chan struct{}, maxWorktreeInspectWorkers)
+	var wg sync.WaitGroup
+	for i, job := range jobs {
+		var cachedEntry worktreeStatusCacheEntry
+		hit := false
+		if job.hasFP && diskCache != nil {
+			if ce, ok := diskCache[job.wtPath]; ok && ce.Fingerprint == job.fp {
+				if ts, pErr := time.Parse(time.RFC3339, ce.CachedAt); pErr == nil {
+					age := now.Sub(ts)
+					if age >= -5*time.Second && age <= worktreeStatusCacheTTL {
+						cachedEntry = ce
+						hit = true
+					}
+				}
+			}
+		}
+		updatedStr := ""
+		if !job.modTime.IsZero() {
+			updatedStr = job.modTime.UTC().Format(time.RFC3339)
+		}
+		if hit {
+			cacheHits++
+			statuses[i] = ManagedWorktreeStatus{
+				Name:           job.name,
+				Path:           job.wtPath,
+				RepoRoot:       cachedEntry.RepoRoot,
+				Branch:         cachedEntry.Branch,
+				OwnerTaskSlug:  job.ownerSlug,
+				OwnerStatus:    job.ownerStatus,
+				Clean:          cachedEntry.Clean,
+				MergedIntoMain: cachedEntry.MergedIntoMain,
+				PushedToOrigin: cachedEntry.PushedToOrigin,
+				UpdatedAt:      updatedStr,
+			}
+			cacheMu.Lock()
+			nextCache[job.wtPath] = cachedEntry
+			cacheMu.Unlock()
+			continue
+		}
+
+		cacheDirty = true
+		wg.Add(1)
+		go func(idx int, j wtJob, upd string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			repoRoot, branch, clean, merged, pushed := inspectSingleWorktreeFast(vaultDir, j.wtPath, j.repoHint, &defaultRefsCache)
+			statuses[idx] = ManagedWorktreeStatus{
+				Name:           j.name,
+				Path:           j.wtPath,
+				RepoRoot:       repoRoot,
+				Branch:         branch,
+				OwnerTaskSlug:  j.ownerSlug,
+				OwnerStatus:    j.ownerStatus,
+				Clean:          clean,
+				MergedIntoMain: merged,
+				PushedToOrigin: pushed,
+				UpdatedAt:      upd,
+			}
+			if j.hasFP {
+				cacheMu.Lock()
+				nextCache[j.wtPath] = worktreeStatusCacheEntry{
+					Fingerprint:    j.fp,
+					CachedAt:       nowStr,
+					RepoRoot:       repoRoot,
+					Branch:         branch,
+					Clean:          clean,
+					MergedIntoMain: merged,
+					PushedToOrigin: pushed,
+				}
+				cacheMu.Unlock()
+			}
+		}(i, job, updatedStr)
+	}
+	wg.Wait()
+
+	if cacheDirty || (diskCache != nil && len(diskCache) != len(nextCache)) {
+		saveWorktreeStatusCache(vaultDir, nextCache)
+	}
+	recordWorktreeInspectTelemetry(vaultDir, span, len(statuses), cacheHits)
 	return statuses, nil
 }
 

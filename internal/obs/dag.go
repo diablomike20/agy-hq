@@ -23,6 +23,8 @@ func rollupsApproxEqual(a, b TokenRollup) bool {
 		a.GrossTokens == b.GrossTokens &&
 		a.PeakContextTokens == b.PeakContextTokens &&
 		a.CompactionCount == b.CompactionCount &&
+		a.LLMLatencyMs == b.LLMLatencyMs &&
+		a.ToolLatencyMs == b.ToolLatencyMs &&
 		a.ActiveLatencyMs == b.ActiveLatencyMs &&
 		a.HumanWaitMs == b.HumanWaitMs &&
 		floatApproxEqual(a.QuotaUnits, b.QuotaUnits) &&

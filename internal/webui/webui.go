@@ -27,6 +27,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/hooks"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/outbox"
 	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/timers"
@@ -289,7 +290,7 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		_, _ = w.Write([]byte(preloadBridgeJS))
 	})
 
-	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/state", observeHTTPHandler(vaultDir, "api_state", func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedSameOriginRequest(r) {
 			http.Error(w, "forbidden cross-origin request", http.StatusForbidden)
 			return
@@ -297,15 +298,16 @@ func NewHandlerWithOptions(vaultDir string, opts HandlerOptions) http.Handler {
 		state := loadStateCached(vaultDir)
 		state.CSRFToken = ""
 		writeJSON(w, http.StatusOK, state)
-	})
+	}))
 
-	mux.HandleFunc("/api/obs", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/obs", observeHTTPHandler(vaultDir, "api_obs", func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedSameOriginRequest(r) {
 			http.Error(w, "forbidden cross-origin request", http.StatusForbidden)
 			return
 		}
-		writeJSON(w, http.StatusOK, obs.BuildDashboardSummary(vaultDir, time.Now()))
-	})
+		writeJSON(w, http.StatusOK, obs.BuildDashboardSummaryCached(vaultDir, time.Now(), 15*time.Second))
+	}))
+	registerConsoleSyncRoute(mux, vaultDir, csrfToken)
 
 	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -800,26 +802,36 @@ func loadState(vaultDir, flashMsg string) DashboardState {
 }
 
 func loadStateWithObsMaxAge(vaultDir, flashMsg string, obsCacheMaxAge time.Duration) DashboardState {
+	return loadStateWithObsMaxAgeTimed(vaultDir, flashMsg, obsCacheMaxAge, nil)
+}
+
+func loadStateWithObsMaxAgeTimed(vaultDir, flashMsg string, obsCacheMaxAge time.Duration, span *metrics.Span) DashboardState {
 	pending, _ := approvals.List(vaultDir)
 	for i := range pending {
 		enrichPendingDraftPayload(vaultDir, &pending[i])
 	}
 	now := time.Now()
 	wts, _ := worktree.List(vaultDir)
+	tSurf := time.Now()
 	wsEntries := kernel.UnifiedSurfaceEntries(vaultDir, now)
+	span.MarkSince("unified_surface_ms", tSurf)
 	tasks, _ := kernel.ListTasks(vaultDir)
 	layer1Tasks := kernel.FilterLayer1Tasks(vaultDir, tasks)
 	coldCount := kernel.CountColdArchivedTasks(vaultDir)
 	sel := kernel.SelectConsoleTasks(layer1Tasks, coldCount, now)
 	turns := loadTodayJournals(vaultDir)
 	quota := trimQuotaForDashboard(kernel.LoadQuota(vaultDir))
+	tObs := time.Now()
 	var obsSum obs.DashboardSummary
 	if obsCacheMaxAge > 0 {
 		obsSum = obs.BuildDashboardSummaryCached(vaultDir, now, obsCacheMaxAge)
 	} else {
 		obsSum = obs.BuildDashboardSummary(vaultDir, now)
 	}
+	span.MarkSince("obs_ms", tObs)
+	tDoc := time.Now()
 	health := doctor.RunWithObs(vaultDir, &obsSum)
+	span.MarkSince("doctor_ms", tDoc)
 	allGoals, _ := kernel.ListGoals(vaultDir)
 	var activeGoals []kernel.Goal
 	var overdueWaits []kernel.OverdueWaitingSummary

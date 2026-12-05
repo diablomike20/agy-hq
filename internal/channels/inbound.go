@@ -15,6 +15,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/approvals"
 	"github.com/zjshen14/agy-hq/internal/events"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
 
@@ -279,6 +280,7 @@ func HandleInbound(ctx context.Context, vaultDir string, req InboundRequest, now
 			LatencyMs:          time.Since(start).Milliseconds(),
 		})
 	})
+	metrics.Observe(vaultDir, "channel.inbound", float64(time.Since(start).Microseconds())/1000.0, true, metrics.Attr("bridge", fqid))
 	InvalidateSyncMemo()
 
 	return InboundResult{

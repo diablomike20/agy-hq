@@ -843,10 +843,11 @@
             <th class="num">Cache Read (Hit %)</th>
             <th class="num">Est. Cost</th>
             <th class="num">Cache Saved</th>
+            <th class="num">Turn p50 (LLM/Tool)</th>
           </tr>
         </thead>
         <tbody id="tok-models-tbody">
-          <tr><td colspan="7" class="muted">Loading model breakdown…</td></tr>
+          <tr><td colspan="8" class="muted">Loading model breakdown…</td></tr>
         </tbody>
       </table>
     </div>
@@ -997,6 +998,56 @@
     <div class="card muted">No turns logged today yet.</div>
   {{end}}
   </div>
+
+  {{with .Observability.RuntimeMetrics}}
+  {{if gt .TotalRecords 0}}
+  <h2>
+    <span>System Telemetry &amp; Latency (24h)</span>
+    <span class="muted h2-sub">{{.TotalRecords}} samples{{if gt .CacheSamples 0}} · obs cache hit {{printf "%.1f" .CacheHitPct}}%{{end}}</span>
+  </h2>
+  <div class="card" id="ops-telemetry-card" style="margin-bottom:14px">
+    {{if .SLOs}}
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">
+      {{range .SLOs}}
+      {{if ne .Status "NO_DATA"}}
+      <span class="badge {{if eq .Status "PASS"}}badge-pass{{else}}badge-warn{{end}}" title="{{.Detail}}">{{.Label}}: {{printf "%.1f" .Observed}}{{.Unit}}</span>
+      {{end}}
+      {{end}}
+    </div>
+    {{end}}
+    {{if .KeyTimers}}
+    <div class="tok-table-wrap">
+      <table class="tok-table">
+        <thead>
+          <tr>
+            <th>Operation</th>
+            <th class="num">Count</th>
+            <th class="num">p50</th>
+            <th class="num">p95</th>
+            <th class="num">Max</th>
+            <th class="num">OK%</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .KeyTimers}}
+          <tr>
+            <td><code>{{.Name}}</code></td>
+            <td class="num">{{.Count}}</td>
+            <td class="num">{{printf "%.1f" .P50}}ms</td>
+            <td class="num">{{printf "%.1f" .P95}}ms</td>
+            <td class="num">{{printf "%.1f" .Max}}ms</td>
+            <td class="num">{{printf "%.0f" .OKRate}}%</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="muted">Harness timer samples will appear here as hooks, CLI commands, and daemon ticks run.</div>
+    {{end}}
+  </div>
+  {{end}}
+  {{end}}
 
   <h2>System Health (Doctor)</h2>
   <div id="health-grid">
@@ -1423,12 +1474,19 @@ function renderTokensTab(obs) {
   const mBody = document.getElementById('tok-models-tbody');
   if (mBody) {
     const models = wb.byModel || [];
+    const fmtLat = (ms) => {
+      if (!ms || ms <= 0) return '—';
+      return ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(1) + 's';
+    };
     if (models.length === 0) {
-      mBody.innerHTML = '<tr><td colspan="7" class="muted">No turns recorded in ' + escapeHTML(winTitle) + '.</td></tr>';
+      mBody.innerHTML = '<tr><td colspan="8" class="muted">No turns recorded in ' + escapeHTML(winTitle) + '.</td></tr>';
     } else {
       let rowsHtml = '';
       for (const m of models) {
         const tierCls = m.tier === 'deep' ? 'badge-warn' : (m.tier === 'quick' ? 'badge-pass' : 'badge-info');
+        const latCell = m.turnLatencyP50Ms > 0
+          ? fmtLat(m.turnLatencyP50Ms) + ' <span class="muted">(' + fmtLat(m.llmLatencyP50Ms) + '/' + fmtLat(m.toolLatencyP50Ms) + ')</span>'
+          : '<span class="muted">—</span>';
         rowsHtml += '<tr>' +
           '<td><code>' + escapeHTML(m.model) + '</code></td>' +
           '<td><span class="badge ' + tierCls + '">' + escapeHTML(m.tier) + '</span></td>' +
@@ -1437,6 +1495,7 @@ function renderTokensTab(obs) {
           '<td class="num">' + fmtTokens(m.cacheReadTokens) + ' <span class="muted">(' + ((m.cacheHitRatio || 0) * 100).toFixed(0) + '%)</span></td>' +
           '<td class="num">' + fmtUSD(m.estCostUsd) + '</td>' +
           '<td class="num">' + fmtUSD(m.cacheSavedUsd) + '</td>' +
+          '<td class="num">' + latCell + '</td>' +
           '</tr>';
       }
       mBody.innerHTML = rowsHtml;

@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,9 +12,9 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/doctor"
 	"github.com/zjshen14/agy-hq/internal/githooks"
-	"github.com/zjshen14/agy-hq/internal/hooks"
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/plugin"
 	"github.com/zjshen14/agy-hq/internal/rsi"
 	"github.com/zjshen14/agy-hq/internal/vault"
@@ -29,11 +27,18 @@ func main() {
 		printUsage()
 		os.Exit(1)
 	}
+	cliStart := time.Now()
 
 	rootDir, err := vault.ResolveRoot()
 	dieIfErr("hq: resolve root", err)
 	vaultDir, vaultSource, err := vault.ResolveVaultDirWithSource()
 	dieIfErr("hq: resolve vault", err)
+	defer metrics.Flush()
+	if cmdName := os.Args[1]; cmdName != "hook" && cmdName != "daemon" && cmdName != "serve" {
+		defer func(c string) {
+			metrics.Observe(vaultDir, "cli."+c, float64(time.Since(cliStart).Microseconds())/1000.0, true, metrics.Attr("cmd", c))
+		}(cmdName)
+	}
 	isPreToolHook := os.Args[1] == "hook" && len(os.Args) >= 3 && (os.Args[2] == "pre-tool" || os.Args[2] == "pre-tool-use")
 	if !isPreToolHook {
 		kernel.BackfillFrontDeskProjectID(vaultDir)
@@ -332,30 +337,7 @@ func main() {
 		if len(os.Args) < 3 {
 			fatalf("usage: hq hook <session-start|pre-tool|stop>")
 		}
-		switch os.Args[2] {
-		case "session-start":
-			dieIfErr("hq hook session-start", hooks.HandleSessionStart(os.Stdin, os.Stdout, vaultDir))
-			webui.SyncMarkdownConsoleForHook(vaultDir, 4*time.Second)
-		case "pre-tool", "pre-tool-use":
-			rawStdin, _ := io.ReadAll(os.Stdin)
-			if bytes.Contains(rawStdin, []byte("{{HQ_SYNC}}")) {
-				_, e1 := os.Stat(filepath.Join(vaultDir, "CONSOLE.md"))
-				_, e2 := os.Stat(filepath.Join(vaultDir, "living_spaces", "hq-console", "index.html"))
-				if e1 != nil || e2 != nil {
-					webui.SyncMarkdownConsoleForHook(vaultDir, 2*time.Second)
-				}
-			}
-			needsSync, err := hooks.HandlePreToolUseWithSync(bytes.NewReader(rawStdin), os.Stdout, vaultDir)
-			dieIfErr("hq hook pre-tool", err)
-			if needsSync {
-				webui.SyncMarkdownConsoleForHook(vaultDir, 4*time.Second)
-			}
-		case "stop":
-			dieIfErr("hq hook stop", hooks.HandleStop(os.Stdin, os.Stdout, vaultDir))
-			webui.SyncMarkdownConsoleForHook(vaultDir, 4*time.Second)
-		default:
-			fatalf("unknown hook subcommand: %s", os.Args[2])
-		}
+		runHookCommandTimed(vaultDir, os.Args[2])
 
 	case "propose":
 		runProposeCLI(rootDir, vaultDir, os.Args[2:])
