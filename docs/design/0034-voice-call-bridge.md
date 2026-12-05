@@ -52,7 +52,8 @@
 | **`VC-7` Paced Real-Time TX & Flush** | `LiveBridge` paces `24kHz` model audio to `TransportSession.WriteAudio` at `1.0x` real-time (`20ms` chunks, `<= 80ms` transport buffer) and invokes `TransportSession.ClearOutput()` immediately on `serverContent.interrupted`. |
 | **`VC-8` Destination & Duration Firewall** | Emergency numbers (`911`, `112`, `999`, `988`, `000`), premium/operator prefixes (`411`, `+1900*`, `+1976*`), and unconfigured country prefixes fail closed at both `propose` and `start` time; `max_duration` triggers unconditional `Hangup()`. |
 | **`VC-9` Pre-Call Mic Snapshot & Restore** | Before binding FaceTime/Phone input to `BlackHole 2ch`, `hq-macos-continuity-helper` snapshots `kAudioHardwarePropertyDefaultInputDevice` and restores the user's real Mac microphone deterministically on `takeover_mac`, `hangup`, or helper `SIGTERM`/exit. |
-| **`VC-10` Dual-Path Takeover Kill-Switch** | Whether the owner clicks `[Take Over on Mac]` (`hq call takeover`) or taps the active Continuity green call pill on their iPhone (`S1` call stays connected while `S3` `avconferenced` local audio IO drops), `CallSupervisor` closes the Gemini Live WebSocket, stops all AI capture/TTS, and restores local audio within `< 300ms`. |
+| **`VC-10` Dual-Path Takeover Kill-Switch** | Whether the owner triggers `HandoverDesktop` (`hq call takeover --via=desktop`) or `HandoverPhone` (tapping the Continuity green pill on iPhone, or answering Twilio's screened mobile `<Dial>`), `CallSupervisor` closes the Gemini Live WebSocket and hard-stops all AI capture/TTS within `< 300ms`. |
+| **`VC-11` Zero Transport Leakage Above `CallTransport`** | `CallSupervisor`, `LiveBridge`, `CallPlan`, `approvals`, CLI verbs, and `:4242` UI depend strictly on `CallTransport` / `TransportSession` (`0` `if transport == ...` branches); switching between `macos-continuity` and `twilio-media-streams` is a 1-field config swap (`default_transport` / `hq call use`). |
 
 ---
 
@@ -246,36 +247,54 @@ const (
     ReasonTransportError  DisconnectReason = "transport_error"
 )
 
+type HandoverMode string
+
+const (
+    HandoverDesktop HandoverMode = "desktop" // Mac audio/mic (Continuity) or :4242 WebAudio mic/speaker (Twilio)
+    HandoverPhone   HandoverMode = "phone"   // iPhone green-pill pickup (Continuity) or screened PSTN <Dial> (Twilio)
+)
+
+type TransportCapabilities struct {
+    ExclusiveHostAudio bool // true for macos-continuity (1 concurrent call); false for cloud PSTN (N concurrent calls)
+    SupportsDesktopTakeover bool
+    SupportsPhoneTakeover   bool
+}
+
 type TransportEvent struct {
-    At        time.Time
-    State     CallState
-    Reason    DisconnectReason
-    InboundDigit string // populated when remote party presses DTMF
-    Detail    string
-    Err       error
+    At           time.Time
+    State        CallState
+    Reason       DisconnectReason
+    HandoverVia  HandoverMode // populated on StateHumanJoined ("desktop" | "phone")
+    InboundDigit string       // populated when remote party presses DTMF
+    Detail       string
+    Err          error
 }
 
 type DialRequest struct {
-    CallID        string
-    Destination   string // validated E.164 (e.g. "+18005550199")
-    MaxDuration   time.Duration
-    MonitorAudio  bool
+    CallID       string
+    Destination  string // validated E.164 (e.g. "+18005550199")
+    MaxDuration  time.Duration
+    MonitorAudio bool
 }
 
-// CallTransport abstracts local Continuity hardware and cloud PSTN WebSocket streams.
+// CallTransport abstracts local Continuity hardware and cloud PSTN WebSocket streams behind a uniform registry.
 type CallTransport interface {
     Name() string
+    Capabilities() TransportCapabilities
     Preflight(ctx context.Context) error
     Dial(ctx context.Context, req DialRequest) (TransportSession, error)
 }
 
-// TransportSession exchanges canonical 16kHz RX / 24kHz TX mono s16le PCM frames.
+func RegisterTransport(factory func(cfg VoiceConfig) CallTransport)
+func ResolveTransport(name string, cfg VoiceConfig) (CallTransport, error)
+
+// TransportSession exchanges canonical 16kHz RX / 24kHz TX mono s16le PCM frames and lifecycle controls.
 type TransportSession interface {
-    ReadAudio(p []byte) (n int, err error)      // 16kHz, 16-bit LE, mono PCM
-    WriteAudio(pcm24k []byte) error             // 24kHz, 16-bit LE, mono PCM
-    ClearOutput() error                         // <50ms playback queue flush on barge-in
-    SetMonitorAudio(enabled bool) error         // Live "Listen In" speaker/headphone toggle
-    TakeoverLocal(ctx context.Context) error    // 1-click Mac takeover (restore real Mac mic & unmute)
+    ReadAudio(p []byte) (n int, err error)             // 16kHz, 16-bit LE, mono PCM
+    WriteAudio(pcm24k []byte) error                    // 24kHz, 16-bit LE, mono PCM
+    ClearOutput() error                                // <50ms playback queue flush on barge-in
+    SetMonitorAudio(enabled bool) error                // Live "Listen In" toggle
+    Handover(ctx context.Context, mode HandoverMode) error // Symmetric Desktop or Phone voice takeover
     SendDTMF(ctx context.Context, digits string) error
     Events() <-chan TransportEvent
     Hangup(ctx context.Context, reason DisconnectReason) error
@@ -316,6 +335,10 @@ Designed so `LiveBridge` runs **unchanged** on headless Linux or macOS without C
    - `ClearOutput()`: Sends `{"event":"clear","streamSid":"..."}` to flush Twilio's outbound jitter/playback buffer immediately on barge-in.
    - `SendDTMF(digits)`: Because bidirectional `<Connect><Stream>` rejects outbound `dtmf` WebSocket events (`Warning 31951`: only `media`, `mark`, and `clear` are accepted), `SendDTMF` synthesizes ITU-T Q.23 dual-tone PCM via `SynthesizeDTMF`, encodes to `audio/x-mulaw`, and streams `media` frames directly over the active WebSocket without interrupting `<Stream>`.
    - `stop` / `Hangup()`: Inbound `stop` emits `StateEnded(ReasonRemoteHangup)`; local `Hangup()` sends `POST .../Calls/{CallSid}.json` (`Status=completed`) and closes WSS.
+4. **Symmetric `Listen In` & Dual `Handover` Parity (`VC-11`):**
+   - `SetMonitorAudio(enabled)`: Streams the decoded canonical PCM feed to `:4242`'s loopback WebAudio listener (or local audio out) when `enabled == true`, keeping the exact same quiet-by-default + `"Listen In"` UX as `macos-continuity`.
+   - `Handover(HandoverPhone)`: Updates the active Twilio Call via `POST .../Calls/{CallSid}.json` to `<Dial>` `twilio.owner_phone_e164` with a `"Press 1 to join"` whisper screen (preventing cellular voicemail from hijacking the representative) and emits `StateHumanJoined` (`HandoverVia: HandoverPhone`) once answered.
+   - `Handover(HandoverDesktop)`: Bridges `:4242`'s browser WebAudio microphone and speaker directly onto the active Twilio `TransportSession` WebSocket while `CallSupervisor` closes the Gemini Live session (`StateHumanJoined`, `HandoverVia: HandoverDesktop`).
 
 ### 5.3 Transport 3: `loopback-mock` (Deterministic Headless CI)
 
@@ -332,6 +355,8 @@ Initialized via `hq call init` (prompting interactively on `/dev/tty` or `stdin`
 ```json
 {
   "schema_version": 1,
+  "default_transport": "macos-continuity",
+  "monitor_audio_default": false,
   "gemini": {
     "api_key": "<GEMINI_API_KEY>",
     "paid_tier_acknowledged": true,
@@ -341,13 +366,13 @@ Initialized via `hq call init` (prompting interactively on `/dev/tty` or `stdin`
   "macos_continuity": {
     "tx_device_uid": "BlackHole2ch_UID",
     "rx_mode": "process_tap",
-    "rx_device_uid": "",
-    "monitor_audio_default": false
+    "rx_device_uid": ""
   },
   "twilio": {
     "account_sid": "",
     "auth_token": "",
     "from_e164": "",
+    "owner_phone_e164": "",
     "public_wss_base_url": ""
   }
 }
@@ -478,16 +503,17 @@ Per `AGENTS.md` §4, the agent renders a mandatory markdown blockquote preview o
 
 ```sh
 hq call init                                        # Interactive TTY setup for <vault>/private/voice/config.json (0600)
+hq call use <macos-continuity|twilio-media-streams> # Swap active default CallTransport backend in 1 command
 hq call setup --transport=macos-continuity          # Compile & SHA-256 pin HQContinuityHelper.app in private/trust.json
-hq call doctor [--json]                             # Preflight BlackHole 2ch, TCC permissions, API key & Continuity readiness
+hq call doctor [--transport=...] [--json]           # Preflight active/selected CallTransport, credentials & audio readiness
 hq call propose --to="+18005550199" --callee="..." \
-  --goal="..." --disclosure="..." [--transport=macos-continuity] [--max-duration=30m] [--max-cost=1.00]
+  --goal="..." --disclosure="..." [--transport=...] [--max-duration=30m] [--max-cost=1.00]
 hq call start --plan=<id> --plan-sha256=<hex>       # Approval-gated launcher (spawns detached worker in <1s)
 hq call status [--call=<id>] [--json]               # Live state, elapsed duration, token/cost meter & live redacted transcript
-hq call listen --call=<id> --on|--off               # Toggle whether you hear the live call audio on your Mac speakers/headphones
+hq call listen --call=<id> --on|--off               # Transport-agnostic "Listen In" audio toggle
 hq call steer --call=<id> --say="..."               # Whisper a text instruction/answer for Gemini to speak on the live call
-hq call takeover --call=<id>                        # Hard-stop AI capture/TTS & switch live voice audio to human
-hq call hangup --call=<id>                          # Immediate deterministic termination (AX End / Twilio completed)
+hq call takeover --call=<id> [--via=desktop|phone]  # Hard-stop AI capture/TTS & hand live voice to Desktop or Phone
+hq call hangup --call=<id>                          # Immediate deterministic termination across any CallTransport
 ```
 
 ---
