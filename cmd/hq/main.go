@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zjshen14/agy-hq/internal/approvals"
-	"github.com/zjshen14/agy-hq/internal/channels"
 	"github.com/zjshen14/agy-hq/internal/doctor"
 	"github.com/zjshen14/agy-hq/internal/githooks"
 	"github.com/zjshen14/agy-hq/internal/hooks"
@@ -24,7 +22,6 @@ import (
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/version"
 	"github.com/zjshen14/agy-hq/internal/webui"
-	"github.com/zjshen14/agy-hq/internal/worktree"
 )
 
 func main() {
@@ -329,36 +326,7 @@ func main() {
 		}
 
 	case "status":
-		denyIfCallerTainted(vaultDir, "status")
-		fs := flag.NewFlagSet("status", flag.ExitOnError)
-		quiet := fs.Bool("quiet", false, "Suppress normal status output")
-		_ = fs.Parse(os.Args[2:])
-		_ = webui.SyncMarkdownConsole(vaultDir)
-		pending, _ := approvals.List(vaultDir)
-		wts, _ := worktree.List(vaultDir)
-		bridges, _ := channels.ListBridgeSummaries(vaultDir)
-		if !*quiet {
-			fmt.Printf("Vault:            %s\n", vaultDir)
-			fmt.Printf("Pending Actions:  %d\n", len(pending))
-			fmt.Printf("Active Worktrees: %d\n", len(wts))
-			fmt.Printf("Monitor Health:   %s\n", kernel.BuildMonitorHealthSummary(vaultDir, time.Now()).FormatLine(time.Now()))
-			if wsSummary, ok := kernel.SummarizeWorkspaces(vaultDir, len(wts)); ok {
-				fmt.Println(wsSummary.StatusLine())
-			}
-			if len(bridges) > 0 {
-				fmt.Printf("Channel Bridges:  %d\n", len(bridges))
-				for _, b := range bridges {
-					dest := b.DestSHA256Short
-					if dest == "" {
-						dest = "-"
-					}
-					fmt.Printf("  - [%s] enabled=%v health=%s dest=%s queued=%d\n", b.BridgeID, b.Enabled, b.HealthStatus, dest, b.QueuedCount)
-				}
-			}
-			for _, p := range pending {
-				fmt.Printf("  - [%s] %s (%s) sha256:%s\n", p.ID, p.Summary, p.ActionType, shortPrefix(p.SHA256, 12))
-			}
-		}
+		runStatusCLI(vaultDir, os.Args[2:])
 
 	case "hook":
 		if len(os.Args) < 3 {
@@ -535,7 +503,7 @@ Commands:
   upgrade [--no-pull]                 Pull latest agy-hq commits, rebuild hq, sync plugin & migrate Vault
   migrate [--quiet]                   Run non-destructive Vault schema & template migrations
   doctor [--json]                     Check Antigravity sandbox, CLI, plugin sync, and Vault health
-  status [--quiet]                    Show pending approvals and active worktrees
+  status [--quiet] [--json]           Show pending approvals and active worktrees
   tasks [--active|--all|--archive|--kind=|--scope=|--search=]  Query tiered Task Board & cold archive
   tasks <stats|compact|sync-sidebar|pin|unpin>  Task Board telemetry, compaction, sidebar archive sync, and pinning
   goals <list|add|milestone|check-off|wait-on|mark-replied|due|complete|watch|update-leg>  Stateful multi-day goals, counterparty SLAs & live watches

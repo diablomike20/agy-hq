@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/approvals"
 	"github.com/zjshen14/agy-hq/internal/channels"
 	"github.com/zjshen14/agy-hq/internal/ci"
 	"github.com/zjshen14/agy-hq/internal/delegates"
@@ -29,6 +30,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/timers"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/webui"
+	"github.com/zjshen14/agy-hq/internal/worktree"
 )
 
 func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
@@ -1073,5 +1075,102 @@ func runPluginCLI(rootDir, vaultDir string, args []string) {
 	default:
 		fmt.Fprintf(os.Stderr, "unknown plugin subcommand: %s (expected install, uninstall, status, validate)\n", sub)
 		os.Exit(1)
+	}
+}
+
+type statusApproval struct {
+	ID           string `json:"id"`
+	ActionType   string `json:"actionType"`
+	Summary      string `json:"summary"`
+	Status       string `json:"status"`
+	RiskTier     string `json:"riskTier"`
+	CreatedAt    string `json:"createdAt"`
+	ExpiresAt    string `json:"expiresAt"`
+	SHA256Prefix string `json:"sha256Prefix"`
+}
+
+type statusReport struct {
+	VaultDir         string                      `json:"vaultDir"`
+	PendingCount     int                         `json:"pendingCount"`
+	ActiveWorktrees  int                         `json:"activeWorktrees"`
+	Worktrees        []string                    `json:"worktrees"`
+	MonitorHealth    kernel.MonitorHealthSummary `json:"monitorHealth"`
+	WorkspaceSummary *kernel.WorkspaceSummary    `json:"workspaceSummary,omitempty"`
+	ChannelBridges   []channels.BridgeSummary    `json:"channelBridges"`
+	PendingApprovals []statusApproval            `json:"pendingApprovals"`
+}
+
+func runStatusCLI(vaultDir string, args []string) {
+	denyIfCallerTainted(vaultDir, "status")
+	fs, asJSON := newJSONFlagSet("status")
+	quiet := fs.Bool("quiet", false, "Suppress normal status output")
+	_ = fs.Parse(args)
+	_ = webui.SyncMarkdownConsole(vaultDir)
+	pending, _ := approvals.List(vaultDir)
+	wts, _ := worktree.List(vaultDir)
+	bridges, _ := channels.ListBridgeSummaries(vaultDir)
+	now := time.Now()
+	monitorHealth := kernel.BuildMonitorHealthSummary(vaultDir, now)
+	wsSummary, hasWS := kernel.SummarizeWorkspaces(vaultDir, len(wts))
+	if bridges == nil {
+		bridges = []channels.BridgeSummary{}
+	}
+	if *asJSON {
+		worktreeSlugs := make([]string, 0, len(wts))
+		for _, wt := range wts {
+			worktreeSlugs = append(worktreeSlugs, filepath.Base(wt))
+		}
+		projectedApprovals := make([]statusApproval, 0, len(pending))
+		for _, p := range pending {
+			projectedApprovals = append(projectedApprovals, statusApproval{
+				ID:           p.ID,
+				ActionType:   p.ActionType,
+				Summary:      p.Summary,
+				Status:       p.Status,
+				RiskTier:     p.RiskTier,
+				CreatedAt:    p.CreatedAt,
+				ExpiresAt:    p.ExpiresAt,
+				SHA256Prefix: shortPrefix(p.SHA256, 12),
+			})
+		}
+		for i := range monitorHealth.Connectors {
+			monitorHealth.Connectors[i].LastError = ""
+		}
+		report := statusReport{
+			VaultDir:         vaultDir,
+			PendingCount:     len(pending),
+			ActiveWorktrees:  len(wts),
+			Worktrees:        worktreeSlugs,
+			MonitorHealth:    monitorHealth,
+			ChannelBridges:   bridges,
+			PendingApprovals: projectedApprovals,
+		}
+		if hasWS {
+			report.WorkspaceSummary = &wsSummary
+		}
+		printJSON(report)
+		return
+	}
+	if !*quiet {
+		fmt.Printf("Vault:            %s\n", vaultDir)
+		fmt.Printf("Pending Actions:  %d\n", len(pending))
+		fmt.Printf("Active Worktrees: %d\n", len(wts))
+		fmt.Printf("Monitor Health:   %s\n", monitorHealth.FormatLine(now))
+		if hasWS {
+			fmt.Println(wsSummary.StatusLine())
+		}
+		if len(bridges) > 0 {
+			fmt.Printf("Channel Bridges:  %d\n", len(bridges))
+			for _, b := range bridges {
+				dest := b.DestSHA256Short
+				if dest == "" {
+					dest = "-"
+				}
+				fmt.Printf("  - [%s] enabled=%v health=%s dest=%s queued=%d\n", b.BridgeID, b.Enabled, b.HealthStatus, dest, b.QueuedCount)
+			}
+		}
+		for _, p := range pending {
+			fmt.Printf("  - [%s] %s (%s) sha256:%s\n", p.ID, p.Summary, p.ActionType, shortPrefix(p.SHA256, 12))
+		}
 	}
 }

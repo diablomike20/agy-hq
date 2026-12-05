@@ -3,15 +3,20 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/approvals"
+	"github.com/zjshen14/agy-hq/internal/connector"
 	"github.com/zjshen14/agy-hq/internal/events"
+	"github.com/zjshen14/agy-hq/internal/taint"
 )
 
 func TestResolveBodyInput(t *testing.T) {
@@ -231,5 +236,227 @@ func TestPreToolHookConcurrencyAndWatchPruneCLI(t *testing.T) {
 		if elapsed := time.Since(tStart); elapsed > 5*time.Second {
 			t.Fatalf("%s hook pre-tool exceeded 5s budget: took %s", tc.name, elapsed)
 		}
+	}
+}
+
+func TestStatusCLIJSONAndQuiet(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "hq-status-test-bin")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build cmd/hq failed: %v (%s)", err, string(out))
+	}
+
+	wsRoot := t.TempDir()
+	vaultDir := filepath.Join(wsRoot, "local")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "memory"), 0o755); err != nil {
+		t.Fatalf("mkdir memory: %v", err)
+	}
+
+	baseEnv := make([]string, 0, len(os.Environ())+11)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HQ_") || strings.HasPrefix(kv, "ANTIGRAVITY_") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+	baseEnv = append(baseEnv,
+		"HQ_VAULT_DIR="+vaultDir,
+		"HQ_ROOT_DIR="+wsRoot,
+		"HQ_DISABLE_LS=1",
+		"HQ_BRAIN_DIR="+filepath.Join(wsRoot, "brain"),
+		"HQ_HOME_DIR="+wsRoot,
+		"HQ_GEMINI_DIR="+filepath.Join(wsRoot, ".gemini"),
+		"HQ_CONFIG_DIR="+filepath.Join(wsRoot, ".config"),
+		"HQ_APP_DATA_DIR="+filepath.Join(wsRoot, ".appdata"),
+		"ANTIGRAVITY_CONVERSATION_ID=",
+		"ANTIGRAVITY_LS_ADDRESS=",
+		"ANTIGRAVITY_CSRF_TOKEN=",
+	)
+
+	runStatus := func(extraEnv []string, args ...string) (string, string, int) {
+		cmd := exec.Command(binPath, args...)
+		cmd.Dir = wsRoot
+		cmd.Env = append(append([]string{}, baseEnv...), extraEnv...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		exitCode := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				t.Fatalf("exec %v unexpected error: %v", args, err)
+			}
+		}
+		return stdout.String(), stderr.String(), exitCode
+	}
+
+	// a. Empty Vault with `hq status --json`
+	stdout, stderr, code := runStatus(nil, "status", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("empty status --json failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("decode raw status --json: %v\n%s", err, stdout)
+	}
+	for _, key := range []string{"vaultDir", "pendingCount", "activeWorktrees", "worktrees", "monitorHealth", "channelBridges", "pendingApprovals"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("missing required JSON key %q in output:\n%s", key, stdout)
+		}
+	}
+	if _, ok := raw["workspaceSummary"]; ok {
+		t.Fatalf("expected workspaceSummary to be omitted when ledger is empty, got:\n%s", stdout)
+	}
+	for _, arrKey := range []string{"worktrees", "channelBridges", "pendingApprovals"} {
+		if got := string(bytes.TrimSpace(raw[arrKey])); got != "[]" {
+			t.Fatalf("expected empty array %q == [], got %s", arrKey, got)
+		}
+	}
+	var emptyRep statusReport
+	if err := json.Unmarshal([]byte(stdout), &emptyRep); err != nil {
+		t.Fatalf("unmarshal empty statusReport: %v\n%s", err, stdout)
+	}
+	if emptyRep.VaultDir != vaultDir || emptyRep.PendingCount != 0 || emptyRep.ActiveWorktrees != 0 || emptyRep.MonitorHealth.DaemonAlive {
+		t.Fatalf("unexpected empty statusReport: %+v", emptyRep)
+	}
+
+	// b. Populated Vault (1 pending approval + 1 worktree + connector error) with `hq status --json`
+	wtDir := filepath.Join(vaultDir, "worktrees", "issue-38-demo")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatalf("mkdir worktree: %v", err)
+	}
+	const (
+		secretCommand      = "gh release create v1.2.3 --notes dummy-notes"
+		secretArgv0        = "gh-dummy-cli"
+		secretTargetAcc    = "user@example.com"
+		secretDraftPayload = "synthetic draft payload body"
+		secretConnectorErr = "synthetic connector error detail"
+	)
+	prop, err := approvals.CreateWithOptions(vaultDir, approvals.CreateOptions{
+		ActionType:    "release_publish",
+		Summary:       "Publish v1.2.3 release",
+		Command:       secretCommand,
+		CommandArgv:   []string{secretArgv0, "release", "create"},
+		TargetAccount: secretTargetAcc,
+		Metadata: map[string]string{
+			"draftPayload": secretDraftPayload,
+		},
+	})
+	if err != nil {
+		t.Fatalf("approvals.CreateWithOptions: %v", err)
+	}
+	gmailDir := filepath.Join(vaultDir, "memory", "gmail")
+	if err := os.MkdirAll(gmailDir, 0o755); err != nil {
+		t.Fatalf("mkdir gmail watermark dir: %v", err)
+	}
+	wmBytes, err := json.Marshal(connector.AccountWatermark{
+		Account:             "default",
+		LastCheckedAt:       "2026-12-03T10:00:00Z",
+		LastError:           secretConnectorErr,
+		LastErrorAt:         "2026-12-03T10:05:00Z",
+		ConsecutiveFailures: 2,
+	})
+	if err != nil {
+		t.Fatalf("marshal AccountWatermark: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gmailDir, "state-default.json"), wmBytes, 0o600); err != nil {
+		t.Fatalf("write gmail watermark: %v", err)
+	}
+
+	stdout, stderr, code = runStatus(nil, "status", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("populated status --json failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	var popRep statusReport
+	if err := json.Unmarshal([]byte(stdout), &popRep); err != nil {
+		t.Fatalf("unmarshal populated statusReport: %v\n%s", err, stdout)
+	}
+	if popRep.PendingCount != 1 || popRep.ActiveWorktrees != 1 {
+		t.Fatalf("expected pendingCount=1 activeWorktrees=1, got %+v", popRep)
+	}
+	if len(popRep.Worktrees) != 1 || popRep.Worktrees[0] != "issue-38-demo" ||
+		strings.ContainsAny(popRep.Worktrees[0], `/\`) || strings.Contains(popRep.Worktrees[0], vaultDir) {
+		t.Fatalf("expected worktrees=[%q] without path separators or vaultDir, got %+v", "issue-38-demo", popRep.Worktrees)
+	}
+	wantPrefix := shortPrefix(prop.SHA256, 12)
+	if len(popRep.PendingApprovals) != 1 {
+		t.Fatalf("expected 1 pendingApproval, got %+v", popRep.PendingApprovals)
+	}
+	gotApp := popRep.PendingApprovals[0]
+	if gotApp.ID != prop.ID || gotApp.ActionType != "release_publish" || gotApp.Summary != "Publish v1.2.3 release" ||
+		gotApp.Status != prop.Status || gotApp.RiskTier != prop.RiskTier ||
+		gotApp.CreatedAt != prop.CreatedAt || gotApp.ExpiresAt != prop.ExpiresAt || gotApp.SHA256Prefix != wantPrefix {
+		t.Fatalf("unexpected projected statusApproval: got %+v, want ID=%s Status=%s RiskTier=%s CreatedAt=%s ExpiresAt=%s SHA256Prefix=%s",
+			gotApp, prop.ID, prop.Status, prop.RiskTier, prop.CreatedAt, prop.ExpiresAt, wantPrefix)
+	}
+	var popRaw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &popRaw); err != nil {
+		t.Fatalf("decode populated raw status --json: %v\n%s", err, stdout)
+	}
+	var rawApprovals []map[string]json.RawMessage
+	if err := json.Unmarshal(popRaw["pendingApprovals"], &rawApprovals); err != nil || len(rawApprovals) != 1 {
+		t.Fatalf("decode raw pendingApprovals: err=%v raw=%s", err, string(popRaw["pendingApprovals"]))
+	}
+	for _, k := range []string{"id", "actionType", "summary", "status", "riskTier", "createdAt", "expiresAt", "sha256Prefix"} {
+		if _, ok := rawApprovals[0][k]; !ok {
+			t.Fatalf("pendingApprovals[0] missing expected key %q in %s", k, string(popRaw["pendingApprovals"]))
+		}
+	}
+	for _, forbiddenKey := range []string{"metadata", "draftPayload", "targetAccount", "command", "commandArgv", "sha256"} {
+		if _, ok := rawApprovals[0][forbiddenKey]; ok {
+			t.Fatalf("pendingApprovals[0] leaked forbidden key %q in %s", forbiddenKey, string(popRaw["pendingApprovals"]))
+		}
+	}
+	for _, leaked := range []string{`"metadata":`, `"draftPayload":`, `"targetAccount":`, `"command":`, `"commandArgv":`, secretDraftPayload, secretTargetAcc, secretCommand, secretArgv0} {
+		if strings.Contains(stdout, leaked) {
+			t.Fatalf("status --json leaked %q in raw output:\n%s", leaked, stdout)
+		}
+	}
+	if len(popRep.MonitorHealth.Connectors) != 1 || popRep.MonitorHealth.Connectors[0].Connector != "gmail" || popRep.MonitorHealth.Connectors[0].LastError != "" {
+		t.Fatalf("expected 1 sanitized gmail connector health item with empty LastError, got %+v", popRep.MonitorHealth.Connectors)
+	}
+	if strings.Contains(stdout, `"lastError"`) || strings.Contains(stdout, secretConnectorErr) {
+		t.Fatalf("status --json leaked connector lastError in raw output:\n%s", stdout)
+	}
+
+	// c. `hq status -quiet` (empty stdout), `hq status` default text, and `--quiet --json`
+	stdout, stderr, code = runStatus(nil, "status", "-quiet")
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("status -quiet: code=%d stdout=%q stderr=%q (want code=0 and empty stdout/stderr)", code, stdout, stderr)
+	}
+
+	stdout, stderr, code = runStatus(nil, "status")
+	if code != 0 || stderr != "" {
+		t.Fatalf("default status failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	for _, want := range []string{"Vault:", vaultDir, "Pending Actions:  1", "Active Worktrees: 1", "Monitor Health:", prop.ID} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("default status stdout missing %q:\n%s", want, stdout)
+		}
+	}
+
+	stdout, stderr, code = runStatus(nil, "status", "--quiet", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("status --quiet --json failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	var quietJSONRep statusReport
+	if err := json.Unmarshal([]byte(stdout), &quietJSONRep); err != nil || quietJSONRep.PendingCount != 1 {
+		t.Fatalf("status --quiet --json expected valid JSON with pendingCount=1: err=%v out=%q", err, stdout)
+	}
+
+	// d. Tainted caller with `hq status --json` must be denied with empty stdout
+	const taintedConv = "conv-status-tainted-1"
+	if err := taint.MarkSession(vaultDir, taintedConv, "gmail:read-quarantined"); err != nil {
+		t.Fatalf("taint.MarkSession: %v", err)
+	}
+	stdout, stderr, code = runStatus([]string{"ANTIGRAVITY_CONVERSATION_ID=" + taintedConv}, "status", "--json")
+	if code == 0 || stdout != "" || !strings.Contains(stderr, "quarantined") {
+		t.Fatalf("tainted status --json: code=%d stdout=%q stderr=%q (want non-zero exit, empty stdout, quarantined stderr)", code, stdout, stderr)
 	}
 }
