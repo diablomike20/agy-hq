@@ -213,6 +213,10 @@ func ReadRecords(vaultDir string, since, now time.Time) []Record {
 	hasSince := !since.IsZero()
 	cleanV := filepath.Clean(vaultDir)
 
+	// Flush any pending in-process records for this vault before reading disk so concurrent
+	// background daemon flushes cannot drop records across the disk-to-pending handoff gap.
+	FlushVault(cleanV)
+
 	var out []Record
 	dir := MetricsDir(cleanV)
 	entries, err := os.ReadDir(dir)

@@ -25,6 +25,7 @@ type vaultBuffer struct {
 
 var (
 	sinkMu        sync.Mutex
+	flushMu       sync.Mutex
 	pendingByV    = make(map[string]*vaultBuffer)
 	daemonStopChs = make(map[string]chan struct{})
 )
@@ -57,13 +58,18 @@ func emitRecord(vaultDir string, rec Record) {
 	sinkMu.Unlock()
 
 	if len(toFlush) > 0 {
+		flushMu.Lock()
 		writeRecordsAppend(cleanV, toFlush)
+		flushMu.Unlock()
 	}
 }
 
 // Flush drains all buffered metric records across all vaults with a single atomic O_APPEND
 // write per vault. Call via `defer metrics.Flush()` in CLI/hook entrypoints.
 func Flush() {
+	flushMu.Lock()
+	defer flushMu.Unlock()
+
 	sinkMu.Lock()
 	if len(pendingByV) == 0 {
 		sinkMu.Unlock()
@@ -89,6 +95,9 @@ func FlushVault(vaultDir string) {
 		return
 	}
 	cleanV := filepath.Clean(vaultDir)
+	flushMu.Lock()
+	defer flushMu.Unlock()
+
 	sinkMu.Lock()
 	var recs []Record
 	if buf := pendingByV[cleanV]; buf != nil && len(buf.pending) > 0 {
