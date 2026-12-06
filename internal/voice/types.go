@@ -67,7 +67,7 @@ const (
 	DefaultMaxCostUSD      = 1.00 // $1.00
 	DefaultProposalWindow  = 30 * time.Minute
 	DefaultTransportName   = "macos-continuity"
-	DefaultAssistantVoice  = "Puck"
+	DefaultAssistantVoice  = "Aoede"
 	DefaultTwilioBindAddr  = "127.0.0.1:4243"
 )
 
@@ -809,13 +809,14 @@ func ValidateCallPlan(plan CallPlan, now time.Time) error {
 }
 
 // MandatoryOpeningDisclosure builds the kernel-prepended, non-editable opening disclosure (VC-8 & VC-11).
+// Phrased warmly and concisely so callees don't mistake the assistant for a spam robocall.
 func MandatoryOpeningDisclosure(plan CallPlan) string {
 	owner := strings.TrimSpace(plan.OwnerDisplayName)
 	if owner == "" {
 		owner = "the account owner"
 	}
 	if plan.VoiceMode == VoiceModeMyVoice {
-		return fmt.Sprintf("Hello, this is %s's automated AI assistant speaking in %s's authorized voice, and this call is transcribed live to assist them.", owner, owner)
+		return fmt.Sprintf("Hi there! I'm %s's AI assistant calling in their authorized voice on a transcribed line.", owner)
 	}
-	return fmt.Sprintf("Hello, this is %s's automated AI assistant calling on their behalf, and this call is transcribed live to assist them.", owner)
+	return fmt.Sprintf("Hi there! I'm %s's AI assistant calling on a transcribed line.", owner)
 }

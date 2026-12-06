@@ -115,10 +115,10 @@ func newContinuitySession(conn net.Conn, sockPath string, req DialRequest) (*con
 		rxR:      rxR,
 		rxW:      rxW,
 		events:   make(chan TransportEvent, 32),
-		credits:  make(chan struct{}, 8),
+		credits:  make(chan struct{}, 16),
 	}
-	// Seed 4 initial 20ms credits (80ms jitter window) before IOProc credits arrive.
-	for i := 0; i < 4; i++ {
+	// Seed 8 initial 20ms credits (160ms burst window) to fill the 100ms jitter pre-buffer immediately.
+	for i := 0; i < 8; i++ {
 		s.credits <- struct{}{}
 	}
 	go s.readLoop()

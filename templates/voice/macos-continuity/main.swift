@@ -176,7 +176,9 @@ final class EpochAudioRing {
     private let lock = NSLock()
     private var activeEpoch: UInt32 = 0
     private var samples: [Int16] = []
-    private let maxSamples = 24000 / 4 // 250ms ceiling
+    private let maxSamples = 24000 // 1.0s smooth burst ceiling
+    private let prebufferSamples = 2400 // 100ms playout jitter pre-buffer prevents choppy/robotic gaps
+    private var playing = false
     private var fracPos: Double = 0.0
     private var consumedSinceCredit: Int = 0
 
@@ -188,6 +190,7 @@ final class EpochAudioRing {
             activeEpoch = epoch
             samples.removeAll(keepingCapacity: true)
             fracPos = 0.0
+            playing = false
         }
         let count = pcmBytes.count / 2
         pcmBytes.withUnsafeBytes { raw in
@@ -207,11 +210,12 @@ final class EpochAudioRing {
         activeEpoch = max(activeEpoch, newEpoch)
         samples.removeAll(keepingCapacity: true)
         fracPos = 0.0
+        playing = false
         lock.unlock()
     }
 
-    // Pulls `outFrames` mono Float32 samples resampled from 24kHz -> `outRate` Hz.
-    // Returns (monoSamples, creditsToGrant).
+    // Pulls `outFrames` mono Float32 samples resampled from 24kHz -> `outRate` Hz
+    // with 100ms jitter pre-buffering and Catmull-Rom cubic interpolation for natural speech.
     func pullResampled(outFrames: Int, outRate: Double) -> ([Float], Int) {
         lock.lock()
         defer { lock.unlock() }
@@ -219,25 +223,44 @@ final class EpochAudioRing {
         let step = 24000.0 / max(outRate, 8000.0)
         let expectedSrc = Int(Double(outFrames) * step)
 
-        if samples.count >= 2 {
-            var pos = fracPos
-            var i = 0
-            while i < outFrames {
-                let idx = Int(pos)
-                if idx + 1 >= samples.count { break }
-                let frac = Float(pos - Double(idx))
-                let s0 = Float(samples[idx]) / 32768.0
-                let s1 = Float(samples[idx + 1]) / 32768.0
-                out[i] = s0 + (s1 - s0) * frac
-                pos += step
-                i += 1
-            }
-            let drop = min(Int(pos), samples.count)
-            if drop > 0 {
-                samples.removeFirst(drop)
-                fracPos = pos - Double(drop)
+        if !playing && samples.count >= prebufferSamples {
+            playing = true
+        }
+        if playing {
+            if samples.count < 4 {
+                playing = false
             } else {
-                fracPos = pos
+                var pos = fracPos
+                var i = 0
+                while i < outFrames {
+                    let idx = Int(pos)
+                    if idx + 2 >= samples.count {
+                        playing = false
+                        break
+                    }
+                    let t = Float(pos - Double(idx))
+                    let p0 = Float(samples[max(0, idx - 1)]) / 32768.0
+                    let p1 = Float(samples[idx]) / 32768.0
+                    let p2 = Float(samples[idx + 1]) / 32768.0
+                    let p3 = Float(samples[min(samples.count - 1, idx + 2)]) / 32768.0
+                    // Catmull-Rom cubic interpolation avoids linear-interpolation aliasing artifacts.
+                    let t2 = t * t
+                    let t3 = t2 * t
+                    let v = 0.5 * ((2.0 * p1) +
+                        (-p0 + p2) * t +
+                        (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                        (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+                    out[i] = max(-1.0, min(1.0, v))
+                    pos += step
+                    i += 1
+                }
+                let drop = min(Int(pos), samples.count)
+                if drop > 0 {
+                    samples.removeFirst(drop)
+                    fracPos = pos - Double(drop)
+                } else {
+                    fracPos = pos
+                }
             }
         }
 
@@ -815,21 +838,37 @@ final class ContinuityController {
         }
     }
 
+    private var dialStartedAt: Date = Date()
+
     private func startTelephonyLogObserver() {
+        self.dialStartedAt = Date()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        p.arguments = ["stream", "--style", "ndjson", "--predicate", "subsystem == \"com.apple.TelephonyUtilities\""]
+        p.arguments = [
+            "stream", "--style", "compact",
+            "--predicate", "subsystem == \"com.apple.calls.callservicesd\" OR subsystem == \"com.apple.TelephonyUtilities\""
+        ]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let data = fh.availableData
             guard let self = self, !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            if text.contains("Sending") || text.contains("Ringing") {
+            let lower = text.lowercased()
+            if lower.contains("sending") || lower.contains("ringing") || lower.contains("dialing") {
                 self.sock.sendJSON(["event": "state", "state": "ringing"])
-            } else if text.contains("Active") && text.contains("TUCall") {
+            }
+            if lower.contains("active") && (lower.contains("tucall") || lower.contains("callstate") || lower.contains("connected")) {
                 self.sock.sendJSON(["event": "state", "state": "connected"])
-            } else if text.contains("Disconnected") && text.contains("TUCall") {
+            }
+            // macOS 26 callservicesd emits "All calls ended", "Disconnecting all calls",
+            // "Session ... ended with reason", and "Transaction count is now 0".
+            if Date().timeIntervalSince(self.dialStartedAt) >= 3.0 &&
+                (lower.contains("all calls ended") ||
+                 lower.contains("disconnecting all calls") ||
+                 lower.contains("transaction count is now 0") ||
+                 lower.contains("session ended with reason") ||
+                 (lower.contains("disconnected") && lower.contains("tucall"))) {
                 if !self.humanJoined {
                     self.shutdown(reason: "remote_hangup")
                 }
