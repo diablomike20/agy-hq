@@ -281,10 +281,35 @@ func (s *continuitySession) SendDTMF(ctx context.Context, digits string) error {
 	if err != nil {
 		return err
 	}
-	return s.sendControl(map[string]interface{}{
+	if err := s.sendControl(map[string]interface{}{
 		"op":     "send_dtmf",
 		"digits": valid,
-	})
+	}); err != nil {
+		return err
+	}
+	// Hold through the synthesized DTMF playout window so CallSupervisor keeps
+	// dtmfActive=true and IVR barge-in cannot clear the tone mid-beep (VC-7).
+	wait := dtmfPlayoutDuration(valid)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func dtmfPlayoutDuration(validDigits string) time.Duration {
+	d := 150 * time.Millisecond // 50ms lead-in + 100ms jitter/drain guard
+	for i := 0; i < len(validDigits); i++ {
+		if validDigits[i] == 'w' {
+			d += 500 * time.Millisecond
+		} else {
+			d += 300 * time.Millisecond // 180ms tone + 120ms inter-digit gap
+		}
+	}
+	return d
 }
 
 func (s *continuitySession) Events() <-chan TransportEvent { return s.events }

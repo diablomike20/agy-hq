@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMuLawRoundTrip(t *testing.T) {
@@ -104,5 +105,22 @@ func TestScrubTranscriptSpokenAndNumericPII(t *testing.T) {
 	}
 	if !strings.Contains(out, "800-555-0199") {
 		t.Fatalf("expected approved target phone preserved, got %q", out)
+	}
+}
+
+func TestDTMFPlayoutDurationAndIVRInstruction(t *testing.T) {
+	if got := dtmfPlayoutDuration("1"); got != 450*time.Millisecond {
+		t.Fatalf("expected 450ms for single digit, got %v", got)
+	}
+	if got := dtmfPlayoutDuration("1w2#"); got != 1550*time.Millisecond {
+		t.Fatalf("expected 1550ms for 1w2#, got %v", got)
+	}
+	prompt := BuildSystemInstruction(CallPlan{
+		CalleeName:      "Acme Fence",
+		DestinationE164: "+14085550100",
+		Goal:            "Ask for estimate",
+	})
+	if !strings.Contains(prompt, "AUTOMATED MENUS / IVR") || !strings.Contains(prompt, "send_dtmf") {
+		t.Fatalf("expected explicit IVR send_dtmf instruction, got: %s", prompt)
 	}
 }

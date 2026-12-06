@@ -738,7 +738,17 @@ final class ContinuityController {
             sock.sendJSON(["event": "monitor_updated", "enabled": monitorAudio])
         case "send_dtmf":
             let digits = msg["digits"] as? String ?? ""
-            pressAXKeypadDigits(digits)
+            sendQueue.async { [weak self] in
+                guard let self = self, !self.stopped, !self.humanJoined else { return }
+                let usedAX = self.pressAXKeypadDigits(digits)
+                if !usedAX {
+                    let pcm = synthesizeDTMF24k(digits)
+                    if !pcm.isEmpty {
+                        self.txRing.push(epoch: epoch, pcmBytes: pcm)
+                    }
+                }
+                self.sock.sendJSON(["event": "dtmf_sent", "digits": digits, "method": usedAX ? "ax" : "inband"])
+            }
         case "handover":
             let mode = msg["mode"] as? String ?? "desktop"
             humanJoined = true
@@ -904,20 +914,64 @@ final class ContinuityController {
         }
     }
 
-    private func pressAXKeypadDigits(_ digits: String) {
-        guard AXIsProcessTrusted() else { return }
+    @discardableResult
+    private func pressAXKeypadDigits(_ digits: String) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let cleanDigits = digits.filter { $0 != "w" && $0 != "W" }
+        guard !cleanDigits.isEmpty else { return true }
         for app in NSWorkspace.shared.runningApplications {
             guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            // Expand the Keypad panel if it is currently collapsed.
+            if clickAXButton(root: axApp, title: "Keypad") {
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            var pressedCount = 0
             for ch in digits {
-                if ch == "w" {
+                if ch == "w" || ch == "W" {
                     Thread.sleep(forTimeInterval: 0.5)
                     continue
                 }
-                _ = clickAXButton(root: axApp, title: String(ch))
-                Thread.sleep(forTimeInterval: 0.15)
+                if clickAXKeypadDigit(root: axApp, digit: String(ch)) {
+                    pressedCount += 1
+                    Thread.sleep(forTimeInterval: 0.18)
+                }
+            }
+            if pressedCount == cleanDigits.count {
+                return true
             }
         }
+        return false
+    }
+
+    @discardableResult
+    private func clickAXKeypadDigit(root: AXUIElement, digit: String) -> Bool {
+        var childrenObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenObj) == .success,
+              let children = childrenObj as? [AXUIElement] else { return false }
+        for child in children {
+            var roleObj: CFTypeRef?
+            var titleObj: CFTypeRef?
+            var descObj: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleObj)
+            _ = AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleObj)
+            _ = AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descObj)
+            if (roleObj as? String) == kAXButtonRole as String {
+                let t = ((titleObj as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let d = ((descObj as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if t == digit || d == digit ||
+                    t.hasPrefix(digit + " ") || d.hasPrefix(digit + " ") ||
+                    t.hasPrefix(digit + "\n") || d.hasPrefix(digit + "\n") ||
+                    d.hasPrefix(digit + ",") {
+                    _ = AXUIElementPerformAction(child, kAXPressAction as CFString)
+                    return true
+                }
+            }
+            if clickAXKeypadDigit(root: child, digit: digit) {
+                return true
+            }
+        }
+        return false
     }
 
     @discardableResult
@@ -991,6 +1045,67 @@ final class ContinuityController {
     }
 }
 
+// MARK: - In-Band ITU-T Q.23 DTMF Synthesizer (24kHz s16le mono)
+
+func dtmfFrequencies(for ch: Character) -> (Double, Double)? {
+    let rowFreqs: [Double] = [697.0, 770.0, 852.0, 941.0]
+    let colFreqs: [Double] = [1209.0, 1336.0, 1477.0, 1633.0]
+    let grid: [[Character]] = [
+        ["1", "2", "3", "A"],
+        ["4", "5", "6", "B"],
+        ["7", "8", "9", "C"],
+        ["*", "0", "#", "D"]
+    ]
+    let upper = Character(String(ch).uppercased())
+    for r in 0..<4 {
+        for c in 0..<4 {
+            if grid[r][c] == upper {
+                return (rowFreqs[r], colFreqs[c])
+            }
+        }
+    }
+    return nil
+}
+
+// Synthesizes crisp ITU-T Q.23 dual-tone DTMF @ 24kHz s16le mono (50ms lead-in +
+// 180ms tone with 5ms cosine ramp + 120ms inter-digit silence; 500ms for 'w').
+// Total per digit (350ms = 8400 samples) safely clears EpochAudioRing's 100ms pre-buffer.
+func synthesizeDTMF24k(_ digits: String) -> Data {
+    let sampleRate = 24000.0
+    let leadSamples = 1200   // 50ms
+    let toneSamples = 4320   // 180ms (rock-solid across AMR-WB / VoLTE / PSTN IVRs)
+    let gapSamples = 2880    // 120ms
+    let pauseSamples = 12000 // 500ms
+    let rampSamples = 120    // 5ms cosine ramp
+
+    var out = Data(count: leadSamples * 2)
+    for ch in digits {
+        if ch == "w" || ch == "W" || ch == "," {
+            out.append(Data(count: pauseSamples * 2))
+            continue
+        }
+        guard let (f1, f2) = dtmfFrequencies(for: ch) else { continue }
+        var chunk = Data(capacity: (toneSamples + gapSamples) * 2)
+        for n in 0..<toneSamples {
+            let t = Double(n) / sampleRate
+            var env = 1.0
+            if n < rampSamples {
+                env = 0.5 * (1.0 - cos(Double.pi * Double(n) / Double(rampSamples)))
+            } else if n >= toneSamples - rampSamples {
+                let rem = toneSamples - 1 - n
+                env = 0.5 * (1.0 - cos(Double.pi * Double(rem) / Double(rampSamples)))
+            }
+            // ITU-T Q.23 twist (~2 dB high-group boost), ~-5 dBFS below clipping.
+            let v = (0.30 * sin(2.0 * Double.pi * f1 * t) + 0.38 * sin(2.0 * Double.pi * f2 * t)) * env
+            var s = Int16(max(-32767.0, min(32767.0, round(v * 32767.0)))).littleEndian
+            withUnsafeBytes(of: &s) { chunk.append(contentsOf: $0) }
+        }
+        chunk.append(Data(count: gapSamples * 2))
+        out.append(chunk)
+    }
+    return out
+}
+
 // MARK: - CLI Entrypoint
 
 func probeAudioCapturePermission() -> Bool {
@@ -1009,7 +1124,7 @@ func probeAudioCapturePermission() -> Bool {
     return false
 }
 
-func runDoctorMode() {
+func runDoctorMode(outPath: String) {
     let curIn = getDefaultInputDevice()
     let curUID = getDeviceUID(curIn) ?? ""
     let hasBH = findAudioDeviceByUID(kBlackHole2chUID) != nil
@@ -1024,9 +1139,12 @@ func runDoctorMode() {
         "defaultInputUid": curUID,
         "defaultInputBusy": micBusy
     ]
-    if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted]),
-       let str = String(data: data, encoding: .utf8) {
-        print(str)
+    if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted]) {
+        if !outPath.isEmpty {
+            try? data.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+        } else if let str = String(data: data, encoding: .utf8) {
+            print(str)
+        }
     }
 }
 
@@ -1042,11 +1160,14 @@ func runRestoreMicMode(_ uid: String) {
 var sockPath = ""
 var micRestorePath = ""
 var doctorMode = false
+var doctorOutPath = ""
 var restoreUID = ""
 
 for arg in CommandLine.arguments.dropFirst() {
     if arg == "--doctor" {
         doctorMode = true
+    } else if arg.hasPrefix("--doctor-out=") {
+        doctorOutPath = String(arg.dropFirst("--doctor-out=".count))
     } else if arg.hasPrefix("--sock=") {
         sockPath = String(arg.dropFirst("--sock=".count))
     } else if arg.hasPrefix("--mic-restore=") {
@@ -1057,7 +1178,7 @@ for arg in CommandLine.arguments.dropFirst() {
 }
 
 if doctorMode {
-    runDoctorMode()
+    runDoctorMode(outPath: doctorOutPath)
     exit(0)
 }
 if !restoreUID.isEmpty {

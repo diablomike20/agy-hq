@@ -301,7 +301,7 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 		} else {
 			checks = append(checks, DoctorCheck{Name: "continuity_bundle_trust", Status: "PASS", Detail: "SHA-256 + codesign verified in place"})
 			if runtime.GOOS == "darwin" {
-				out, dErr := exec.Command(ContinuityExecutablePath(vaultDir), "--doctor").Output()
+				out, dErr := runContinuityDoctorProbe(bundlePath, ContinuityExecutablePath(vaultDir))
 				if dErr != nil {
 					checks = append(checks, DoctorCheck{Name: "continuity_helper_probe", Status: "WARN", Detail: dErr.Error()})
 				} else {
@@ -360,4 +360,25 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 
 	sort.SliceStable(checks, func(i, j int) bool { return i < j })
 	return checks
+}
+
+// runContinuityDoctorProbe invokes the helper bundle through LaunchServices
+// (`/usr/bin/open -W -n -a ...`) so macOS TCC attributes Audio Capture and
+// Accessibility checks to `com.agyhq.continuity-helper` rather than the caller's
+// parent terminal/IDE, falling back to direct binary execution if needed.
+func runContinuityDoctorProbe(bundlePath, exePath string) ([]byte, error) {
+	tmpFile, err := os.CreateTemp("", "hq-continuity-doctor-*.json")
+	if err == nil {
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer func() { _ = os.Remove(tmpPath) }()
+		cmd := exec.Command("/usr/bin/open", "-W", "-n", "-a", bundlePath,
+			"--args", "--doctor", "--doctor-out="+tmpPath)
+		if runErr := cmd.Run(); runErr == nil {
+			if data, rErr := os.ReadFile(tmpPath); rErr == nil && len(strings.TrimSpace(string(data))) > 0 {
+				return data, nil
+			}
+		}
+	}
+	return exec.Command(exePath, "--doctor").Output()
 }
