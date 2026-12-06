@@ -306,16 +306,22 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 					checks = append(checks, DoctorCheck{Name: "continuity_helper_probe", Status: "WARN", Detail: dErr.Error()})
 				} else {
 					var rep struct {
-						AXTrusted         bool   `json:"axTrusted"`
-						BlackHole2chFound bool   `json:"blackHole2chFound"`
-						DefaultInputBusy  bool   `json:"defaultInputBusy"`
-						DefaultInputUID   string `json:"defaultInputUid"`
+						AXTrusted           bool   `json:"axTrusted"`
+						AudioCaptureGranted bool   `json:"audioCaptureGranted"`
+						BlackHole2chFound   bool   `json:"blackHole2chFound"`
+						DefaultInputBusy    bool   `json:"defaultInputBusy"`
+						DefaultInputUID     string `json:"defaultInputUid"`
 					}
 					if json.Unmarshal(out, &rep) == nil {
 						if rep.BlackHole2chFound {
 							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "PASS", Detail: "BlackHole2ch_UID audio device detected"})
 						} else {
 							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "FAIL", Detail: "BlackHole 2ch not installed (`brew install blackhole-2ch`)"})
+						}
+						if rep.AudioCaptureGranted {
+							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "PASS", Detail: "AudioHardwareCreateProcessTap permitted"})
+						} else {
+							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "FAIL", Detail: "grant System Audio Recording Only to HQContinuityHelper.app in System Settings -> Privacy & Security -> Screen & System Audio Recording"})
 						}
 						if rep.AXTrusted {
 							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "PASS", Detail: "AXIsProcessTrusted() == true on com.agyhq.continuity-helper"})

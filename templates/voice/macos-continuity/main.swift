@@ -819,6 +819,7 @@ final class ContinuityController {
             }
             self.rxEngineAny = rx
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            var attempts = 0
             timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(350))
             timer.setEventHandler { [weak self, weak rx] in
                 guard let self = self, let rx = rx, !self.stopped, !self.humanJoined else { return }
@@ -827,10 +828,15 @@ final class ContinuityController {
                     self.rxTapTimer = nil
                     return
                 }
+                attempts += 1
                 let procs = findContinuityAudioProcessObjects()
-                if !procs.isEmpty && rx.tryAttach(processes: procs) {
-                    self.rxTapTimer?.cancel()
-                    self.rxTapTimer = nil
+                if !procs.isEmpty {
+                    if rx.tryAttach(processes: procs) {
+                        self.rxTapTimer?.cancel()
+                        self.rxTapTimer = nil
+                    } else if attempts == 6 {
+                        self.sock.sendJSON(["event": "warning", "detail": "ProcessTap blocked — grant System Audio Recording Only to HQContinuityHelper.app"])
+                    }
                 }
             }
             timer.resume()
@@ -861,12 +867,10 @@ final class ContinuityController {
             if lower.contains("active") && (lower.contains("tucall") || lower.contains("callstate") || lower.contains("connected")) {
                 self.sock.sendJSON(["event": "state", "state": "connected"])
             }
-            // macOS 26 callservicesd emits "All calls ended", "Disconnecting all calls",
-            // "Session ... ended with reason", and "Transaction count is now 0".
-            if Date().timeIntervalSince(self.dialStartedAt) >= 3.0 &&
+            // macOS 26 callservicesd emits exact "All calls ended." and "Session ended with reason"
+            // when the active Continuity call disconnects (never match routine XPC transaction counts).
+            if Date().timeIntervalSince(self.dialStartedAt) >= 4.0 &&
                 (lower.contains("all calls ended") ||
-                 lower.contains("disconnecting all calls") ||
-                 lower.contains("transaction count is now 0") ||
                  lower.contains("session ended with reason") ||
                  (lower.contains("disconnected") && lower.contains("tucall"))) {
                 if !self.humanJoined {
@@ -989,15 +993,33 @@ final class ContinuityController {
 
 // MARK: - CLI Entrypoint
 
+func probeAudioCapturePermission() -> Bool {
+    if #available(macOS 14.2, *) {
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.name = "HQDoctorProbe"
+        desc.isPrivate = true
+        var tapID = AudioObjectID(kAudioObjectUnknown)
+        let st = AudioHardwareCreateProcessTap(desc, &tapID)
+        if st == noErr && tapID != AudioObjectID(kAudioObjectUnknown) {
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            return true
+        }
+        return false
+    }
+    return false
+}
+
 func runDoctorMode() {
     let curIn = getDefaultInputDevice()
     let curUID = getDeviceUID(curIn) ?? ""
     let hasBH = findAudioDeviceByUID(kBlackHole2chUID) != nil
     let micBusy = curIn != AudioDeviceID(kAudioObjectUnknown) && isDeviceRunningSomewhere(curIn)
     let axTrusted = AXIsProcessTrusted()
+    let audioCaptureOK = probeAudioCapturePermission()
     let report: [String: Any] = [
         "bundleId": Bundle.main.bundleIdentifier ?? "com.agyhq.continuity-helper",
         "axTrusted": axTrusted,
+        "audioCaptureGranted": audioCaptureOK,
         "blackHole2chFound": hasBH,
         "defaultInputUid": curUID,
         "defaultInputBusy": micBusy
