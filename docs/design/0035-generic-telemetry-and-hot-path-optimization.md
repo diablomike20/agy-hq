@@ -1,9 +1,9 @@
-# RFC-0033: Unified Observability Infrastructure (`internal/obs` + `internal/obs/metrics`), Latency Views & Hot-Path Optimization
+# RFC-0035: Unified Observability Infrastructure (`internal/obs` + `internal/obs/metrics`), Latency Views & Hot-Path Optimization
 
 - **Status:** Implemented (Rev 2 — Unified `internal/obs` + `internal/obs/metrics`)
 - **Created:** 2026-12-04
 - **Builds On:** [ADR-0002 (Go Microkernel Binary)](../decisions/0002-go-microkernel-binary.md), [RFC-0012 (Token Observability)](./0012-token-observability.md), [RFC-0025 (Pluggable Workspaces)](./0025-pluggable-workspace-providers.md), [RFC-0030 (Console UX & Token Calibration)](./0030-console-ux-token-audit.md)
-- **Research:** [28 — Empirical Audit of `agy-hq` Telemetry Coverage, End-to-End Hot-Path Benchmarks & Bottleneck Analysis](../research/28_generic_telemetry_and_latency_benchmark_audit.md)
+- **Research:** [30 — Empirical Audit of `agy-hq` Telemetry Coverage, End-to-End Hot-Path Benchmarks & Bottleneck Analysis](../research/30_generic_telemetry_and_latency_benchmark_audit.md)
 
 ---
 
@@ -47,7 +47,7 @@ This RFC extends `internal/obs` with a pure-Go-stdlib leaf subpackage (`internal
 
 ### Example B — CLI & Console Experience
 - **Today:** `hq obs` shows only summed `Active Latency` with no percentiles, no LLM vs. tool breakdown, and zero harness visibility.
-- **With RFC-0033:**
+- **With RFC-0035:**
   - `hq obs metrics --since=24h` (alias: `hq obs telemetry`) queries **all** recorded metrics (timers, counters, gauges, and optional `--include-turns` projected token/turn-latency metrics).
   - `hq obs latency --since=24h` shows a focused latency scorecard joining harness `timer` SLOs with agent turn `LLM vs. Tool` `p50/p95` by model and tier.
   - `hq doctor` evaluates `Harness Telemetry & SLOs` in `<2 ms` from `obs.DashboardSummary`; Console **Ops** tab renders a "System Telemetry & Latency (24h)" card and **Tokens** tab adds turn latency `p50`.
@@ -111,7 +111,7 @@ This RFC extends `internal/obs` with a pure-Go-stdlib leaf subpackage (`internal
 
 ## 4. Phased Implementation Plan (`Gate H5-F` Safe)
 
-- **New Dedicated Files:** `internal/obs/metrics/{metrics,sink,query,slo,metrics_test}.go`, `internal/obs/{metrics_bridge,journal_cache}.go`, `internal/kernel/worktree_cache.go`, `internal/webui/console_sync_async.go`, `cmd/hq/telemetry_cli.go`, and `internal/e2e/cuj55_unified_obs_metrics_test.go`.
-- **Milestone 2A (Unified Obs Foundation):** `internal/obs/metrics`, `internal/obs` bridge + turn latency percentiles, harness instrumentation, `hq obs metrics`/`latency`, `hq doctor` SLO check, and `CUJ-55` E2E test.
+- **New Dedicated Files:** `internal/obs/metrics/{metrics,sink,query,slo,metrics_test}.go`, `internal/obs/{metrics_bridge,journal_cache}.go`, `internal/kernel/worktree_cache.go`, `internal/webui/console_sync_async.go`, `cmd/hq/telemetry_cli.go`, and `internal/e2e/cuj61_unified_obs_metrics_test.go`.
+- **Milestone 2A (Unified Obs Foundation):** `internal/obs/metrics`, `internal/obs` bridge + turn latency percentiles, harness instrumentation, `hq obs metrics`/`latency`, `hq doctor` SLO check, and `CUJ-61` E2E test.
 - **Milestone 2B (P0 Hot-Path Wins):** `InspectWorktrees` dedup/parallel/cache, daemon-delegated async console sync + `{{HQ_SYNC}}`/`hq status` fixes, `doctor`/`plugin.Status` + Front Desk stamp fixes, and single-flight daemon slow ticks.
 - **Milestone 2C (Obs, Search & Console UI):** Persistent journal/archive hint cache, `hq models` & `/api/obs` cache reuse, journal search cache, Console Ops/Tokens UI cards, and end-to-end before/after benchmark verification.

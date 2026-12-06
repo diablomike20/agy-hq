@@ -155,6 +155,9 @@ func writeRecordsAppend(vaultDir string, recs []Record) {
 	if len(recs) == 0 || vaultDir == "" {
 		return
 	}
+	if _, err := os.Stat(vaultDir); err != nil {
+		return
+	}
 	dir := MetricsDir(vaultDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return

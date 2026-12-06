@@ -715,7 +715,7 @@ func RunWithObs(vaultDir string, precomputedObs *obs.DashboardSummary) []CheckRe
 		})
 	}
 
-	// 22. Check Harness Observability & Latency SLOs (RFC-0033)
+	// 22. Check Harness Observability & Latency SLOs (RFC-0035)
 	if metrics.IsDisabled() {
 		results = append(results, CheckResult{
 			Name:   "Harness Telemetry & SLOs",

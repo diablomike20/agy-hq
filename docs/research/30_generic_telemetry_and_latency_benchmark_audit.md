@@ -1,8 +1,8 @@
-# 28 — Empirical Audit of `agy-hq` Telemetry Coverage, End-to-End Hot-Path Benchmarks & Bottleneck Analysis
+# 30 — Empirical Audit of `agy-hq` Telemetry Coverage, End-to-End Hot-Path Benchmarks & Bottleneck Analysis
 
 - **Date:** 2026-12-04
 - **Task Scope:** `[Task:agy-hq] Latency telemetry & benchmarks` (`hq/latency-telemetry-bench`)
-- **Companion Specification:** [RFC-0033: Generic Telemetry Engine (`internal/telemetry`), Latency Use Case & Hot-Path Optimization](../design/0033-generic-telemetry-and-hot-path-optimization.md)
+- **Companion Specification:** [RFC-0035: Unified Observability Infrastructure (`internal/obs` + `internal/obs/metrics`), Latency Views & Hot-Path Optimization](../design/0035-generic-telemetry-and-hot-path-optimization.md)
 - **Related Documents:** [08 — Empirical Token Telemetry Audit](08_token_observability_and_telemetry.md), [25 — Forensic Audit of Token Math & Console UX](25_console_ux_and_token_observability_audit.md), [RFC-0012 (Token Observability)](../design/0012-token-observability.md), [RFC-0024 (Memory v2)](../design/0024-memory-v2-prediction-and-eval.md), [RFC-0025 (Pluggable Workspaces)](../design/0025-pluggable-workspace-providers.md), [RFC-0030 (Console UX & Token Calibration)](../design/0030-console-ux-token-audit.md)
 
 ---

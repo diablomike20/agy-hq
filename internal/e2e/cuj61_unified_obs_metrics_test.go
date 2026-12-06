@@ -13,9 +13,9 @@ import (
 	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 )
 
-// CUJ-55: Unified Observability Infrastructure (`internal/obs` + `internal/obs/metrics`),
-// Latency Scorecards, Projected Turn Metrics, SLO Checks & Console Surfacing (RFC-0033).
-func TestCUJ55_UnifiedObsMetricsLatencyAndSLOs(t *testing.T) {
+// CUJ-61: Unified Observability Infrastructure (`internal/obs` + `internal/obs/metrics`),
+// Latency Scorecards, Projected Turn Metrics, SLO Checks & Console Surfacing (RFC-0035).
+func TestCUJ61_UnifiedObsMetricsLatencyAndSLOs(t *testing.T) {
 	env := setupHQEnv(t)
 	mustRunV3(t, env, "init")
 

@@ -32,7 +32,7 @@ var knownCLICommands = map[string]bool{
 	"connector-driver": true, "watch": true, "offer": true, "brief": true,
 	"sidecar": true, "delegate": true, "pulse": true, "space": true,
 	"cancel": true, "approvals": true, "tz": true, "monitor": true,
-	"models": true,
+	"models": true, "call": true,
 }
 
 var (
@@ -57,6 +57,9 @@ func normalizeCLICommandName(raw string) string {
 }
 
 func beginCLITelemetry(vaultDir, rawCmd string, started time.Time) {
+	if strings.EqualFold(strings.TrimSpace(rawCmd), "call") && len(os.Args) >= 3 && strings.EqualFold(strings.TrimSpace(os.Args[2]), "worker") {
+		return
+	}
 	cmd := normalizeCLICommandName(rawCmd)
 	if cmd == "" || strings.TrimSpace(vaultDir) == "" {
 		return
