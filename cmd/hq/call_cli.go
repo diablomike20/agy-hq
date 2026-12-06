@@ -242,8 +242,9 @@ func runCallVoiceCLI(vaultDir string, args []string) {
 
 	case "test":
 		fs := flag.NewFlagSet("call voice test", flag.ExitOnError)
-		text := fs.String("text", "Hello, this is a quick test of your personal voice for outbound calls.", "Text to synthesize")
-		outFile := fs.String("out", "", "Optional output file for raw 24kHz s16le mono PCM")
+		text := fs.String("text", "Hi there! I'm Zhijie Shen's AI assistant calling in their authorized voice on a transcribed line. Do you offer free on-site quotes for backyard fence repairs in Santa Clara?", "Text to synthesize")
+		play := fs.Bool("play", false, "Play synthesized 24kHz audio on Mac speakers via afplay")
+		outFile := fs.String("out", "", "Optional output WAV file path")
 		_ = fs.Parse(rest)
 		ref, rErr := voice.EnsureValidVoiceRef(context.Background(), vaultDir, cfg)
 		dieIfErr("hq call voice test", rErr)
@@ -251,10 +252,18 @@ func runCallVoiceCLI(vaultDir string, args []string) {
 		dieIfErr("hq call voice test synthesize", voice.SynthesizeReplicatedSpeech(context.Background(), cfg, ref, *text, func(b []byte) {
 			pcm = append(pcm, b...)
 		}))
-		if strings.TrimSpace(*outFile) != "" {
-			dieIfErr("write test pcm", os.WriteFile(*outFile, pcm, 0o600))
+		durSec := float64(len(pcm)) / (24000.0 * 2.0)
+		fmt.Printf("Synthesized %d bytes (%.2fs @ 24kHz) using personal voice persona\n", len(pcm), durSec)
+		wavTarget := strings.TrimSpace(*outFile)
+		if wavTarget == "" && *play {
+			wavTarget = filepath.Join(os.TempDir(), "hq-my-voice-test.wav")
 		}
-		fmt.Printf("Synthesized %d bytes of 24kHz PCM using personal voice persona\n", len(pcm))
+		if wavTarget != "" && len(pcm) > 0 {
+			dieIfErr("write test wav", writePCM24kWAV(wavTarget, pcm))
+			if *play {
+				_ = exec.Command("/usr/bin/afplay", wavTarget).Run()
+			}
+		}
 
 	case "revoke":
 		dieIfErr("hq call voice revoke", voice.RevokeVoicePersona(context.Background(), vaultDir, cfg))

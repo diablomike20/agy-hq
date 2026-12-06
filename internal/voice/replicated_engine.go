@@ -104,12 +104,20 @@ func EnrollVoicePersona(ctx context.Context, vaultDir string, cfg Config, lang, 
 
 func requestReplicatedVoice(ctx context.Context, cfg Config, lang string, srcWAV, conWAV []byte, storeRemote bool) (voiceKey, remoteID, expiresAt string, err error) {
 	bodyObj := map[string]interface{}{
-		"type":  "replicated",
 		"store": storeRemote,
-		"replicated_voice_config": map[string]interface{}{
-			"language":      lang,
-			"source_audio":  base64.StdEncoding.EncodeToString(srcWAV),
-			"consent_audio": base64.StdEncoding.EncodeToString(conWAV),
+		"voice": map[string]interface{}{
+			"type":         "replicated",
+			"display_name": "Personal Voice (" + lang + ")",
+			"replicated": map[string]interface{}{
+				"source_audio": map[string]string{
+					"mime_type": "audio/wav",
+					"data":      base64.StdEncoding.EncodeToString(srcWAV),
+				},
+				"consent_audio": map[string]string{
+					"mime_type": "audio/wav",
+					"data":      base64.StdEncoding.EncodeToString(conWAV),
+				},
+			},
 		},
 	}
 	rawBody, _ := json.Marshal(bodyObj)
@@ -119,7 +127,7 @@ func requestReplicatedVoice(ctx context.Context, cfg Config, lang string, srcWAV
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-goog-api-key", strings.TrimSpace(cfg.GeminiAPIKey))
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 45 * time.Second}).Do(req)
 	if err != nil {
 		return "", "", "", fmt.Errorf("POST /v1beta/voices: %w", err)
 	}
@@ -129,6 +137,7 @@ func requestReplicatedVoice(ctx context.Context, cfg Config, lang string, srcWAV
 		return "", "", "", fmt.Errorf("POST /v1beta/voices HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
 	var parsed struct {
+		Key        string `json:"key"`
 		VoiceKey   string `json:"voice_key"`
 		VoiceKeyCC string `json:"voiceKey"`
 		Name       string `json:"name"`
@@ -138,7 +147,10 @@ func requestReplicatedVoice(ctx context.Context, cfg Config, lang string, srcWAV
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
 		return "", "", "", fmt.Errorf("decode /v1beta/voices response: %w", err)
 	}
-	vk := parsed.VoiceKey
+	vk := parsed.Key
+	if vk == "" {
+		vk = parsed.VoiceKey
+	}
 	if vk == "" {
 		vk = parsed.VoiceKeyCC
 	}
@@ -147,7 +159,7 @@ func requestReplicatedVoice(ctx context.Context, cfg Config, lang string, srcWAV
 		rid = parsed.Name
 	}
 	if vk == "" && rid == "" {
-		return "", "", "", errors.New("POST /v1beta/voices returned neither voice_key nor id")
+		return "", "", "", fmt.Errorf("POST /v1beta/voices returned neither key nor id: %s", strings.TrimSpace(string(respBytes)))
 	}
 	exp := strings.TrimSpace(parsed.ExpireTime)
 	if exp == "" && !storeRemote {
@@ -237,13 +249,26 @@ func RevokeVoicePersona(ctx context.Context, vaultDir string, cfg Config) error 
 	return os.RemoveAll(PersonaDir(vaultDir))
 }
 
-// SynthesizeReplicatedSpeech streams headerless 24kHz audio/l16 mono PCM from gemini-3.8-flash-lite-tts.
+// SynthesizeReplicatedSpeech streams 24kHz s16le mono PCM from gemini-3.8-flash-lite-tts.
 func SynthesizeReplicatedSpeech(ctx context.Context, cfg Config, voiceRef, text string, onPCM func([]byte)) error {
 	bodyObj := map[string]interface{}{
-		"model":               DefaultReplicatedTTSModel,
-		"input":               text,
-		"response_modalities": []string{"audio"},
-		"stream":              true,
+		"model":  DefaultReplicatedTTSModel,
+		"stream": true,
+		"input": []map[string]interface{}{
+			{
+				"type": "user_input",
+				"content": []map[string]interface{}{
+					{
+						"type": "text",
+						"text": text,
+						"annotations": []map[string]string{
+							{"type": "speech_metadata", "style": "warm and conversational"},
+						},
+					},
+				},
+			},
+		},
+		"response_format": map[string]string{"type": "audio"},
 		"generation_config": map[string]interface{}{
 			"speech_config": []map[string]string{
 				{"voice": voiceRef},
@@ -257,7 +282,7 @@ func SynthesizeReplicatedSpeech(ctx context.Context, cfg Config, voiceRef, text 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-goog-api-key", strings.TrimSpace(cfg.GeminiAPIKey))
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 45 * time.Second}).Do(req)
 	if err != nil {
 		return fmt.Errorf("gemini tts request: %w", err)
 	}
@@ -267,15 +292,15 @@ func SynthesizeReplicatedSpeech(ctx context.Context, cfg Config, voiceRef, text 
 		return fmt.Errorf("gemini tts HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
-	// Supports both SSE ("data: {...}") streaming and single JSON responses containing base64 audio/l16 chunks.
+	// Supports both SSE ("data: {...}") streaming and single JSON responses containing base64 audio chunks.
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
+		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
@@ -289,12 +314,28 @@ func SynthesizeReplicatedSpeech(ctx context.Context, cfg Config, voiceRef, text 
 	return scanner.Err()
 }
 
+func stripWAVHeaderIfPresent(b []byte) []byte {
+	if len(b) > 44 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WAVE" {
+		return b[44:]
+	}
+	return b
+}
+
 func emitAudioFromInteractionJSON(raw string, onPCM func([]byte)) {
 	var parsed struct {
 		Delta *struct {
+			Type     string `json:"type"`
 			Data     string `json:"data"`
 			MimeType string `json:"mime_type"`
 		} `json:"delta"`
+		Steps []struct {
+			Type    string `json:"type"`
+			Content []struct {
+				Type     string `json:"type"`
+				Data     string `json:"data"`
+				MimeType string `json:"mime_type"`
+			} `json:"content"`
+		} `json:"steps"`
 		Outputs []struct {
 			Type     string `json:"type"`
 			Data     string `json:"data"`
@@ -304,15 +345,24 @@ func emitAudioFromInteractionJSON(raw string, onPCM func([]byte)) {
 	if json.Unmarshal([]byte(raw), &parsed) != nil {
 		return
 	}
-	if parsed.Delta != nil && parsed.Delta.Data != "" {
+	if parsed.Delta != nil && parsed.Delta.Data != "" && (parsed.Delta.Type == "" || parsed.Delta.Type == "audio" || strings.HasPrefix(parsed.Delta.MimeType, "audio/")) {
 		if pcm, err := base64.StdEncoding.DecodeString(parsed.Delta.Data); err == nil && len(pcm) > 0 {
-			onPCM(pcm)
+			onPCM(stripWAVHeaderIfPresent(pcm))
+		}
+	}
+	for _, st := range parsed.Steps {
+		for _, c := range st.Content {
+			if c.Data != "" && (c.Type == "audio" || strings.HasPrefix(c.MimeType, "audio/")) {
+				if pcm, err := base64.StdEncoding.DecodeString(c.Data); err == nil && len(pcm) > 0 {
+					onPCM(stripWAVHeaderIfPresent(pcm))
+				}
+			}
 		}
 	}
 	for _, out := range parsed.Outputs {
 		if out.Data != "" && (out.Type == "audio" || strings.HasPrefix(out.MimeType, "audio/")) {
 			if pcm, err := base64.StdEncoding.DecodeString(out.Data); err == nil && len(pcm) > 0 {
-				onPCM(pcm)
+				onPCM(stripWAVHeaderIfPresent(pcm))
 			}
 		}
 	}
