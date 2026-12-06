@@ -399,34 +399,218 @@ func classifySystemTrigger(content string) string {
 	return "system_wakeup"
 }
 
-func accumulateLLMLatency(llmLatencyMs *int64, stTime, lastStepTime time.Time) {
-	if !stTime.IsZero() && !lastStepTime.IsZero() && stTime.After(lastStepTime) {
-		deltaMs := stTime.Sub(lastStepTime).Milliseconds()
-		if deltaMs > 0 && deltaMs <= 180_000 {
-			*llmLatencyMs += deltaMs
-		}
-	} else {
-		*llmLatencyMs += 250
+const (
+	maxSingleLLMCallMs    int64 = 300_000
+	maxSessionInitMs      int64 = 30_000
+	maxSingleToolActionMs int64 = 600_000
+)
+
+func clampMs(deltaMs, maxMs int64) int64 {
+	if deltaMs <= 0 {
+		return 0
+	}
+	if deltaMs > maxMs {
+		return 0
+	}
+	return deltaMs
+}
+
+// turnLatencyTracker accurately splits Antigravity step timestamps into SessionInit, LLM
+// inference/thinking, parallel-deduplicated Tool wall time, and ask_question HumanWait.
+// In Antigravity transcripts, PLANNER_RESPONSE.created_at marks LLM call START and the first
+// subsequent GENERIC step's Created At marks tool start (after the LLM finishes emitting the
+// tool call); any positive gap before PLANNER_RESPONSE.created_at is also captured for
+// synthetic fixtures that stamp completion time on PLANNER_RESPONSE.
+type turnLatencyTracker struct {
+	prevEndTime         time.Time
+	pendingPlannerStart time.Time
+	pendingPlannerPreMs int64
+	pendingPlannerTools []string
+	toolCursor          int
+	hadAskQuestion      bool
+	firstLLMDone        bool
+	inToolBatch         bool
+	batchStart          time.Time
+	batchEnd            time.Time
+}
+
+func (tr *turnLatencyTracker) reset(startTime time.Time) {
+	*tr = turnLatencyTracker{prevEndTime: startTime}
+}
+
+func (tr *turnLatencyTracker) recordLLMCall(tm *TurnMetrics, durMs int64) {
+	if durMs < 0 {
+		durMs = 0
+	}
+	tm.LLMLatencyMs += durMs
+	if !tr.firstLLMDone {
+		tm.FirstLLMLatencyMs = durMs
+		tr.firstLLMDone = true
+	}
+	if durMs > tm.LLMCallMaxMs {
+		tm.LLMCallMaxMs = durMs
 	}
 }
 
-func accumulateToolTiming(humanWaitMs, toolLatencyMs *int64, content string, stTime, lastStepTime time.Time, hadAskQuestion bool) time.Time {
-	if tStart, tEnd, ok := parseToolResultTiming(content); ok {
-		durMs := tEnd.Sub(tStart).Milliseconds()
-		if durMs < 0 {
-			durMs = 0
-		}
-		if hadAskQuestion {
-			*humanWaitMs += durMs
-		} else {
-			*toolLatencyMs += durMs
-		}
-		return tEnd
+func (tr *turnLatencyTracker) flushToolBatch(tm *TurnMetrics) {
+	if !tr.inToolBatch {
+		return
 	}
-	if !stTime.IsZero() {
-		return stTime
+	if !tr.batchStart.IsZero() && !tr.batchEnd.IsZero() && tr.batchEnd.After(tr.batchStart) {
+		durMs := clampMs(tr.batchEnd.Sub(tr.batchStart).Milliseconds(), maxSingleToolActionMs)
+		tm.ToolLatencyMs += durMs
+		if tr.batchEnd.After(tr.prevEndTime) {
+			tr.prevEndTime = tr.batchEnd
+		}
+	} else if !tr.batchEnd.IsZero() && tr.batchEnd.After(tr.prevEndTime) {
+		tr.prevEndTime = tr.batchEnd
 	}
-	return lastStepTime
+	tr.inToolBatch = false
+	tr.batchStart = time.Time{}
+	tr.batchEnd = time.Time{}
+}
+
+func (tr *turnLatencyTracker) closePendingPlanner(tm *TurnMetrics, endTime time.Time) {
+	if tr.pendingPlannerStart.IsZero() {
+		return
+	}
+	var postMs int64
+	if !endTime.IsZero() && endTime.After(tr.pendingPlannerStart) {
+		postMs = clampMs(endTime.Sub(tr.pendingPlannerStart).Milliseconds(), maxSingleLLMCallMs)
+	}
+	tr.recordLLMCall(tm, tr.pendingPlannerPreMs+postMs)
+	tr.pendingPlannerStart = time.Time{}
+	tr.pendingPlannerPreMs = 0
+}
+
+func (tr *turnLatencyTracker) onSystemMessage(tm *TurnMetrics, stTime time.Time) {
+	if tm.PlannerSteps == 0 && !tr.prevEndTime.IsZero() && !stTime.IsZero() && stTime.After(tr.prevEndTime) {
+		tm.SessionInitMs += clampMs(stTime.Sub(tr.prevEndTime).Milliseconds(), maxSessionInitMs)
+	}
+	if !stTime.IsZero() && stTime.After(tr.prevEndTime) {
+		tr.prevEndTime = stTime
+	}
+}
+
+func (tr *turnLatencyTracker) onPlannerResponse(tm *TurnMetrics, st transcript.RawStep, stTime time.Time) {
+	tr.flushToolBatch(tm)
+	if !tr.pendingPlannerStart.IsZero() {
+		tr.closePendingPlanner(tm, stTime)
+	}
+	var preMs int64
+	if !stTime.IsZero() && !tr.prevEndTime.IsZero() && stTime.After(tr.prevEndTime) {
+		preMs = clampMs(stTime.Sub(tr.prevEndTime).Milliseconds(), maxSingleLLMCallMs)
+	}
+	tr.pendingPlannerStart = stTime
+	tr.pendingPlannerPreMs = preMs
+	tr.pendingPlannerTools = tr.pendingPlannerTools[:0]
+	tr.toolCursor = 0
+	tr.hadAskQuestion = false
+	for _, tc := range st.ToolCalls {
+		name := strings.TrimSpace(tc.Name)
+		if name == "" {
+			name = "unknown"
+		}
+		tr.pendingPlannerTools = append(tr.pendingPlannerTools, name)
+		if name == "ask_question" {
+			tr.hadAskQuestion = true
+		}
+	}
+	if len(st.ToolCalls) == 0 {
+		tm.FinalPlannerAt = st.CreatedAt
+		tm.FinalLLMClosed = false
+	} else {
+		tm.FinalPlannerAt = ""
+	}
+	if !stTime.IsZero() && stTime.After(tr.prevEndTime) {
+		tr.prevEndTime = stTime
+	}
+}
+
+func (tr *turnLatencyTracker) onGeneric(tm *TurnMetrics, content string, stTime time.Time) {
+	tName := "unknown"
+	if tr.toolCursor < len(tr.pendingPlannerTools) {
+		tName = tr.pendingPlannerTools[tr.toolCursor]
+		tr.toolCursor++
+	}
+	tStart, tEnd, hasRange := parseToolResultTiming(content)
+	if !hasRange {
+		tStart = stTime
+		tEnd = stTime
+	}
+	// First GENERIC step after PLANNER_RESPONSE marks LLM completion / tool invocation start.
+	if !tr.pendingPlannerStart.IsZero() {
+		closeAt := tStart
+		if closeAt.IsZero() {
+			closeAt = stTime
+		}
+		tr.closePendingPlanner(tm, closeAt)
+	}
+	isAsk := tName == "ask_question" || (tr.hadAskQuestion && len(tr.pendingPlannerTools) == 0)
+	var durMs int64
+	if !tStart.IsZero() && !tEnd.IsZero() && tEnd.After(tStart) {
+		durMs = tEnd.Sub(tStart).Milliseconds()
+	}
+	if isAsk {
+		if durMs > 0 {
+			tm.HumanWaitMs += durMs
+		}
+		if !tEnd.IsZero() && tEnd.After(tr.prevEndTime) {
+			tr.prevEndTime = tEnd
+		}
+		return
+	}
+	clampedDur := clampMs(durMs, maxSingleToolActionMs)
+	if hasRange {
+		if tm.ToolTimings == nil {
+			tm.ToolTimings = make(map[string]ToolTimingStat, 4)
+		}
+		st := tm.ToolTimings[tName]
+		st.Count++
+		st.TotalMs += clampedDur
+		if clampedDur > st.MaxMs {
+			st.MaxMs = clampedDur
+		}
+		tm.ToolTimings[tName] = st
+	}
+	if !tr.inToolBatch {
+		tr.inToolBatch = true
+		tr.batchStart = tStart
+		tr.batchEnd = tEnd
+	} else {
+		if !tStart.IsZero() && (tr.batchStart.IsZero() || tStart.Before(tr.batchStart)) {
+			tr.batchStart = tStart
+		}
+		if !tEnd.IsZero() && (tr.batchEnd.IsZero() || tEnd.After(tr.batchEnd)) {
+			tr.batchEnd = tEnd
+		}
+	}
+	if !tEnd.IsZero() && tEnd.After(tr.prevEndTime) {
+		tr.prevEndTime = tEnd
+	}
+}
+
+func (tr *turnLatencyTracker) onBoundaryStep(tm *TurnMetrics, stTime time.Time) {
+	tr.flushToolBatch(tm)
+	if !tr.pendingPlannerStart.IsZero() {
+		tr.closePendingPlanner(tm, stTime)
+	}
+	if !stTime.IsZero() && stTime.After(tr.prevEndTime) {
+		tr.prevEndTime = stTime
+	}
+}
+
+func (tr *turnLatencyTracker) finish(tm *TurnMetrics) {
+	tr.flushToolBatch(tm)
+	if !tr.pendingPlannerStart.IsZero() {
+		if tr.pendingPlannerPreMs > 0 {
+			tr.recordLLMCall(tm, tr.pendingPlannerPreMs)
+			tm.FinalLLMClosed = true
+		}
+		tr.pendingPlannerStart = time.Time{}
+		tr.pendingPlannerPreMs = 0
+	}
+	tm.ActiveLatencyMs = tm.SessionInitMs + tm.LLMLatencyMs + tm.ToolLatencyMs
 }
 
 func appendExpandedSpawnEdges(cm *ConversationMetrics, recorded map[string]bool, transcriptPath, convID, content string, matched pendingSpawnCall) {
@@ -487,9 +671,8 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 
 	lastPlannerHadTools := false
 	lastPlannerHadRunCmd := false
-	lastPlannerHadAskQuestion := false
 	plannerSinceCheckpoint := 0
-	var lastStepTime time.Time
+	var latTracker turnLatencyTracker
 
 	finishTurn := func(endStepIdx int, endAt string) {
 		if curTurn == nil {
@@ -500,6 +683,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			curToolSet = nil
 			return
 		}
+		latTracker.finish(curTurn)
 		if curTurn.StepEndIdx < endStepIdx {
 			curTurn.StepEndIdx = endStepIdx
 		}
@@ -514,7 +698,6 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 		if denom > 0 {
 			curTurn.CacheHitRatio = float64(curTurn.CacheReadTokens) / float64(denom)
 		}
-		curTurn.ActiveLatencyMs = curTurn.LLMLatencyMs + curTurn.ToolLatencyMs
 		for k := range curToolSet {
 			curTurn.ToolsUsed = append(curTurn.ToolsUsed, k)
 		}
@@ -565,6 +748,7 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 		}
 
 		// Determine if this step starts a new turn
+		stTime := transcript.ParseStepTime(st.CreatedAt)
 		if curTurn == nil {
 			trig := "user"
 			preview := ""
@@ -575,14 +759,15 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 				preview = cleanPromptPreview(st.Content)
 			}
 			startTurn(i, st.CreatedAt, trig, preview)
+			latTracker.reset(stTime)
 		} else if st.Type == "USER_INPUT" && curTurn.PlannerSteps > 0 {
 			finishTurn(i-1, prevCreatedAt)
 			startTurn(i, st.CreatedAt, "user", cleanPromptPreview(st.Content))
-			lastStepTime = time.Time{}
+			latTracker.reset(stTime)
 		} else if st.Type == "SYSTEM_MESSAGE" && st.Source == "SYSTEM" && curTurn.PlannerSteps > 0 {
 			finishTurn(i-1, prevCreatedAt)
 			startTurn(i, st.CreatedAt, classifySystemTrigger(st.Content), cleanPromptPreview(st.Content))
-			lastStepTime = time.Time{}
+			latTracker.reset(stTime)
 		}
 
 		curTurn.StepEndIdx = i
@@ -608,8 +793,6 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 				cm.SwarmMemberName = strings.ToLower(strings.TrimSpace(mm[1]))
 			}
 		}
-
-		stTime := transcript.ParseStepTime(st.CreatedAt)
 
 		// Token metrics on PLANNER_RESPONSE and CHECKPOINT steps
 		if st.InputTokens > 0 || st.CacheReadTokens > 0 || st.OutputTokens > 0 {
@@ -654,6 +837,10 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 			pendingAgentAPICalls = nil
 		}
 
+		if st.Type == "SYSTEM_MESSAGE" {
+			latTracker.onSystemMessage(curTurn, stTime)
+		}
+
 		if st.Type == "PLANNER_RESPONSE" {
 			// Clear unconsumed immediate tool results from earlier planner steps before collecting new calls.
 			pendingSpawns = nil
@@ -672,12 +859,10 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 
 			curTurn.PlannerSteps++
 			plannerSinceCheckpoint++
-			// Estimate LLM generation time from previous step timestamp inside the turn
-			accumulateLLMLatency(&curTurn.LLMLatencyMs, stTime, lastStepTime)
+			latTracker.onPlannerResponse(curTurn, st, stTime)
 
 			lastPlannerHadTools = len(st.ToolCalls) > 0
 			lastPlannerHadRunCmd = false
-			lastPlannerHadAskQuestion = false
 
 			for _, tc := range st.ToolCalls {
 				if tc.Name != "" {
@@ -712,9 +897,6 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 						prompt:    cleanPromptPreview(strings.TrimSpace(script)),
 					})
 				}
-				if tc.Name == "ask_question" {
-					lastPlannerHadAskQuestion = true
-				}
 				if tc.Name == "invoke_subagent" {
 					role, _ := tc.Args["Role"].(string)
 					mArg, _ := tc.Args["Model"].(string)
@@ -735,8 +917,8 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 		}
 
 		if st.Type == "GENERIC" {
-			// Check for tool execution duration
-			lastStepTime = accumulateToolTiming(&curTurn.HumanWaitMs, &curTurn.ToolLatencyMs, st.Content, stTime, lastStepTime, lastPlannerHadAskQuestion)
+			// Check for tool execution duration & close pending LLM inference span
+			latTracker.onGeneric(curTurn, st.Content, stTime)
 
 			// Check for ground-truth invoke_subagent result ("Created the following subagent:\n{\n  \"conversationId\": \"...\"")
 			if strings.Contains(st.Content, "Created the following subagent") {
@@ -791,8 +973,8 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 					cm.ModelSource = "swarm_status"
 				}
 			}
-		} else if !stTime.IsZero() {
-			lastStepTime = stTime
+		} else if st.Type != "PLANNER_RESPONSE" && st.Type != "SYSTEM_MESSAGE" && !stTime.IsZero() {
+			latTracker.onBoundaryStep(curTurn, stTime)
 		}
 
 		if st.Type == "SYSTEM_MESSAGE" {
@@ -866,13 +1048,13 @@ func ParseTranscriptFile(convID, transcriptPath, model, tier string) (Conversati
 // TurnSliceScanner incrementally computes TurnMetrics over JSONL transcript lines for steps[stepStartIdx:]
 // so callers that already stream a transcript file can compute turn token/latency metrics in a single pass.
 type TurnSliceScanner struct {
-	stepStartIdx              int
-	idx                       int
-	lastStepTime              time.Time
-	lastPlannerHadAskQuestion bool
-	plannerSinceCheckpoint    int
-	lastCheckpointStepIdx     int
-	tm                        TurnMetrics
+	stepStartIdx           int
+	idx                    int
+	latTracker             turnLatencyTracker
+	latStarted             bool
+	plannerSinceCheckpoint int
+	lastCheckpointStepIdx  int
+	tm                     TurnMetrics
 }
 
 // NewTurnSliceScanner creates a single-pass TurnMetrics accumulator starting at stepStartIdx.
@@ -923,6 +1105,10 @@ func (s *TurnSliceScanner) ObserveStep(st transcript.RawStep) {
 		s.tm.EndedAt = st.CreatedAt
 	}
 	stTime := transcript.ParseStepTime(st.CreatedAt)
+	if !s.latStarted {
+		s.latTracker.reset(stTime)
+		s.latStarted = true
+	}
 
 	if st.InputTokens > 0 || st.CacheReadTokens > 0 || st.OutputTokens > 0 {
 		s.tm.InputTokens += st.InputTokens
@@ -937,26 +1123,28 @@ func (s *TurnSliceScanner) ObserveStep(st transcript.RawStep) {
 	if st.Type == "CHECKPOINT" && isCompletedCheckpointStatus(st.Status) {
 		s.tm.CompactionCount++
 	}
-	if st.Type == "PLANNER_RESPONSE" {
-		s.tm.PlannerSteps++
-		accumulateLLMLatency(&s.tm.LLMLatencyMs, stTime, s.lastStepTime)
-		s.lastPlannerHadAskQuestion = false
-		for _, tc := range st.ToolCalls {
-			if tc.Name == "ask_question" {
-				s.lastPlannerHadAskQuestion = true
-			}
+	switch st.Type {
+	case "SYSTEM_MESSAGE":
+		s.latTracker.onSystemMessage(&s.tm, stTime)
+	case "PLANNER_RESPONSE":
+		if s.tm.PlannerSteps == 0 && ctx > 0 {
+			s.tm.FirstStepCHR = float64(st.CacheReadTokens) / float64(ctx)
 		}
-	}
-	if st.Type == "GENERIC" {
-		s.lastStepTime = accumulateToolTiming(&s.tm.HumanWaitMs, &s.tm.ToolLatencyMs, st.Content, stTime, s.lastStepTime, s.lastPlannerHadAskQuestion)
-	} else if !stTime.IsZero() {
-		s.lastStepTime = stTime
+		s.tm.PlannerSteps++
+		s.latTracker.onPlannerResponse(&s.tm, st, stTime)
+	case "GENERIC":
+		s.latTracker.onGeneric(&s.tm, st.Content, stTime)
+	default:
+		if !stTime.IsZero() {
+			s.latTracker.onBoundaryStep(&s.tm, stTime)
+		}
 	}
 }
 
 // Finish finalizes derived step range, cache hit ratio, and active latency fields.
 func (s *TurnSliceScanner) Finish() TurnMetrics {
 	tm := s.tm
+	s.latTracker.finish(&tm)
 	if s.idx > s.stepStartIdx {
 		tm.StepStartIdx = s.stepStartIdx
 		tm.StepEndIdx = s.idx - 1
@@ -966,7 +1154,6 @@ func (s *TurnSliceScanner) Finish() TurnMetrics {
 	if denom > 0 {
 		tm.CacheHitRatio = float64(tm.CacheReadTokens) / float64(denom)
 	}
-	tm.ActiveLatencyMs = tm.LLMLatencyMs + tm.ToolLatencyMs
 	return tm
 }
 

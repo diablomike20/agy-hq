@@ -214,8 +214,12 @@ func consoleTemplateFuncs() template.FuncMap {
 			}
 			return float64(a) / float64(b)
 		},
-		"fmtTokens":   obs.FormatTokensCompact,
-		"fmtUSD":      obs.FormatUSD,
+		"fmtTokens": obs.FormatTokensCompact,
+		"fmtUSD":    obs.FormatUSD,
+		"fmtDurMs": func(ms float64) string {
+			return obs.FormatDurationCompact(int64(ms))
+		},
+		"fmtDurInt":   obs.FormatDurationCompact,
 		"actionCount": ConsoleActionCount,
 		"defaultTab":  ConsoleDefaultTab,
 		"stateJSON":   StateBootstrapJSON,

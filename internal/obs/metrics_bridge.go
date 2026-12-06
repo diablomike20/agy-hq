@@ -24,19 +24,47 @@ type RuntimeMetricsSummary struct {
 	KeyTimers    []metrics.MetricSummary `json:"keyTimers,omitempty"`
 	Counters     []metrics.MetricSummary `json:"counters,omitempty"`
 	Slowest      []metrics.SlowSample    `json:"slowest,omitempty"`
+	TurnAnatomy  *TurnAnatomySummary     `json:"turnAnatomy,omitempty"`
 }
 
-// TurnLatencyRow summarizes per-turn LLM vs. Tool vs. Active latency percentiles.
+// TurnLatencyRow summarizes end-to-end per-turn LLM vs. Tool vs. Active latency percentiles,
+// sequential LLM round-trips per turn, and time-to-first-LLM completion.
 type TurnLatencyRow struct {
-	Key         string  `json:"key"`
-	Count       int     `json:"count"`
-	ActiveP50Ms float64 `json:"activeP50Ms"`
-	ActiveP95Ms float64 `json:"activeP95Ms"`
-	ActiveMaxMs float64 `json:"activeMaxMs"`
-	LLMP50Ms    float64 `json:"llmP50Ms"`
-	LLMP95Ms    float64 `json:"llmP95Ms"`
-	ToolP50Ms   float64 `json:"toolP50Ms"`
-	ToolP95Ms   float64 `json:"toolP95Ms"`
+	Key           string  `json:"key"`
+	Count         int     `json:"count"`
+	ActiveP50Ms   float64 `json:"activeP50Ms"`
+	ActiveP95Ms   float64 `json:"activeP95Ms"`
+	ActiveMaxMs   float64 `json:"activeMaxMs"`
+	LLMP50Ms      float64 `json:"llmP50Ms"`
+	LLMP95Ms      float64 `json:"llmP95Ms"`
+	ToolP50Ms     float64 `json:"toolP50Ms"`
+	ToolP95Ms     float64 `json:"toolP95Ms"`
+	FirstLLMP50Ms float64 `json:"firstLlmP50Ms,omitempty"`
+	FirstLLMP95Ms float64 `json:"firstLlmP95Ms,omitempty"`
+	RoundsP50     float64 `json:"roundsP50,omitempty"`
+	RoundsMean    float64 `json:"roundsMean,omitempty"`
+	LLMSharePct   float64 `json:"llmSharePct,omitempty"`
+	ToolSharePct  float64 `json:"toolSharePct,omitempty"`
+}
+
+// ToolLatencyRow summarizes aggregate wall time for a single tool name across turns.
+type ToolLatencyRow struct {
+	Tool    string  `json:"tool"`
+	Calls   int     `json:"calls"`
+	TotalMs int64   `json:"totalMs"`
+	MeanMs  float64 `json:"meanMs"`
+	MaxMs   int64   `json:"maxMs"`
+}
+
+// TurnAnatomySummary breaks down end-to-end user-perceived turn latency by role, model,
+// context window size, prefix-cache warmth, and top wall-time tools.
+type TurnAnatomySummary struct {
+	Overall   TurnLatencyRow   `json:"overall"`
+	ByKind    []TurnLatencyRow `json:"byKind,omitempty"`
+	ByModel   []TurnLatencyRow `json:"byModel,omitempty"`
+	ByContext []TurnLatencyRow `json:"byContext,omitempty"`
+	ByCache   []TurnLatencyRow `json:"byCache,omitempty"`
+	TopTools  []ToolLatencyRow `json:"topTools,omitempty"`
 }
 
 // LatencyReport is returned by `hq obs latency`, joining harness timer metrics with transcript turn latencies.
@@ -47,6 +75,7 @@ type LatencyReport struct {
 	Harness      metrics.QueryReport `json:"harness"`
 	TurnSummary  *TurnLatencyRow     `json:"turnSummary,omitempty"`
 	TurnsByModel []TurnLatencyRow    `json:"turnsByModel,omitempty"`
+	TurnAnatomy  *TurnAnatomySummary `json:"turnAnatomy,omitempty"`
 }
 
 type runtimeMetricsMemo struct {
@@ -245,7 +274,9 @@ func ProjectIndexMetrics(idx *ObsIndex, since time.Time) []metrics.Record {
 					Sub: map[string]float64{
 						"llm_ms":        float64(t.LLMLatencyMs),
 						"tool_ms":       float64(t.ToolLatencyMs),
+						"init_ms":       float64(t.SessionInitMs),
 						"human_wait_ms": float64(t.HumanWaitMs),
+						"rounds":        float64(t.PlannerSteps),
 					},
 				})
 			}
@@ -291,25 +322,251 @@ func BuildMetricsReport(vaultDir, sinceStr, matchGlob string, kind metrics.Kind,
 	return rep, nil
 }
 
-func computeTurnLatencyRow(key string, activeVals, llmVals, toolVals []float64) TurnLatencyRow {
-	sort.Float64s(activeVals)
-	sort.Float64s(llmVals)
-	sort.Float64s(toolVals)
-	return TurnLatencyRow{
+type turnAnatomyAcc struct {
+	active    []float64
+	llm       []float64
+	tool      []float64
+	firstLLM  []float64
+	rounds    []float64
+	sumActive float64
+	sumLLM    float64
+	sumTool   float64
+	sumRounds float64
+}
+
+func (a *turnAnatomyAcc) add(t TurnMetrics) {
+	act := float64(t.ActiveLatencyMs)
+	llm := float64(t.LLMLatencyMs)
+	tol := float64(t.ToolLatencyMs)
+	rds := float64(t.PlannerSteps)
+	if rds < 1 {
+		rds = 1
+	}
+	a.active = append(a.active, act)
+	a.llm = append(a.llm, llm)
+	a.tool = append(a.tool, tol)
+	a.rounds = append(a.rounds, rds)
+	a.sumActive += act
+	a.sumLLM += llm
+	a.sumTool += tol
+	a.sumRounds += rds
+	if t.FirstLLMLatencyMs > 0 {
+		a.firstLLM = append(a.firstLLM, float64(t.FirstLLMLatencyMs))
+	}
+}
+
+func (a *turnAnatomyAcc) summarize(key string) TurnLatencyRow {
+	sort.Float64s(a.active)
+	sort.Float64s(a.llm)
+	sort.Float64s(a.tool)
+	sort.Float64s(a.rounds)
+	sort.Float64s(a.firstLLM)
+	n := len(a.active)
+	row := TurnLatencyRow{
 		Key:         key,
-		Count:       len(activeVals),
-		ActiveP50Ms: math.Round(metrics.Percentile(activeVals, 50)*10) / 10,
-		ActiveP95Ms: math.Round(metrics.Percentile(activeVals, 95)*10) / 10,
-		ActiveMaxMs: math.Round(metrics.Percentile(activeVals, 100)*10) / 10,
-		LLMP50Ms:    math.Round(metrics.Percentile(llmVals, 50)*10) / 10,
-		LLMP95Ms:    math.Round(metrics.Percentile(llmVals, 95)*10) / 10,
-		ToolP50Ms:   math.Round(metrics.Percentile(toolVals, 50)*10) / 10,
-		ToolP95Ms:   math.Round(metrics.Percentile(toolVals, 95)*10) / 10,
+		Count:       n,
+		ActiveP50Ms: math.Round(metrics.Percentile(a.active, 50)*10) / 10,
+		ActiveP95Ms: math.Round(metrics.Percentile(a.active, 95)*10) / 10,
+		ActiveMaxMs: math.Round(metrics.Percentile(a.active, 100)*10) / 10,
+		LLMP50Ms:    math.Round(metrics.Percentile(a.llm, 50)*10) / 10,
+		LLMP95Ms:    math.Round(metrics.Percentile(a.llm, 95)*10) / 10,
+		ToolP50Ms:   math.Round(metrics.Percentile(a.tool, 50)*10) / 10,
+		ToolP95Ms:   math.Round(metrics.Percentile(a.tool, 95)*10) / 10,
+		RoundsP50:   math.Round(metrics.Percentile(a.rounds, 50)*10) / 10,
+	}
+	if n > 0 {
+		row.RoundsMean = math.Round((a.sumRounds/float64(n))*10) / 10
+	}
+	if len(a.firstLLM) > 0 {
+		row.FirstLLMP50Ms = math.Round(metrics.Percentile(a.firstLLM, 50)*10) / 10
+		row.FirstLLMP95Ms = math.Round(metrics.Percentile(a.firstLLM, 95)*10) / 10
+	}
+	if a.sumActive > 0 {
+		row.LLMSharePct = math.Round((a.sumLLM/a.sumActive)*1000) / 10
+		row.ToolSharePct = math.Round((a.sumTool/a.sumActive)*1000) / 10
+	}
+	return row
+}
+
+func contextBucketLabel(peakCtx int64) string {
+	switch {
+	case peakCtx < 50_000:
+		return "<50k"
+	case peakCtx < 150_000:
+		return "50k-150k"
+	default:
+		return ">=150k"
+	}
+}
+
+func normalizeAnatomyKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "front_desk":
+		return "front_desk"
+	case "subagent", "nested_subagent":
+		return "subagent"
+	case "auto":
+		return "auto"
+	default:
+		return "task"
+	}
+}
+
+// BuildTurnAnatomy computes end-to-end agent turn latency breakdowns by role/kind, model,
+// context window bucket, prefix-cache warmth, and top tools by total wall time.
+func BuildTurnAnatomy(idx *ObsIndex, cutoff time.Time) *TurnAnatomySummary {
+	if idx == nil {
+		return nil
+	}
+	var all turnAnatomyAcc
+	byKind := make(map[string]*turnAnatomyAcc)
+	byModel := make(map[string]*turnAnatomyAcc)
+	byCtx := make(map[string]*turnAnatomyAcc)
+	byCache := make(map[string]*turnAnatomyAcc)
+	toolAgg := make(map[string]*ToolTimingStat)
+
+	addTo := func(m map[string]*turnAnatomyAcc, key string, t TurnMetrics) {
+		acc := m[key]
+		if acc == nil {
+			acc = &turnAnatomyAcc{}
+			m[key] = acc
+		}
+		acc.add(t)
+	}
+
+	for _, cm := range idx.Conversations {
+		kind := normalizeAnatomyKind(cm.Kind)
+		for _, t := range cm.Turns {
+			if t.ActiveLatencyMs <= 0 {
+				continue
+			}
+			if !cutoff.IsZero() {
+				ts := t.EndedAt
+				if ts == "" {
+					ts = t.StartedAt
+				}
+				pt := transcript.ParseStepTime(ts)
+				if pt.IsZero() || pt.Before(cutoff) {
+					continue
+				}
+			}
+			model := t.Model
+			if model == "" {
+				model = cm.Model
+			}
+			if model == "" {
+				model = "unknown"
+			}
+			all.add(t)
+			addTo(byKind, kind, t)
+			addTo(byModel, model, t)
+
+			ctxTok := t.PeakContextTokens
+			if ctxTok <= 0 {
+				ctxTok = t.InputTokens + t.CacheReadTokens
+			}
+			if ctxTok > 0 {
+				addTo(byCtx, contextBucketLabel(ctxTok), t)
+			}
+			if ctxTok >= 30_000 {
+				chr := t.FirstStepCHR
+				if chr == 0 && t.CacheHitRatio > 0 {
+					chr = t.CacheHitRatio
+				}
+				switch {
+				case chr < 0.20:
+					addTo(byCache, "cold (<20% CHR)", t)
+				case chr >= 0.80:
+					addTo(byCache, "warm (>=80% CHR)", t)
+				default:
+					addTo(byCache, "mixed (20-80%)", t)
+				}
+			}
+			for toolName, st := range t.ToolTimings {
+				if toolName == "" || st.Count <= 0 {
+					continue
+				}
+				agg := toolAgg[toolName]
+				if agg == nil {
+					agg = &ToolTimingStat{}
+					toolAgg[toolName] = agg
+				}
+				agg.Count += st.Count
+				agg.TotalMs += st.TotalMs
+				if st.MaxMs > agg.MaxMs {
+					agg.MaxMs = st.MaxMs
+				}
+			}
+		}
+	}
+
+	if len(all.active) == 0 {
+		return nil
+	}
+
+	sortRowsByCount := func(m map[string]*turnAnatomyAcc) []TurnLatencyRow {
+		rows := make([]TurnLatencyRow, 0, len(m))
+		for k, v := range m {
+			rows = append(rows, v.summarize(k))
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].Count != rows[j].Count {
+				return rows[i].Count > rows[j].Count
+			}
+			return rows[i].Key < rows[j].Key
+		})
+		return rows
+	}
+
+	orderFixed := func(m map[string]*turnAnatomyAcc, order []string) []TurnLatencyRow {
+		var rows []TurnLatencyRow
+		for _, k := range order {
+			if v := m[k]; v != nil && len(v.active) > 0 {
+				rows = append(rows, v.summarize(k))
+			}
+		}
+		return rows
+	}
+
+	toolRows := make([]ToolLatencyRow, 0, len(toolAgg))
+	for name, st := range toolAgg {
+		mean := 0.0
+		if st.Count > 0 {
+			mean = math.Round((float64(st.TotalMs)/float64(st.Count))*10) / 10
+		}
+		toolRows = append(toolRows, ToolLatencyRow{
+			Tool:    name,
+			Calls:   st.Count,
+			TotalMs: st.TotalMs,
+			MeanMs:  mean,
+			MaxMs:   st.MaxMs,
+		})
+	}
+	sort.Slice(toolRows, func(i, j int) bool {
+		if toolRows[i].TotalMs != toolRows[j].TotalMs {
+			return toolRows[i].TotalMs > toolRows[j].TotalMs
+		}
+		if toolRows[i].Calls != toolRows[j].Calls {
+			return toolRows[i].Calls > toolRows[j].Calls
+		}
+		return toolRows[i].Tool < toolRows[j].Tool
+	})
+	if len(toolRows) > 12 {
+		toolRows = toolRows[:12]
+	}
+
+	return &TurnAnatomySummary{
+		Overall:   all.summarize("all"),
+		ByKind:    orderFixed(byKind, []string{"front_desk", "task", "subagent", "auto"}),
+		ByModel:   sortRowsByCount(byModel),
+		ByContext: orderFixed(byCtx, []string{"<50k", "50k-150k", ">=150k"}),
+		ByCache:   orderFixed(byCache, []string{"cold (<20% CHR)", "mixed (20-80%)", "warm (>=80% CHR)"}),
+		TopTools:  toolRows,
 	}
 }
 
 // BuildLatencyReport builds the curated `hq obs latency` scorecard combining harness timers
-// and transcript-derived LLM vs. Tool turn latencies.
+// and transcript-derived end-to-end turn latencies (LLM vs. Tool, rounds/turn, context/cache, top tools).
 func BuildLatencyReport(vaultDir, sinceStr, cat string, slowest int, now time.Time) (LatencyReport, error) {
 	if now.IsZero() {
 		now = time.Now()
@@ -357,65 +614,11 @@ func BuildLatencyReport(vaultDir, sinceStr, cat string, slowest int, now time.Ti
 
 	if includeTurns {
 		if idx, err := LoadOrRefreshIndex(vaultDir); err == nil && idx != nil {
-			type acc struct {
-				active []float64
-				llm    []float64
-				tool   []float64
-			}
-			var all acc
-			byModel := make(map[string]*acc)
-			for _, cm := range idx.Conversations {
-				for _, t := range cm.Turns {
-					if t.ActiveLatencyMs <= 0 {
-						continue
-					}
-					if !cutoff.IsZero() {
-						ts := t.EndedAt
-						if ts == "" {
-							ts = t.StartedAt
-						}
-						pt := transcript.ParseStepTime(ts)
-						if pt.IsZero() || pt.Before(cutoff) {
-							continue
-						}
-					}
-					m := t.Model
-					if m == "" {
-						m = cm.Model
-					}
-					if m == "" {
-						m = "unknown"
-					}
-					a := float64(t.ActiveLatencyMs)
-					l := float64(t.LLMLatencyMs)
-					tl := float64(t.ToolLatencyMs)
-					all.active = append(all.active, a)
-					all.llm = append(all.llm, l)
-					all.tool = append(all.tool, tl)
-					ma := byModel[m]
-					if ma == nil {
-						ma = &acc{}
-						byModel[m] = ma
-					}
-					ma.active = append(ma.active, a)
-					ma.llm = append(ma.llm, l)
-					ma.tool = append(ma.tool, tl)
-				}
-			}
-			if len(all.active) > 0 {
-				row := computeTurnLatencyRow("all", all.active, all.llm, all.tool)
-				rep.TurnSummary = &row
-				rows := make([]TurnLatencyRow, 0, len(byModel))
-				for k, v := range byModel {
-					rows = append(rows, computeTurnLatencyRow(k, v.active, v.llm, v.tool))
-				}
-				sort.Slice(rows, func(i, j int) bool {
-					if rows[i].Count != rows[j].Count {
-						return rows[i].Count > rows[j].Count
-					}
-					return rows[i].Key < rows[j].Key
-				})
-				rep.TurnsByModel = rows
+			if anat := BuildTurnAnatomy(idx, cutoff); anat != nil {
+				ov := anat.Overall
+				rep.TurnSummary = &ov
+				rep.TurnsByModel = anat.ByModel
+				rep.TurnAnatomy = anat
 			}
 		}
 	}

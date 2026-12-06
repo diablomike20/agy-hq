@@ -15,7 +15,9 @@ import (
 	"github.com/zjshen14/agy-hq/internal/channels"
 	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/obs"
+	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/transcript"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/watcher"
 )
@@ -71,6 +73,23 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 		}
 		stepStartIdx := priorJournalStepCountWithDate(vaultDir, payload.ConversationID, todayDateStr, execNum)
 		tm, obsTurn := parseTranscriptTurnMetrics(payload.TranscriptPath, stepStartIdx)
+		// Close final tool-less PLANNER_RESPONSE against Stop-hook completion wall clock so
+		// 0-tool direct answers and final assistant replies get true end-to-end latency.
+		if !obsTurn.FinalLLMClosed && obsTurn.FinalPlannerAt != "" {
+			if planTS := transcript.ParseStepTime(obsTurn.FinalPlannerAt); !planTS.IsZero() {
+				if delta := time.Since(planTS).Milliseconds(); delta > 0 && delta <= 300_000 {
+					obsTurn.LLMLatencyMs += delta
+					if obsTurn.FirstLLMLatencyMs == 0 {
+						obsTurn.FirstLLMLatencyMs = delta
+					}
+					if delta > obsTurn.LLMCallMaxMs {
+						obsTurn.LLMCallMaxMs = delta
+					}
+					obsTurn.ActiveLatencyMs = obsTurn.SessionInitMs + obsTurn.LLMLatencyMs + obsTurn.ToolLatencyMs
+					obsTurn.FinalLLMClosed = true
+				}
+			}
+		}
 
 		// B1 Duplicate Stop Hook Guard: When both workspace and plugin hooks.json invoke `hq hook stop`
 		// back-to-back on the same turn completion (ExecutionNum == 0, 0 new steps since the entry written <3s ago),
@@ -147,6 +166,42 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 			if data, err := json.MarshalIndent(entry, "", "  "); err == nil {
 				fileName := fmt.Sprintf("%s-%d.json", payload.ConversationID, execNum)
 				_ = store.WriteAtomic(filepath.Join(dateDir, fileName), data, 0o600)
+			}
+			// Emit live end-to-end agent turn latency record into the unified metrics stream.
+			if obsTurn.ActiveLatencyMs > 0 {
+				roleAttr := "task"
+				switch {
+				case isFrontDesk:
+					roleAttr = "front_desk"
+				case kernel.IsAutoAttempt(vaultDir, payload.ConversationID):
+					roleAttr = "auto"
+				case parentConvID != "" || kernel.IsSubagentConversation(vaultDir, payload.ConversationID):
+					roleAttr = "subagent"
+				}
+				ctxBucket := "lt50k"
+				if obsTurn.PeakContextTokens >= 150_000 {
+					ctxBucket = "ge150k"
+				} else if obsTurn.PeakContextTokens >= 50_000 {
+					ctxBucket = "50k_150k"
+				}
+				cacheAttr := "warm"
+				if obsTurn.PeakContextTokens >= 30_000 {
+					chr := obsTurn.FirstStepCHR
+					if chr == 0 {
+						chr = obsTurn.CacheHitRatio
+					}
+					if chr < 0.20 {
+						cacheAttr = "cold"
+					} else if chr < 0.80 {
+						cacheAttr = "mixed"
+					}
+				}
+				metrics.Observe(vaultDir, "agent.turn.e2e", float64(obsTurn.ActiveLatencyMs), strings.TrimSpace(payload.Error) == "",
+					metrics.Attr("role", roleAttr),
+					metrics.Attr("model", payload.ModelName),
+					metrics.Attr("ctx", ctxBucket),
+					metrics.Attr("cache", cacheAttr),
+				)
 			}
 
 			termReason := strings.ToUpper(strings.TrimSpace(payload.TerminationReason))

@@ -95,6 +95,41 @@ func resolveTurnModelFromSpans(t TurnMetrics, spans []JournalModelSpan, defaultM
 	return defaultModel
 }
 
+// resolveFinalLLMLatencyFromSpans recovers the wall-clock duration of a turn's final tool-less
+// PLANNER_RESPONSE using the Stop-hook JournalModelSpan timestamp recorded immediately on turn end.
+func resolveFinalLLMLatencyFromSpans(t TurnMetrics, spans []JournalModelSpan) (int64, bool) {
+	if t.FinalLLMClosed || t.FinalPlannerAt == "" || len(spans) == 0 {
+		return 0, false
+	}
+	planTS := transcript.ParseStepTime(t.FinalPlannerAt)
+	if planTS.IsZero() {
+		return 0, false
+	}
+	var bestDelta int64
+	found := false
+	for _, sp := range spans {
+		if sp.Timestamp == "" {
+			continue
+		}
+		if sp.StepEnd < t.StepStartIdx || sp.StepStart > t.StepEndIdx {
+			continue
+		}
+		spTS := transcript.ParseStepTime(sp.Timestamp)
+		if spTS.IsZero() || !spTS.After(planTS) {
+			continue
+		}
+		delta := spTS.Sub(planTS).Milliseconds()
+		if delta <= 0 || delta > maxSingleLLMCallMs {
+			continue
+		}
+		if !found || delta < bestDelta {
+			bestDelta = delta
+			found = true
+		}
+	}
+	return bestDelta, found
+}
+
 func floatApproxEqual(a, b float64) bool {
 	d := a - b
 	if d < 0 {
@@ -412,16 +447,18 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 		}
 		cm.Tier = classifier.CanonicalTier(cm.Model)
 
-		// Recompute per-turn model, cost, and cache savings on a cloned Turns slice if changed
+		// Recompute per-turn model, cost, cache savings, and Stop-hook final LLM duration on a cloned Turns slice if changed
 		turnsChanged := false
 		for ti := range cm.Turns {
 			tModel := resolveTurnModelFromSpans(cm.Turns[ti], cm.JournalSpans, cm.Model)
 			tTier := classifier.CanonicalTier(tModel)
 			q, c, s := ComputeQuotaCostAndSavings(cm.Turns[ti].InputTokens, cm.Turns[ti].CacheReadTokens, cm.Turns[ti].OutputTokens, tModel, tTier)
+			finalDelta, hasFinalDelta := resolveFinalLLMLatencyFromSpans(cm.Turns[ti], cm.JournalSpans)
 			if cm.Turns[ti].Model != tModel || cm.Turns[ti].ModelTier != tTier ||
 				!floatApproxEqual(cm.Turns[ti].QuotaUnits, q) ||
 				!floatApproxEqual(cm.Turns[ti].EstCostUSD, c) ||
-				!floatApproxEqual(cm.Turns[ti].CacheSavedUSD, s) {
+				!floatApproxEqual(cm.Turns[ti].CacheSavedUSD, s) ||
+				hasFinalDelta {
 				if !turnsChanged {
 					clonedTurns := make([]TurnMetrics, len(cm.Turns))
 					copy(clonedTurns, cm.Turns)
@@ -433,6 +470,17 @@ func enrichAndBuildDAG(vaultDir string, idx *ObsIndex) bool {
 				cm.Turns[ti].QuotaUnits = q
 				cm.Turns[ti].EstCostUSD = c
 				cm.Turns[ti].CacheSavedUSD = s
+				if hasFinalDelta {
+					cm.Turns[ti].LLMLatencyMs += finalDelta
+					if cm.Turns[ti].FirstLLMLatencyMs == 0 {
+						cm.Turns[ti].FirstLLMLatencyMs = finalDelta
+					}
+					if finalDelta > cm.Turns[ti].LLMCallMaxMs {
+						cm.Turns[ti].LLMCallMaxMs = finalDelta
+					}
+					cm.Turns[ti].ActiveLatencyMs = cm.Turns[ti].SessionInitMs + cm.Turns[ti].LLMLatencyMs + cm.Turns[ti].ToolLatencyMs
+					cm.Turns[ti].FinalLLMClosed = true
+				}
 			}
 		}
 		cm.Self = RollupTurns(cm.Turns, cm.Self.StepCount)

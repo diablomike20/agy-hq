@@ -1015,6 +1015,54 @@
       {{end}}
     </div>
     {{end}}
+    {{with .TurnAnatomy}}
+    {{if gt .Overall.Count 0}}
+    <div style="margin-bottom:12px">
+      <div class="muted" style="font-size:12px;margin-bottom:6px">
+        <strong>End-to-End Turn Latency (24h, n={{.Overall.Count}}):</strong>
+        p50 {{fmtDurMs .Overall.ActiveP50Ms}} · p95 {{fmtDurMs .Overall.ActiveP95Ms}} · LLM {{printf "%.0f" .Overall.LLMSharePct}}% · Tool {{printf "%.0f" .Overall.ToolSharePct}}% · avg {{printf "%.1f" .Overall.RoundsMean}} rounds/turn
+      </div>
+      {{if .ByKind}}
+      <div class="tok-table-wrap" style="margin-bottom:8px">
+        <table class="tok-table">
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th class="num">Turns</th>
+              <th class="num">E2E p50</th>
+              <th class="num">E2E p95</th>
+              <th class="num">LLM p50</th>
+              <th class="num">Tool p50</th>
+              <th class="num">1st LLM</th>
+              <th class="num">Rounds</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .ByKind}}
+            <tr>
+              <td><code>{{.Key}}</code></td>
+              <td class="num">{{.Count}}</td>
+              <td class="num">{{fmtDurMs .ActiveP50Ms}}</td>
+              <td class="num">{{fmtDurMs .ActiveP95Ms}}</td>
+              <td class="num">{{fmtDurMs .LLMP50Ms}}</td>
+              <td class="num">{{fmtDurMs .ToolP50Ms}}</td>
+              <td class="num">{{fmtDurMs .FirstLLMP50Ms}}</td>
+              <td class="num">{{printf "%.1f" .RoundsMean}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{end}}
+      {{if .TopTools}}
+      <div class="muted" style="font-size:12px;margin-top:4px">
+        <strong>Top Tools (24h):</strong>
+        {{range $i, $t := .TopTools}}{{if lt $i 6}}{{if gt $i 0}} · {{end}}<code>{{$t.Tool}}</code> {{fmtDurInt $t.TotalMs}} ({{$t.Calls}}×, avg {{fmtDurMs $t.MeanMs}}){{end}}{{end}}
+      </div>
+      {{end}}
+    </div>
+    {{end}}
+    {{end}}
     {{if .KeyTimers}}
     <div class="tok-table-wrap">
       <table class="tok-table">

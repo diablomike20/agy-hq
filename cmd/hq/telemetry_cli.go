@@ -274,24 +274,85 @@ func runObsLatencyCLI(vaultDir string, args []string) {
 	}
 
 	if rep.TurnSummary != nil {
-		fmt.Printf("\nAgent Turn Latency (Transcript-Derived, n=%d turns):\n", rep.TurnSummary.Count)
-		fmt.Printf("  Overall: Active p50=%s · p95=%s · max=%s | LLM p50=%s · Tool p50=%s\n",
+		fmt.Printf("\nEnd-to-End Agent Turn Latency (Transcript-Derived, n=%d turns):\n", rep.TurnSummary.Count)
+		fmt.Printf("  Overall: Active p50=%s · p95=%s · max=%s | LLM p50=%s (%.0f%%) · Tool p50=%s (%.0f%%) · 1st-LLM p50=%s · Rounds p50=%.0f (avg %.1f)\n",
 			obs.FormatDurationCompact(int64(rep.TurnSummary.ActiveP50Ms)),
 			obs.FormatDurationCompact(int64(rep.TurnSummary.ActiveP95Ms)),
 			obs.FormatDurationCompact(int64(rep.TurnSummary.ActiveMaxMs)),
 			obs.FormatDurationCompact(int64(rep.TurnSummary.LLMP50Ms)),
+			rep.TurnSummary.LLMSharePct,
 			obs.FormatDurationCompact(int64(rep.TurnSummary.ToolP50Ms)),
+			rep.TurnSummary.ToolSharePct,
+			obs.FormatDurationCompact(int64(rep.TurnSummary.FirstLLMP50Ms)),
+			rep.TurnSummary.RoundsP50,
+			rep.TurnSummary.RoundsMean,
 		)
+		if rep.TurnAnatomy != nil && len(rep.TurnAnatomy.ByKind) > 0 {
+			fmt.Println("\n  By Role:")
+			fmt.Printf("  %-14s %6s %9s %9s %9s %9s %9s %7s %6s\n", "ROLE", "TURNS", "E2E_P50", "E2E_P95", "LLM_P50", "TOOL_P50", "1ST_LLM", "ROUNDS", "LLM%")
+			for _, row := range rep.TurnAnatomy.ByKind {
+				fmt.Printf("  %-14s %6d %9s %9s %9s %9s %9s %7.1f %5.0f%%\n",
+					truncateDisplay(row.Key, 14),
+					row.Count,
+					obs.FormatDurationCompact(int64(row.ActiveP50Ms)),
+					obs.FormatDurationCompact(int64(row.ActiveP95Ms)),
+					obs.FormatDurationCompact(int64(row.LLMP50Ms)),
+					obs.FormatDurationCompact(int64(row.ToolP50Ms)),
+					obs.FormatDurationCompact(int64(row.FirstLLMP50Ms)),
+					row.RoundsMean,
+					row.LLMSharePct,
+				)
+			}
+		}
 		if len(rep.TurnsByModel) > 0 {
-			fmt.Printf("  %-28s %6s %9s %9s %9s %9s\n", "MODEL", "TURNS", "ACT_P50", "ACT_P95", "LLM_P50", "TOOL_P50")
+			fmt.Println("\n  By Model:")
+			fmt.Printf("  %-28s %6s %9s %9s %9s %9s %7s\n", "MODEL", "TURNS", "ACT_P50", "ACT_P95", "LLM_P50", "TOOL_P50", "ROUNDS")
 			for _, row := range rep.TurnsByModel {
-				fmt.Printf("  %-28s %6d %9s %9s %9s %9s\n",
+				fmt.Printf("  %-28s %6d %9s %9s %9s %9s %7.1f\n",
 					truncateDisplay(row.Key, 28),
 					row.Count,
 					obs.FormatDurationCompact(int64(row.ActiveP50Ms)),
 					obs.FormatDurationCompact(int64(row.ActiveP95Ms)),
 					obs.FormatDurationCompact(int64(row.LLMP50Ms)),
 					obs.FormatDurationCompact(int64(row.ToolP50Ms)),
+					row.RoundsMean,
+				)
+			}
+		}
+		if rep.TurnAnatomy != nil && (len(rep.TurnAnatomy.ByContext) > 0 || len(rep.TurnAnatomy.ByCache) > 0) {
+			fmt.Println("\n  Context & Prefix Cache Impact:")
+			fmt.Printf("  %-20s %6s %9s %9s %9s %9s\n", "REGIME", "TURNS", "E2E_P50", "E2E_P95", "1ST_LLM", "LLM_P50")
+			for _, row := range rep.TurnAnatomy.ByContext {
+				fmt.Printf("  %-20s %6d %9s %9s %9s %9s\n",
+					"ctx "+row.Key,
+					row.Count,
+					obs.FormatDurationCompact(int64(row.ActiveP50Ms)),
+					obs.FormatDurationCompact(int64(row.ActiveP95Ms)),
+					obs.FormatDurationCompact(int64(row.FirstLLMP50Ms)),
+					obs.FormatDurationCompact(int64(row.LLMP50Ms)),
+				)
+			}
+			for _, row := range rep.TurnAnatomy.ByCache {
+				fmt.Printf("  %-20s %6d %9s %9s %9s %9s\n",
+					row.Key,
+					row.Count,
+					obs.FormatDurationCompact(int64(row.ActiveP50Ms)),
+					obs.FormatDurationCompact(int64(row.ActiveP95Ms)),
+					obs.FormatDurationCompact(int64(row.FirstLLMP50Ms)),
+					obs.FormatDurationCompact(int64(row.LLMP50Ms)),
+				)
+			}
+		}
+		if rep.TurnAnatomy != nil && len(rep.TurnAnatomy.TopTools) > 0 {
+			fmt.Println("\n  Top Tools by Wall Time:")
+			fmt.Printf("  %-28s %6s %10s %9s %9s\n", "TOOL", "CALLS", "TOTAL", "MEAN", "MAX")
+			for _, tr := range rep.TurnAnatomy.TopTools {
+				fmt.Printf("  %-28s %6d %10s %9s %9s\n",
+					truncateDisplay(tr.Tool, 28),
+					tr.Calls,
+					obs.FormatDurationCompact(tr.TotalMs),
+					obs.FormatDurationCompact(int64(tr.MeanMs)),
+					obs.FormatDurationCompact(tr.MaxMs),
 				)
 			}
 		}

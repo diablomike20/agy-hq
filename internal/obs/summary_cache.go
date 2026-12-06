@@ -217,7 +217,14 @@ func loadSummaryCacheCore(vaultDir, brainDir string, now time.Time, maxAge time.
 	if includeRuntime {
 		curMetricsStamp := metrics.DailyFilesStamp(vaultDir, now)
 		if sum.RuntimeMetrics == nil || rec.MetricsFilesStamp == "" || rec.MetricsFilesStamp != curMetricsStamp {
+			var prevAnatomy *TurnAnatomySummary
+			if sum.RuntimeMetrics != nil {
+				prevAnatomy = sum.RuntimeMetrics.TurnAnatomy
+			}
 			sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
+			if sum.RuntimeMetrics != nil && sum.RuntimeMetrics.TurnAnatomy == nil {
+				sum.RuntimeMetrics.TurnAnatomy = prevAnatomy
+			}
 		}
 	}
 	return sum, true

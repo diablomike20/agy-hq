@@ -45,41 +45,54 @@ type JournalModelSpan struct {
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
+// ToolTimingStat summarizes per-tool execution wall time inside a turn or across a query window.
+type ToolTimingStat struct {
+	Count   int   `json:"c"`
+	TotalMs int64 `json:"ms"`
+	MaxMs   int64 `json:"max,omitempty"`
+}
+
 // TurnMetrics captures token burn, prefix cache efficiency, context watermarks, and 3-part latency for a single turn.
 type TurnMetrics struct {
-	TurnIndex                int      `json:"turnIndex"`
-	StepStartIdx             int      `json:"stepStartIdx"`
-	StepEndIdx               int      `json:"stepEndIdx"`
-	StepCount                int      `json:"stepCount"`
-	PlannerSteps             int      `json:"plannerSteps"`
-	StartedAt                string   `json:"startedAt"`
-	EndedAt                  string   `json:"endedAt"`
-	TriggerKind              string   `json:"triggerKind"` // "user" | "schedule" | "subagent_callback" | "system_wakeup"
-	PromptPreview            string   `json:"promptPreview,omitempty"`
-	Model                    string   `json:"model,omitempty"`
-	ModelTier                string   `json:"modelTier,omitempty"`
-	InputTokens              int64    `json:"inputTokens"`
-	CacheReadTokens          int64    `json:"cacheReadTokens"`
-	OutputTokens             int64    `json:"outputTokens"`
-	UncachedTokens           int64    `json:"uncachedTokens"`
-	GrossTokens              int64    `json:"grossTokens"`
-	CacheHitRatio            float64  `json:"cacheHitRatio"`
-	FirstStepCHR             float64  `json:"firstStepChr,omitempty"`
-	ColdStartInputTokens     int64    `json:"coldStartInputTokens,omitempty"`
-	PeakContextTokens        int64    `json:"peakContextTokens"`
-	CurrentContextTokens     int64    `json:"currentContextTokens"`
-	CompactedPendingNextTurn bool     `json:"compactedPendingNextTurn,omitempty"`
-	CompactionCount          int      `json:"compactionCount"`
-	LLMLatencyMs             int64    `json:"llmLatencyMs"`
-	ToolLatencyMs            int64    `json:"toolLatencyMs"`
-	HumanWaitMs              int64    `json:"humanWaitMs"`
-	ActiveLatencyMs          int64    `json:"activeLatencyMs"`
-	ToolsUsed                []string `json:"toolsUsed,omitempty"`
-	HasWriteOrEdit           bool     `json:"hasWriteOrEdit,omitempty"`
-	ToolErrorCount           int      `json:"toolErrorCount,omitempty"`
-	QuotaUnits               float64  `json:"quotaUnits"`
-	EstCostUSD               float64  `json:"estCostUsd"`
-	CacheSavedUSD            float64  `json:"cacheSavedUsd,omitempty"`
+	TurnIndex                int                       `json:"turnIndex"`
+	StepStartIdx             int                       `json:"stepStartIdx"`
+	StepEndIdx               int                       `json:"stepEndIdx"`
+	StepCount                int                       `json:"stepCount"`
+	PlannerSteps             int                       `json:"plannerSteps"`
+	StartedAt                string                    `json:"startedAt"`
+	EndedAt                  string                    `json:"endedAt"`
+	TriggerKind              string                    `json:"triggerKind"` // "user" | "schedule" | "subagent_callback" | "system_wakeup"
+	PromptPreview            string                    `json:"promptPreview,omitempty"`
+	Model                    string                    `json:"model,omitempty"`
+	ModelTier                string                    `json:"modelTier,omitempty"`
+	InputTokens              int64                     `json:"inputTokens"`
+	CacheReadTokens          int64                     `json:"cacheReadTokens"`
+	OutputTokens             int64                     `json:"outputTokens"`
+	UncachedTokens           int64                     `json:"uncachedTokens"`
+	GrossTokens              int64                     `json:"grossTokens"`
+	CacheHitRatio            float64                   `json:"cacheHitRatio"`
+	FirstStepCHR             float64                   `json:"firstStepChr,omitempty"`
+	ColdStartInputTokens     int64                     `json:"coldStartInputTokens,omitempty"`
+	PeakContextTokens        int64                     `json:"peakContextTokens"`
+	CurrentContextTokens     int64                     `json:"currentContextTokens"`
+	CompactedPendingNextTurn bool                      `json:"compactedPendingNextTurn,omitempty"`
+	CompactionCount          int                       `json:"compactionCount"`
+	SessionInitMs            int64                     `json:"initMs,omitempty"`
+	LLMLatencyMs             int64                     `json:"llmLatencyMs"`
+	FirstLLMLatencyMs        int64                     `json:"firstLlmMs,omitempty"`
+	LLMCallMaxMs             int64                     `json:"llmCallMaxMs,omitempty"`
+	ToolLatencyMs            int64                     `json:"toolLatencyMs"`
+	HumanWaitMs              int64                     `json:"humanWaitMs"`
+	ActiveLatencyMs          int64                     `json:"activeLatencyMs"`
+	FinalPlannerAt           string                    `json:"finalPlannerAt,omitempty"`
+	FinalLLMClosed           bool                      `json:"finalLlmClosed,omitempty"`
+	ToolsUsed                []string                  `json:"toolsUsed,omitempty"`
+	ToolTimings              map[string]ToolTimingStat `json:"toolTimings,omitempty"`
+	HasWriteOrEdit           bool                      `json:"hasWriteOrEdit,omitempty"`
+	ToolErrorCount           int                       `json:"toolErrorCount,omitempty"`
+	QuotaUnits               float64                   `json:"quotaUnits"`
+	EstCostUSD               float64                   `json:"estCostUsd"`
+	CacheSavedUSD            float64                   `json:"cacheSavedUsd,omitempty"`
 }
 
 // TokenRollup aggregates token, context, compaction, latency, and cost metrics across turns or DAG subtrees.
@@ -524,7 +537,7 @@ var (
 	obsMemByV  = make(map[string]*obsMemCacheEntry)
 )
 
-const currentObsIndexVersion = 9
+const currentObsIndexVersion = 10
 
 func init() {
 	kernel.RegisterFrontDeskContextInspector(InspectFrontDeskContext)
@@ -1609,6 +1622,9 @@ func BuildDashboardSummary(vaultDir string, now time.Time) DashboardSummary {
 		sum.Anomalies = allAnomalies
 	}
 	sum.RuntimeMetrics = BuildRuntimeMetricsSummary(vaultDir, now)
+	if sum.RuntimeMetrics != nil {
+		sum.RuntimeMetrics.TurnAnatomy = BuildTurnAnatomy(idx, now.Add(-24*time.Hour))
+	}
 	saveSummaryCache(vaultDir, brainDir, now, sum, preStamps)
 	return sum
 }
