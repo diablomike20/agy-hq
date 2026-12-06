@@ -18,7 +18,7 @@
 	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
-	<key>LSUIElement</key>
+	<key>LSBackgroundOnly</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>HQContinuityHelper captures FaceTime/Continuity call audio locally so the owner-approved voice assistant can converse on active calls.</string>

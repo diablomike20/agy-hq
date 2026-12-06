@@ -214,6 +214,15 @@ final class EpochAudioRing {
         lock.unlock()
     }
 
+    // Pushes synthesized DTMF audio at the current activeEpoch so an earlier barge-in
+    // clear_output never drops the fallback touch-tone.
+    func pushCurrentEpoch(pcmBytes: Data) {
+        lock.lock()
+        let ep = activeEpoch
+        lock.unlock()
+        push(epoch: ep, pcmBytes: pcmBytes)
+    }
+
     // Pulls `outFrames` mono Float32 samples resampled from 24kHz -> `outRate` Hz
     // with 100ms jitter pre-buffering and Catmull-Rom cubic interpolation for natural speech.
     func pullResampled(outFrames: Int, outRate: Double) -> ([Float], Int) {
@@ -703,6 +712,7 @@ final class UnixFrameSocket {
 final class ContinuityController {
     private let sock: UnixFrameSocket
     private let sendQueue = DispatchQueue(label: "com.agyhq.continuity.send", qos: .userInteractive)
+    private let stateLock = NSLock()
     private let txRing = EpochAudioRing()
     private let monitor = MonitorSpeakerEngine()
     private let micRestorePath: String
@@ -713,6 +723,7 @@ final class ContinuityController {
     private var monitorAudio = false
     private var humanJoined = false
     private var stopped = false
+    private var dialConfirmed = false
     private var logProcess: Process?
     private var txSeq: UInt32 = 0
     private var rxSeq: UInt32 = 0
@@ -722,41 +733,75 @@ final class ContinuityController {
         self.micRestorePath = micRestorePath
     }
 
+    private func isStoppedOrHuman() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped || humanJoined
+    }
+
+    private func isStopped() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped
+    }
+
+    private func isDialConfirmed() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return dialConfirmed
+    }
+
+    private func markDialConfirmed() {
+        stateLock.lock()
+        dialConfirmed = true
+        stateLock.unlock()
+    }
+
     func handleControl(_ msg: [String: Any], epoch: UInt32) {
         let op = msg["op"] as? String ?? ""
         switch op {
         case "dial":
             let dest = msg["destination"] as? String ?? ""
             let callID = msg["callId"] as? String ?? ""
+            stateLock.lock()
             self.monitorAudio = msg["monitorAudio"] as? Bool ?? false
+            stateLock.unlock()
             startDial(callID: callID, destination: dest)
         case "clear_output":
             txRing.clear(newEpoch: epoch)
         case "set_monitor_audio":
-            monitorAudio = msg["enabled"] as? Bool ?? false
-            monitor.setEnabled(monitorAudio && !humanJoined && !stopped)
-            sock.sendJSON(["event": "monitor_updated", "enabled": monitorAudio])
+            let en = msg["enabled"] as? Bool ?? false
+            stateLock.lock()
+            monitorAudio = en
+            let active = en && !humanJoined && !stopped
+            stateLock.unlock()
+            monitor.setEnabled(active)
+            sock.sendJSON(["event": "monitor_updated", "enabled": en])
         case "send_dtmf":
             let digits = msg["digits"] as? String ?? ""
             sendQueue.async { [weak self] in
-                guard let self = self, !self.stopped, !self.humanJoined else { return }
-                let usedAX = self.pressAXKeypadDigits(digits)
-                if !usedAX {
-                    let pcm = synthesizeDTMF24k(digits)
-                    if !pcm.isEmpty {
-                        self.txRing.push(epoch: epoch, pcmBytes: pcm)
-                    }
-                }
-                self.sock.sendJSON(["event": "dtmf_sent", "digits": digits, "method": usedAX ? "ax" : "inband"])
+                guard let self = self, !self.isStoppedOrHuman() else { return }
+                let (method, detail) = self.sendDTMFDigits(digits)
+                self.sock.sendJSON([
+                    "event": "dtmf_sent",
+                    "digits": digits,
+                    "method": method,
+                    "detail": detail
+                ])
             }
         case "handover":
             let mode = msg["mode"] as? String ?? "desktop"
+            stateLock.lock()
             humanJoined = true
+            stateLock.unlock()
             stopAudioEngines()
             restoreDefaultInput()
             sock.sendJSON(["event": "state", "state": "human_joined", "handoverVia": mode])
         case "hangup":
-            if !humanJoined {
+            stateLock.lock()
+            let joined = humanJoined
+            stateLock.unlock()
+            if !joined {
                 pressAXEndButton()
             }
             shutdown(reason: "owner_hangup")
@@ -766,7 +811,7 @@ final class ContinuityController {
     }
 
     func handleTXAudio(epoch: UInt32, data: Data) {
-        if humanJoined || stopped { return }
+        if isStoppedOrHuman() { return }
         txRing.push(epoch: epoch, pcmBytes: data)
     }
 
@@ -786,10 +831,13 @@ final class ContinuityController {
         }
         _ = setDefaultInputDevice(bhID)
 
-        monitor.setEnabled(monitorAudio)
+        stateLock.lock()
+        let mon = monitorAudio
+        stateLock.unlock()
+        monitor.setEnabled(mon)
 
         let tx = BlackHoleTXEngine(devID: bhID, txRing: txRing, monitor: monitor) { [weak self] credits in
-            guard let self = self, !self.stopped, !self.humanJoined else { return }
+            guard let self = self, !self.isStoppedOrHuman() else { return }
             self.sendQueue.async {
                 for _ in 0..<credits {
                     self.txSeq &+= 1
@@ -804,16 +852,24 @@ final class ContinuityController {
         startProcessTapAttachLoop()
 
         if let url = URL(string: "tel://\(destination)") {
-            NSWorkspace.shared.open(url)
+            DispatchQueue.main.async {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = false
+                NSWorkspace.shared.open(url, configuration: cfg, completionHandler: nil)
+            }
         }
         sock.sendJSON(["event": "state", "state": "dialing"])
         startTelephonyLogObserver()
 
-        // Click outbound Call confirmation dialog on macOS Phone / FaceTime / Notification Center.
-        for delay in [0.9, 1.8, 2.8] {
-            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self = self, !self.stopped else { return }
-                self.clickOutboundCallConfirm()
+        // Poll briefly for the outbound Call confirmation prompt on macOS Notification Center /
+        // Phone / FaceTime (never clicking incoming call Accept/Answer banners).
+        let confirmDelays: [Double] = [0.6, 1.1, 1.7, 2.4, 3.2, 4.2, 5.2]
+        for delay in confirmDelays {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.isStopped(), !self.isDialConfirmed() else { return }
+                if self.clickOutboundCallConfirm() {
+                    self.markDialConfirmed()
+                }
             }
         }
     }
@@ -821,7 +877,7 @@ final class ContinuityController {
     private func startProcessTapAttachLoop() {
         if #available(macOS 14.2, *) {
             let rx = ProcessTapRXEngine(monitor: monitor) { [weak self] pcm16k in
-                guard let self = self, !self.stopped, !self.humanJoined else { return }
+                guard let self = self, !self.isStoppedOrHuman() else { return }
                 self.sendQueue.async {
                     self.rxSeq &+= 1
                     self.sock.sendFrame(kind: kFrameKindRXPCM16k, epoch: 0, seq: self.rxSeq, payload: pcm16k)
@@ -832,7 +888,7 @@ final class ContinuityController {
             var attempts = 0
             timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(350))
             timer.setEventHandler { [weak self, weak rx] in
-                guard let self = self, let rx = rx, !self.stopped, !self.humanJoined else { return }
+                guard let self = self, let rx = rx, !self.isStoppedOrHuman() else { return }
                 if rx.attached {
                     self.rxTapTimer?.cancel()
                     self.rxTapTimer = nil
@@ -872,9 +928,11 @@ final class ContinuityController {
             guard let self = self, !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
             let lower = text.lowercased()
             if lower.contains("sending") || lower.contains("ringing") || lower.contains("dialing") {
+                self.markDialConfirmed()
                 self.sock.sendJSON(["event": "state", "state": "ringing"])
             }
             if lower.contains("active") && (lower.contains("tucall") || lower.contains("callstate") || lower.contains("connected")) {
+                self.markDialConfirmed()
                 self.sock.sendJSON(["event": "state", "state": "connected"])
             }
             // macOS 26 callservicesd emits exact "All calls ended." and "Session ended with reason"
@@ -883,7 +941,7 @@ final class ContinuityController {
                 (lower.contains("all calls ended") ||
                  lower.contains("session ended with reason") ||
                  (lower.contains("disconnected") && lower.contains("tucall"))) {
-                if !self.humanJoined {
+                if !self.isStoppedOrHuman() {
                     self.shutdown(reason: "remote_hangup")
                 }
             }
@@ -892,109 +950,359 @@ final class ContinuityController {
         self.logProcess = p
     }
 
-    private func clickOutboundCallConfirm() {
-        guard AXIsProcessTrusted() else { return }
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            if clickAXButton(root: axApp, title: "Call") {
-                return
+    private func runningContinuityApps(bundleIDs: [String] = kContinuityBundleIDs) -> [NSRunningApplication] {
+        var found: [NSRunningApplication] = []
+        var seen = Set<pid_t>()
+        for bid in bundleIDs {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
+                if !app.isTerminated && seen.insert(app.processIdentifier).inserted {
+                    found.append(app)
+                }
             }
         }
+        return found
+    }
+
+    private func axStringAttr(_ el: AXUIElement, _ attr: String) -> String {
+        var obj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &obj) == .success else { return "" }
+        return ((obj as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+        var obj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &obj) == .success,
+              let list = obj as? [AXUIElement] else { return [] }
+        return list
+    }
+
+    private func axWindows(_ appEl: AXUIElement) -> [AXUIElement] {
+        var obj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &obj) == .success,
+              let list = obj as? [AXUIElement] else { return [] }
+        return list
+    }
+
+    private func axElementLabels(_ el: AXUIElement) -> [String] {
+        var labels: [String] = []
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
+            let s = axStringAttr(el, attr)
+            if !s.isEmpty { labels.append(s) }
+        }
+        return labels
+    }
+
+    private func axTreeContainsControl(root: AXUIElement, roles: Set<String>, matchingLower: Set<String>, depth: Int = 0, maxDepth: Int = 18) -> Bool {
+        if depth > maxDepth { return false }
+        let role = axStringAttr(root, kAXRoleAttribute)
+        if roles.contains(role) {
+            for lbl in axElementLabels(root) {
+                if matchingLower.contains(lbl.lowercased()) {
+                    return true
+                }
+            }
+        }
+        for child in axChildren(root) {
+            if axTreeContainsControl(root: child, roles: roles, matchingLower: matchingLower, depth: depth + 1, maxDepth: maxDepth) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Distinguishes Phone.app's main Recents/Dialer window (Search field, no active-call controls)
+    // from an active call window/banner so in-call DTMF never clicks the new-call Dialer popover.
+    private func isMainRecentsWindow(_ win: AXUIElement) -> Bool {
+        let hasSearchField = axTreeContainsControl(
+            root: win,
+            roles: [kAXTextFieldRole as String],
+            matchingLower: ["search"]
+        )
+        let hasInCallControl = isActiveCallWindow(win)
+        return hasSearchField && !hasInCallControl
+    }
+
+    private func isActiveCallWindow(_ win: AXUIElement) -> Bool {
+        let clickableRoles: Set<String> = [
+            kAXButtonRole as String,
+            kAXCheckBoxRole as String,
+            kAXRadioButtonRole as String
+        ]
+        let inCallLabels: Set<String> = [
+            "end", "end call", "leave", "mute", "unmute", "hold", "hide keypad"
+        ]
+        return axTreeContainsControl(root: win, roles: clickableRoles, matchingLower: inCallLabels)
+    }
+
+    @discardableResult
+    private func clickOutboundCallConfirm() -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        // Prioritize NotificationCenter (where macOS 26 Phone.app posts tel:// confirmation alerts),
+        // then Phone.app and FaceTime.app dialogs, strictly skipping the main Recents Dialer popover.
+        let order = ["com.apple.notificationcenterui", "com.apple.mobilephone", "com.apple.FaceTime"]
+        for app in runningContinuityApps(bundleIDs: order) {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            let windows = axWindows(axApp)
+            let roots = windows.isEmpty ? [axApp] : windows
+            for root in roots {
+                if app.bundleIdentifier == "com.apple.mobilephone" && isMainRecentsWindow(root) {
+                    continue
+                }
+                if clickAXControl(root: root, matchingLower: ["call"]) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func pressAXEndButton() {
         guard AXIsProcessTrusted() else { return }
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
+        for app in runningContinuityApps() {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            if clickAXButton(root: axApp, title: "End") || clickAXButton(root: axApp, title: "Leave") {
-                return
+            let windows = axWindows(axApp)
+            let roots = windows.isEmpty ? [axApp] : windows
+            for root in roots {
+                if clickAXControl(root: root, matchingLower: ["end", "end call", "leave"]) {
+                    return
+                }
             }
         }
     }
 
-    @discardableResult
-    private func pressAXKeypadDigits(_ digits: String) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
-        let cleanDigits = digits.filter { $0 != "w" && $0 != "W" }
-        guard !cleanDigits.isEmpty else { return true }
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bid = app.bundleIdentifier, kContinuityBundleIDs.contains(bid) else { continue }
+    // 3-tier DTMF delivery:
+    //  1) AX keypad buttons inside the active call window (native carrier RFC 2833, zero focus steal)
+    //  2) CGEvent keystrokes targeted to the active call window (native carrier RFC 2833 fallback)
+    //  3) Synthesized ITU-T Q.23 in-band audio into BlackHole 2ch (last resort when AX unavailable)
+    private func sendDTMFDigits(_ digits: String) -> (String, String) {
+        let axTrusted = AXIsProcessTrusted()
+        if axTrusted {
+            if let axDetail = pressAXKeypadDigits(digits) {
+                return ("ax", axDetail)
+            }
+            if let cgDetail = sendCGEventDTMFDigits(digits) {
+                return ("cgevent", cgDetail)
+            }
+        }
+        let pcm = synthesizeDTMF24k(digits)
+        if !pcm.isEmpty {
+            txRing.pushCurrentEpoch(pcmBytes: pcm)
+        }
+        let reason = axTrusted
+            ? "active call keypad not found via AX/CGEvent; fell back to inband audio"
+            : "AXIsProcessTrusted()==false; fell back to inband audio (grant Accessibility via `hq call doctor --request-ax` for native RFC 2833 DTMF)"
+        return ("inband", reason)
+    }
+
+    private func dtmfLabelAliases(for digit: String) -> [String] {
+        switch digit {
+        case "*":
+            return ["*", "star", "asterisk"]
+        case "#":
+            return ["#", "pound", "hash", "number sign"]
+        default:
+            return [digit.lowercased()]
+        }
+    }
+
+    private func matchesKeypadDigit(_ el: AXUIElement, digit: String) -> Bool {
+        let role = axStringAttr(el, kAXRoleAttribute)
+        guard role == (kAXButtonRole as String) || role == (kAXCheckBoxRole as String) else { return false }
+        let aliases = dtmfLabelAliases(for: digit)
+        for raw in [axStringAttr(el, kAXTitleAttribute), axStringAttr(el, kAXDescriptionAttribute)] {
+            let lower = raw.lowercased()
+            if lower.isEmpty { continue }
+            for alias in aliases {
+                if lower == alias ||
+                    lower.hasPrefix(alias + " ") ||
+                    lower.hasPrefix(alias + "\n") ||
+                    lower.hasPrefix(alias + ",") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func findAXKeypadDigit(root: AXUIElement, digit: String, depth: Int = 0, maxDepth: Int = 18) -> AXUIElement? {
+        if depth > maxDepth { return nil }
+        if matchesKeypadDigit(root, digit: digit) {
+            return root
+        }
+        for child in axChildren(root) {
+            if let hit = findAXKeypadDigit(root: child, digit: digit, depth: depth + 1, maxDepth: maxDepth) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private func clickAXKeypadDigit(root: AXUIElement, digit: String) -> Bool {
+        guard let el = findAXKeypadDigit(root: root, digit: digit) else { return false }
+        return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+    }
+
+    private func pressAXKeypadDigits(_ digits: String) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let cleanDigits = digits.filter { $0 != "w" && $0 != "W" && $0 != "," }
+        guard !cleanDigits.isEmpty else { return "pause-only" }
+
+        // Gather candidate roots with Active Call windows strictly first, excluding Phone's main
+        // Recents/Dialer window so we never type digits into the new-call dialer popover.
+        var prioritized: [(String, AXUIElement)] = []
+        var secondary: [(String, AXUIElement)] = []
+        for app in runningContinuityApps() {
+            let bid = app.bundleIdentifier ?? "unknown"
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            // Expand the Keypad panel if it is currently collapsed.
-            if clickAXButton(root: axApp, title: "Keypad") {
-                Thread.sleep(forTimeInterval: 0.25)
+            let windows = axWindows(axApp)
+            if windows.isEmpty {
+                secondary.append((bid, axApp))
+                continue
+            }
+            for win in windows {
+                if isActiveCallWindow(win) {
+                    prioritized.append((bid, win))
+                } else if !(bid == "com.apple.mobilephone" && isMainRecentsWindow(win)) {
+                    secondary.append((bid, win))
+                }
+            }
+        }
+        let targets = prioritized + secondary
+        for (bid, root) in targets {
+            // Only click "Keypad" if keypad digits are NOT already visible (prevents toggling closed).
+            if findAXKeypadDigit(root: root, digit: "1") == nil {
+                var expanded = clickAXControl(root: root, matchingLower: ["keypad", "show keypad"])
+                if !expanded {
+                    if clickAXControl(root: root, matchingLower: ["more", "show more"]) {
+                        Thread.sleep(forTimeInterval: 0.20)
+                        expanded = clickAXControl(root: root, matchingLower: ["keypad", "show keypad"])
+                    }
+                }
+                if expanded {
+                    for _ in 0..<6 {
+                        Thread.sleep(forTimeInterval: 0.10)
+                        if findAXKeypadDigit(root: root, digit: "1") != nil {
+                            break
+                        }
+                    }
+                }
+            }
+            guard findAXKeypadDigit(root: root, digit: String(cleanDigits.first!)) != nil else {
+                continue
             }
             var pressedCount = 0
             for ch in digits {
-                if ch == "w" || ch == "W" {
-                    Thread.sleep(forTimeInterval: 0.5)
+                if ch == "w" || ch == "W" || ch == "," {
+                    Thread.sleep(forTimeInterval: 0.50)
                     continue
                 }
-                if clickAXKeypadDigit(root: axApp, digit: String(ch)) {
+                if clickAXKeypadDigit(root: root, digit: String(ch)) {
                     pressedCount += 1
                     Thread.sleep(forTimeInterval: 0.18)
                 }
             }
             if pressedCount == cleanDigits.count {
-                return true
+                return "pressed \(pressedCount) digit(s) in \(bid)"
             }
         }
-        return false
+        return nil
+    }
+
+    private func dtmfCGKeySpec(for ch: Character) -> (CGKeyCode, CGEventFlags, UniChar)? {
+        switch ch {
+        case "0": return (29, [], 0x30)
+        case "1": return (18, [], 0x31)
+        case "2": return (19, [], 0x32)
+        case "3": return (20, [], 0x33)
+        case "4": return (21, [], 0x34)
+        case "5": return (23, [], 0x35)
+        case "6": return (22, [], 0x36)
+        case "7": return (26, [], 0x37)
+        case "8": return (28, [], 0x38)
+        case "9": return (25, [], 0x39)
+        case "*": return (28, .maskShift, 0x2A)
+        case "#": return (20, .maskShift, 0x23)
+        default: return nil
+        }
+    }
+
+    // Sends DTMF keystrokes via CGEvent directly to Phone.app / FaceTime.app's active call window
+    // so Catalyst/AppKit translates them into native carrier RFC 2833 tones even when AX keypad
+    // buttons are collapsed or inaccessible.
+    private func sendCGEventDTMFDigits(_ digits: String) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let cleanDigits = digits.filter { $0 != "w" && $0 != "W" && $0 != "," }
+        guard !cleanDigits.isEmpty else { return "pause-only" }
+
+        let callAppIDs = ["com.apple.mobilephone", "com.apple.FaceTime"]
+        var targetApp: NSRunningApplication?
+        var targetWin: AXUIElement?
+        for app in runningContinuityApps(bundleIDs: callAppIDs) {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            for win in axWindows(axApp) {
+                if isActiveCallWindow(win) {
+                    targetApp = app
+                    targetWin = win
+                    break
+                }
+            }
+            if targetWin != nil { break }
+        }
+        guard let app = targetApp, let win = targetWin else { return nil }
+
+        // Ensure the active call window (not the Recents/Search window) is raised & main.
+        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        let pid = app.processIdentifier
+        let bid = app.bundleIdentifier ?? "com.apple.mobilephone"
+
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return nil }
+        var sentCount = 0
+        for ch in digits {
+            if ch == "w" || ch == "W" || ch == "," {
+                Thread.sleep(forTimeInterval: 0.50)
+                continue
+            }
+            guard let (keyCode, flags, uni) = dtmfCGKeySpec(for: ch),
+                  let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+                continue
+            }
+            down.flags = flags
+            up.flags = flags
+            var u = uni
+            down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
+            up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
+            down.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.08)
+            up.postToPid(pid)
+            sentCount += 1
+            Thread.sleep(forTimeInterval: 0.14)
+        }
+        return sentCount == cleanDigits.count ? "posted \(sentCount) CGEvent keystroke(s) to \(bid) pid=\(pid)" : nil
     }
 
     @discardableResult
-    private func clickAXKeypadDigit(root: AXUIElement, digit: String) -> Bool {
-        var childrenObj: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenObj) == .success,
-              let children = childrenObj as? [AXUIElement] else { return false }
-        for child in children {
-            var roleObj: CFTypeRef?
-            var titleObj: CFTypeRef?
-            var descObj: CFTypeRef?
-            _ = AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleObj)
-            _ = AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleObj)
-            _ = AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descObj)
-            if (roleObj as? String) == kAXButtonRole as String {
-                let t = ((titleObj as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let d = ((descObj as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if t == digit || d == digit ||
-                    t.hasPrefix(digit + " ") || d.hasPrefix(digit + " ") ||
-                    t.hasPrefix(digit + "\n") || d.hasPrefix(digit + "\n") ||
-                    d.hasPrefix(digit + ",") {
-                    _ = AXUIElementPerformAction(child, kAXPressAction as CFString)
-                    return true
+    private func clickAXControl(root: AXUIElement, matchingLower: Set<String>, depth: Int = 0, maxDepth: Int = 18) -> Bool {
+        if depth > maxDepth { return false }
+        let clickableRoles: Set<String> = [
+            kAXButtonRole as String,
+            kAXCheckBoxRole as String,
+            kAXRadioButtonRole as String,
+            kAXMenuItemRole as String
+        ]
+        let role = axStringAttr(root, kAXRoleAttribute)
+        if clickableRoles.contains(role) {
+            for lbl in axElementLabels(root) {
+                if matchingLower.contains(lbl.lowercased()) {
+                    if AXUIElementPerformAction(root, kAXPressAction as CFString) == .success {
+                        return true
+                    }
                 }
-            }
-            if clickAXKeypadDigit(root: child, digit: digit) {
-                return true
             }
         }
-        return false
-    }
-
-    @discardableResult
-    private func clickAXButton(root: AXUIElement, title: String) -> Bool {
-        var childrenObj: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenObj) == .success,
-              let children = childrenObj as? [AXUIElement] else { return false }
-        for child in children {
-            var roleObj: CFTypeRef?
-            var titleObj: CFTypeRef?
-            var descObj: CFTypeRef?
-            _ = AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleObj)
-            _ = AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleObj)
-            _ = AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descObj)
-            if (roleObj as? String) == kAXButtonRole as String {
-                let t = (titleObj as? String) ?? ""
-                let d = (descObj as? String) ?? ""
-                if t == title || d == title {
-                    _ = AXUIElementPerformAction(child, kAXPressAction as CFString)
-                    return true
-                }
-            }
-            if clickAXButton(root: child, title: title) {
+        for child in axChildren(root) {
+            if clickAXControl(root: child, matchingLower: matchingLower, depth: depth + 1, maxDepth: maxDepth) {
                 return true
             }
         }
@@ -1036,8 +1344,13 @@ final class ContinuityController {
     }
 
     func shutdown(reason: String) {
-        if stopped { return }
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            return
+        }
         stopped = true
+        stateLock.unlock()
         stopAudioEngines()
         logProcess?.terminate()
         restoreDefaultInput()
@@ -1157,15 +1470,36 @@ func runRestoreMicMode(_ uid: String) {
     exit(1)
 }
 
+func runPromptAXMode() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    let trusted = AXIsProcessTrustedWithOptions(opts)
+    // Pump the main RunLoop briefly so the macOS TCC XPC registration completes cleanly.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    let report: [String: Any] = [
+        "bundleId": Bundle.main.bundleIdentifier ?? "com.agyhq.continuity-helper",
+        "axTrusted": trusted
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: report),
+       let str = String(data: data, encoding: .utf8) {
+        print(str)
+    }
+    exit(0)
+}
+
 var sockPath = ""
 var micRestorePath = ""
 var doctorMode = false
 var doctorOutPath = ""
+var promptAXMode = false
 var restoreUID = ""
 
 for arg in CommandLine.arguments.dropFirst() {
     if arg == "--doctor" {
         doctorMode = true
+    } else if arg == "--prompt-ax" {
+        promptAXMode = true
     } else if arg.hasPrefix("--doctor-out=") {
         doctorOutPath = String(arg.dropFirst("--doctor-out=".count))
     } else if arg.hasPrefix("--sock=") {
@@ -1181,31 +1515,74 @@ if doctorMode {
     runDoctorMode(outPath: doctorOutPath)
     exit(0)
 }
+if promptAXMode {
+    runPromptAXMode()
+}
 if !restoreUID.isEmpty {
     runRestoreMicMode(restoreUID)
 }
 guard !sockPath.isEmpty else {
-    fputs("usage: HQContinuityHelper --sock=<path> [--mic-restore=<path>] | --doctor | --restore-mic=<uid>\n", stderr)
+    fputs("usage: HQContinuityHelper --sock=<path> [--mic-restore=<path>] | --doctor | --prompt-ax | --restore-mic=<uid>\n", stderr)
     exit(2)
 }
+
+// Initialize AppKit as a prohibited background app and pump NSApplication.shared.run() on the
+// main thread so LaunchServices/WindowServer/TCC events and NSWorkspace.runningApplications
+// updates are always processed while socket I/O runs on a dedicated background queue.
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
 
 do {
     let sock = try UnixFrameSocket(path: sockPath)
     let ctrl = ContinuityController(sock: sock, micRestorePath: micRestorePath)
-    sock.sendJSON(["event": "ready", "bundleId": Bundle.main.bundleIdentifier ?? "com.agyhq.continuity-helper"])
-    while let (kind, epoch, _, payload) = sock.readFrame() {
-        switch kind {
-        case kFrameKindControl:
-            if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
-                ctrl.handleControl(obj, epoch: epoch)
+
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))
+    termSrc.setEventHandler {
+        ctrl.shutdown(reason: "sigterm")
+        exit(0)
+    }
+    termSrc.resume()
+    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue.global(qos: .userInteractive))
+    intSrc.setEventHandler {
+        ctrl.shutdown(reason: "sigint")
+        exit(0)
+    }
+    intSrc.resume()
+
+    sock.sendJSON([
+        "event": "ready",
+        "bundleId": Bundle.main.bundleIdentifier ?? "com.agyhq.continuity-helper",
+        "axTrusted": AXIsProcessTrusted()
+    ])
+
+    let readerQueue = DispatchQueue(label: "com.agyhq.continuity.reader", qos: .userInteractive)
+    readerQueue.async {
+        while let (kind, epoch, _, payload) = sock.readFrame() {
+            switch kind {
+            case kFrameKindControl:
+                if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+                    ctrl.handleControl(obj, epoch: epoch)
+                }
+            case kFrameKindTXPCM24k:
+                ctrl.handleTXAudio(epoch: epoch, data: payload)
+            default:
+                break
             }
-        case kFrameKindTXPCM24k:
-            ctrl.handleTXAudio(epoch: epoch, data: payload)
-        default:
-            break
+        }
+        ctrl.shutdown(reason: "socket_closed")
+        DispatchQueue.main.async {
+            NSApplication.shared.terminate(nil)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+            exit(0)
         }
     }
-    ctrl.shutdown(reason: "socket_closed")
+
+    withExtendedLifetime((ctrl, termSrc, intSrc)) {
+        app.run()
+    }
 } catch {
     fputs("HQContinuityHelper error: \(error)\n", stderr)
     exit(1)

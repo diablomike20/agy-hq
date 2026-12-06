@@ -76,7 +76,7 @@ Subcommands:
   use <macos-continuity|twilio-media-streams|loopback-mock>  Swap default CallTransport in 1 command
   voice <enroll|import|status|test|revoke>             Manage optional personal voice replication (--voice=my-voice)
   setup [--transport=macos-continuity]                 Compile embedded HQContinuityHelper.app & stage trust.json proposal
-  doctor [--transport=...] [--repair] [--json]         Verify bundle trust, BlackHole 2ch, TCC, Twilio, or repair mic state
+  doctor [--transport=...] [--repair] [--request-ax] [--json] Verify bundle trust, signing, BlackHole 2ch, TCC, or repair mic state
   test-live [--prompt="..."] [--play]                  Verify real Gemini Live API WebSocket auth & 24kHz audio synthesis
   propose --to=<E.164> --callee="..." --goal="..."     Stage an approval-bound outbound call proposal (30m / $1.00 defaults)
   status [--call=<id>] [--json]                        Show active/recent call status, cost meter & transport (taint-free)
@@ -304,9 +304,13 @@ func runCallDoctorCLI(vaultDir string, args []string) {
 	fs := flag.NewFlagSet("call doctor", flag.ExitOnError)
 	transport := fs.String("transport", "", "Transport to inspect (defaults to configured defaultTransport)")
 	repair := fs.Bool("repair", false, "Reap orphaned calls and repair stale mic_restore.json")
+	requestAX := fs.Bool("request-ax", false, "Register HQContinuityHelper.app in macOS Accessibility Settings via AXIsProcessTrustedWithOptions")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	_ = fs.Parse(args)
 
+	if *requestAX {
+		dieIfErr("hq call doctor --request-ax", voice.RequestContinuityAccessibilityPrompt(vaultDir))
+	}
 	checks := voice.RunDoctor(vaultDir, *transport, *repair)
 	if *asJSON {
 		printJSON(checks)

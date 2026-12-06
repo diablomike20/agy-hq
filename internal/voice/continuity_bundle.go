@@ -1,20 +1,27 @@
 package voice
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/zjshen14/agy-hq/internal/approvals"
 	"github.com/zjshen14/agy-hq/internal/extension"
@@ -96,22 +103,163 @@ func BuildAndStageContinuityHelper(vaultDir, convID string) (approvals.Proposal,
 		return approvals.Proposal{}, extension.TrustBundle{}, "", err
 	}
 
-	// Sign with persistent local Keychain identity if available; fall back to ad-hoc "-" with note.
-	signID := "-"
-	signNote := "ad-hoc signed (create Keychain cert '" + ContinuityCertName + "' for persistent TCC across rebuilds)"
-	if checkCert := exec.Command("/usr/bin/security", "find-identity", "-v", "-p", "codesigning"); checkCert != nil {
-		if out, err := checkCert.Output(); err == nil && strings.Contains(string(out), ContinuityCertName) {
-			signID = ContinuityCertName
-			signNote = "signed with persistent Keychain identity '" + ContinuityCertName + "'"
-		}
-	}
-	signCmd := exec.Command("/usr/bin/codesign", "--force", "--deep", "--sign", signID, bundlePath)
+	// Sign with persistent local Keychain identity (auto-provisioning a self-signed code-signing
+	// cert in the user's login keychain if none exists so macOS TCC survives rebuilds); fall back
+	// to ad-hoc "-" only if Keychain provisioning/trust is declined or unavailable.
+	signID, signNote := ensureContinuityCodeSigningIdentity(vaultDir)
+	signCmd := exec.Command("/usr/bin/codesign", "--force", "--deep",
+		"--identifier", "com.agyhq.continuity-helper",
+		"--sign", signID, bundlePath)
 	signCmd.Env = approvals.SanitizedApprovalEnv(vaultDir)
 	if out, sErr := signCmd.CombinedOutput(); sErr != nil {
 		return approvals.Proposal{}, extension.TrustBundle{}, "", fmt.Errorf("codesign HQContinuityHelper.app failed: %v\n%s", sErr, strings.TrimSpace(string(out)))
 	}
 
 	return StageBundleTrustProposal(vaultDir, bundlePath, convID, signNote)
+}
+
+// generateLocalCodeSigningCertPEM creates a pure-Go self-signed 2048-bit RSA X.509 v3
+// Code Signing certificate & PKCS#1 private key suitable for macOS Keychain `codesign`.
+func generateLocalCodeSigningCertPEM(commonName string) (certPEM, keyPEM []byte, err error) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate RSA key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate serial: %w", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   commonName,
+			Organization: []string{"agy-hq Local Code Signing"},
+		},
+		NotBefore:             now.Add(-1 * time.Hour),
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create self-signed certificate: %w", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
+	return certPEM, keyPEM, nil
+}
+
+func hasValidCodeSigningIdentity(name string) bool {
+	out, err := exec.Command("/usr/bin/security", "find-identity", "-v", "-p", "codesigning").Output()
+	return err == nil && strings.Contains(string(out), name)
+}
+
+func resolveLoginKeychainPath() string {
+	if out, err := exec.Command("/usr/bin/security", "default-keychain", "-d", "user").Output(); err == nil {
+		p := strings.TrimSpace(string(out))
+		p = strings.Trim(p, `"`)
+		if p != "" {
+			return p
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, "Library", "Keychains", "login.keychain-db")
+	}
+	return "login.keychain-db"
+}
+
+func ensureContinuityCodeSigningIdentity(vaultDir string) (string, string) {
+	if hasValidCodeSigningIdentity(ContinuityCertName) {
+		return ContinuityCertName, "signed with persistent Keychain identity '" + ContinuityCertName + "'"
+	}
+	if os.Getenv("HQ_SKIP_KEYCHAIN_CERT_CREATE") == "1" {
+		return "-", "ad-hoc signed (HQ_SKIP_KEYCHAIN_CERT_CREATE=1)"
+	}
+
+	certPEM, keyPEM, err := generateLocalCodeSigningCertPEM(ContinuityCertName)
+	if err != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (cert generation failed: %v)", err)
+	}
+	tmpDir, err := os.MkdirTemp("", "hq-continuity-cert-*")
+	if err != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (temp dir failed: %v)", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	certPath := filepath.Join(tmpDir, "cert.pem")
+	keyPath := filepath.Join(tmpDir, "key.pem")
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (write cert failed: %v)", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (write key failed: %v)", err)
+	}
+
+	keychain := resolveLoginKeychainPath()
+	// Import private key scoped strictly to /usr/bin/codesign and /usr/bin/security (never -A).
+	impKey := exec.Command("/usr/bin/security", "import", keyPath,
+		"-k", keychain, "-t", "priv", "-f", "openssl",
+		"-T", "/usr/bin/codesign", "-T", "/usr/bin/security")
+	if out, kErr := impKey.CombinedOutput(); kErr != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (keychain key import failed: %v %s)", kErr, strings.TrimSpace(string(out)))
+	}
+	impCert := exec.Command("/usr/bin/security", "import", certPath,
+		"-k", keychain, "-t", "cert", "-f", "openssl")
+	if out, cErr := impCert.CombinedOutput(); cErr != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (keychain cert import failed: %v %s)", cErr, strings.TrimSpace(string(out)))
+	}
+	// Trust the self-signed certificate strictly for Code Signing in the user trust store.
+	trustCmd := exec.Command("/usr/bin/security", "add-trusted-cert",
+		"-r", "trustRoot", "-p", "codeSign", "-k", keychain, certPath)
+	if out, tErr := trustCmd.CombinedOutput(); tErr != nil {
+		return "-", fmt.Sprintf("ad-hoc signed (trust cert declined/failed: %v %s — re-run `hq call setup` to enable persistent TCC)", tErr, strings.TrimSpace(string(out)))
+	}
+	if hasValidCodeSigningIdentity(ContinuityCertName) {
+		return ContinuityCertName, "provisioned & signed with persistent Keychain identity '" + ContinuityCertName + "'"
+	}
+	return "-", "ad-hoc signed (Keychain identity '" + ContinuityCertName + "' not yet valid for codesigning)"
+}
+
+func inspectBundleSigningStatus(bundlePath string) (persistent bool, summary string) {
+	out, err := exec.Command("/usr/bin/codesign", "-dvv", bundlePath).CombinedOutput()
+	if err != nil {
+		return false, fmt.Sprintf("codesign inspect failed: %v", err)
+	}
+	text := string(out)
+	if strings.Contains(text, "Signature=adhoc") {
+		return false, "ad-hoc signed — rebuilds reset macOS TCC grants; run `hq call setup` to provision persistent '" + ContinuityCertName + "' Keychain cert"
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "Authority=") {
+			auth := strings.TrimSpace(strings.TrimPrefix(line, "Authority="))
+			if auth != "" {
+				return true, fmt.Sprintf("signed with persistent Keychain identity '%s' (TCC survives rebuilds)", auth)
+			}
+		}
+	}
+	return true, "signed with non-adhoc identity"
+}
+
+// RequestContinuityAccessibilityPrompt launches the verified HQContinuityHelper.app in the
+// background with `--prompt-ax` so macOS registers com.agyhq.continuity-helper in
+// System Settings -> Privacy & Security -> Accessibility.
+func RequestContinuityAccessibilityPrompt(vaultDir string) error {
+	if runtime.GOOS != "darwin" {
+		return errors.New("macos-continuity accessibility prompt is only supported on macOS (darwin)")
+	}
+	bundlePath := ContinuityBundlePath(vaultDir)
+	if err := VerifyTrustedAppBundle(vaultDir, bundlePath); err != nil {
+		return err
+	}
+	cmd := exec.Command("/usr/bin/open", "-g", "-j", "-W", "-n", "-a", bundlePath, "--args", "--prompt-ax")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("prompt accessibility for HQContinuityHelper.app: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // StageBundleTrustProposal hashes every file inside bundlePath in place and stages an
@@ -301,6 +449,11 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 		} else {
 			checks = append(checks, DoctorCheck{Name: "continuity_bundle_trust", Status: "PASS", Detail: "SHA-256 + codesign verified in place"})
 			if runtime.GOOS == "darwin" {
+				if persistent, signSummary := inspectBundleSigningStatus(bundlePath); persistent {
+					checks = append(checks, DoctorCheck{Name: "continuity_signing", Status: "PASS", Detail: signSummary})
+				} else {
+					checks = append(checks, DoctorCheck{Name: "continuity_signing", Status: "WARN", Detail: signSummary})
+				}
 				out, dErr := runContinuityDoctorProbe(bundlePath, ContinuityExecutablePath(vaultDir))
 				if dErr != nil {
 					checks = append(checks, DoctorCheck{Name: "continuity_helper_probe", Status: "WARN", Detail: dErr.Error()})
@@ -324,9 +477,9 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "FAIL", Detail: "grant System Audio Recording Only to HQContinuityHelper.app in System Settings -> Privacy & Security -> Screen & System Audio Recording"})
 						}
 						if rep.AXTrusted {
-							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "PASS", Detail: "AXIsProcessTrusted() == true on com.agyhq.continuity-helper"})
+							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "PASS", Detail: "AXIsProcessTrusted() == true on com.agyhq.continuity-helper (native RFC 2833 DTMF ready)"})
 						} else {
-							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "WARN", Detail: "grant Accessibility to HQContinuityHelper.app (never Antigravity.app or Terminal.app)"})
+							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "WARN", Detail: "grant Accessibility to HQContinuityHelper.app (never Antigravity.app or Terminal.app) for native carrier RFC 2833 DTMF; run `hq call doctor --request-ax` then enable in System Settings -> Privacy & Security -> Accessibility"})
 						}
 						if rep.DefaultInputBusy {
 							checks = append(checks, DoctorCheck{Name: "mic_availability", Status: "WARN", Detail: "default microphone currently in use (" + rep.DefaultInputUID + ")"})
@@ -362,8 +515,8 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 	return checks
 }
 
-// runContinuityDoctorProbe invokes the helper bundle through LaunchServices
-// (`/usr/bin/open -W -n -a ...`) so macOS TCC attributes Audio Capture and
+// runContinuityDoctorProbe invokes the helper bundle hidden & backgrounded through LaunchServices
+// (`/usr/bin/open -g -j -W -n -a ...`) so macOS TCC attributes Audio Capture and
 // Accessibility checks to `com.agyhq.continuity-helper` rather than the caller's
 // parent terminal/IDE, falling back to direct binary execution if needed.
 func runContinuityDoctorProbe(bundlePath, exePath string) ([]byte, error) {
@@ -372,7 +525,7 @@ func runContinuityDoctorProbe(bundlePath, exePath string) ([]byte, error) {
 		tmpPath := tmpFile.Name()
 		_ = tmpFile.Close()
 		defer func() { _ = os.Remove(tmpPath) }()
-		cmd := exec.Command("/usr/bin/open", "-W", "-n", "-a", bundlePath,
+		cmd := exec.Command("/usr/bin/open", "-g", "-j", "-W", "-n", "-a", bundlePath,
 			"--args", "--doctor", "--doctor-out="+tmpPath)
 		if runErr := cmd.Run(); runErr == nil {
 			if data, rErr := os.ReadFile(tmpPath); rErr == nil && len(strings.TrimSpace(string(data))) > 0 {

@@ -2,7 +2,11 @@ package voice
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +18,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/ws"
+	"github.com/zjshen14/agy-hq/templates"
 )
 
 func TestDestinationAndCallPlanFirewall(t *testing.T) {
@@ -215,5 +220,151 @@ func TestTwilioIngressSignatureCapAndScreenedHandover(t *testing.T) {
 	}
 	if err := sess.Hangup(context.Background(), ReasonOwnerHangup); err == nil {
 		t.Fatal("Hangup must be forbidden after humanJoined (VC-9)")
+	}
+}
+
+func TestGenerateLocalCodeSigningCertPEM(t *testing.T) {
+	certPEM, keyPEM, err := generateLocalCodeSigningCertPEM(ContinuityCertName)
+	if err != nil {
+		t.Fatalf("generateLocalCodeSigningCertPEM: %v", err)
+	}
+	cBlock, _ := pem.Decode(certPEM)
+	if cBlock == nil || cBlock.Type != "CERTIFICATE" {
+		t.Fatalf("expected CERTIFICATE PEM block, got %v", cBlock)
+	}
+	kBlock, _ := pem.Decode(keyPEM)
+	if kBlock == nil || kBlock.Type != "RSA PRIVATE KEY" {
+		t.Fatalf("expected RSA PRIVATE KEY PEM block, got %v", kBlock)
+	}
+	cert, err := x509.ParseCertificate(cBlock.Bytes)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	if cert.Subject.CommonName != ContinuityCertName {
+		t.Fatalf("expected CN=%q, got %q", ContinuityCertName, cert.Subject.CommonName)
+	}
+	if cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		t.Fatal("expected KeyUsageDigitalSignature")
+	}
+	hasCodeSign := false
+	for _, eku := range cert.ExtKeyUsage {
+		if eku == x509.ExtKeyUsageCodeSigning {
+			hasCodeSign = true
+		}
+	}
+	if !hasCodeSign {
+		t.Fatal("expected ExtKeyUsageCodeSigning")
+	}
+	if cert.IsCA || !cert.BasicConstraintsValid {
+		t.Fatalf("expected non-CA leaf code-signing cert, got IsCA=%v BasicConstraintsValid=%v", cert.IsCA, cert.BasicConstraintsValid)
+	}
+}
+
+func TestContinuityTemplatesHardening(t *testing.T) {
+	plistRaw, err := templates.FS.ReadFile("voice/macos-continuity/Info.plist")
+	if err != nil {
+		t.Fatalf("read Info.plist: %v", err)
+	}
+	plist := string(plistRaw)
+	if !strings.Contains(plist, "<key>LSBackgroundOnly</key>") {
+		t.Fatal("Info.plist must set LSBackgroundOnly=true to prevent helper activation popups")
+	}
+	if strings.Contains(plist, "<key>LSUIElement</key>") {
+		t.Fatal("Info.plist must not use LSUIElement instead of LSBackgroundOnly")
+	}
+
+	swiftRaw, err := templates.FS.ReadFile("voice/macos-continuity/main.swift")
+	if err != nil {
+		t.Fatalf("read main.swift: %v", err)
+	}
+	swift := string(swiftRaw)
+	for _, want := range []string{
+		"NSApplication.shared",
+		"setActivationPolicy(.prohibited)",
+		"app.run()",
+		"--prompt-ax",
+		"isMainRecentsWindow",
+		"isActiveCallWindow",
+		"sendCGEventDTMFDigits",
+		`"star"`,
+		`"pound"`,
+	} {
+		if !strings.Contains(swift, want) {
+			t.Fatalf("main.swift missing expected hardening marker %q", want)
+		}
+	}
+}
+
+func TestContinuitySessionSendDTMFAckAndInbandHold(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	// Drain initial "dial" frame and reply to each "send_dtmf" frame with the requested method.
+	methodCh := make(chan string, 4)
+	go func() {
+		for {
+			f, err := ReadWireFrame(serverConn)
+			if err != nil {
+				return
+			}
+			if f.Kind != FrameKindControl {
+				continue
+			}
+			var req map[string]interface{}
+			if json.Unmarshal(f.Payload, &req) != nil {
+				continue
+			}
+			if req["op"] == "send_dtmf" {
+				method := <-methodCh
+				ack, _ := json.Marshal(map[string]interface{}{
+					"event":  "dtmf_sent",
+					"digits": req["digits"],
+					"method": method,
+					"detail": "test-" + method,
+				})
+				_ = WriteWireFrame(serverConn, WireFrame{Kind: FrameKindControl, Payload: ack})
+			}
+		}
+	}()
+
+	sess, err := newContinuitySession(clientConn, "", DialRequest{
+		CallID:          "call-dtmf-test",
+		DestinationE164: "+18005550199",
+		CalleeName:      "Test IVR",
+	})
+	if err != nil {
+		t.Fatalf("newContinuitySession: %v", err)
+	}
+	defer sess.Close()
+
+	// 1. AX native RFC 2833 ack returns promptly without sleeping the full in-band playout window.
+	methodCh <- "ax"
+	t0 := time.Now()
+	if err := sess.SendDTMF(context.Background(), "1"); err != nil {
+		t.Fatalf("SendDTMF ax: %v", err)
+	}
+	if elapsed := time.Since(t0); elapsed > 250*time.Millisecond {
+		t.Fatalf("expected fast return on AX DTMF ack, took %v", elapsed)
+	}
+
+	// 2. CGEvent native RFC 2833 ack also returns promptly.
+	methodCh <- "cgevent"
+	t1 := time.Now()
+	if err := sess.SendDTMF(context.Background(), "2*#"); err != nil {
+		t.Fatalf("SendDTMF cgevent: %v", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 250*time.Millisecond {
+		t.Fatalf("expected fast return on CGEvent DTMF ack, took %v", elapsed)
+	}
+
+	// 3. In-band fallback holds through dtmfPlayoutDuration so barge-in cannot clear the tone mid-beep.
+	methodCh <- "inband"
+	t2 := time.Now()
+	if err := sess.SendDTMF(context.Background(), "1"); err != nil {
+		t.Fatalf("SendDTMF inband: %v", err)
+	}
+	if elapsed := time.Since(t2); elapsed < 400*time.Millisecond {
+		t.Fatalf("expected in-band DTMF to hold through playout window (>=400ms), took %v", elapsed)
 	}
 }

@@ -64,9 +64,10 @@ func (t *ContinuityTransport) Dial(ctx context.Context, req DialRequest) (Transp
 		return nil, err
 	}
 
-	// Launch HQContinuityHelper.app via LaunchServices so macOS TCC binds strictly to its bundle ID (VC-4).
+	// Launch HQContinuityHelper.app hidden & backgrounded via LaunchServices so macOS TCC binds
+	// strictly to its bundle ID (VC-4) without stealing focus or popping up an unresponsive UI.
 	bundlePath := ContinuityBundlePath(t.vaultDir)
-	launchCmd := exec.CommandContext(ctx, "/usr/bin/open", "-n", "-a", bundlePath,
+	launchCmd := exec.CommandContext(ctx, "/usr/bin/open", "-g", "-j", "-n", "-a", bundlePath,
 		"--args", "--sock="+sockPath, "--mic-restore="+MicRestorePath(t.vaultDir))
 	if out, lErr := launchCmd.CombinedOutput(); lErr != nil {
 		_ = ln.Close()
@@ -92,6 +93,12 @@ func (t *ContinuityTransport) Dial(ctx context.Context, req DialRequest) (Transp
 	return newContinuitySession(conn, sockPath, req)
 }
 
+type dtmfAck struct {
+	digits string
+	method string
+	detail string
+}
+
 type continuitySession struct {
 	conn     net.Conn
 	sockPath string
@@ -99,6 +106,7 @@ type continuitySession struct {
 	rxW      *io.PipeWriter
 	events   chan TransportEvent
 	credits  chan struct{}
+	dtmfAcks chan dtmfAck
 
 	writeMu sync.Mutex
 	txEpoch atomic.Uint32
@@ -116,6 +124,7 @@ func newContinuitySession(conn net.Conn, sockPath string, req DialRequest) (*con
 		rxW:      rxW,
 		events:   make(chan TransportEvent, 32),
 		credits:  make(chan struct{}, 16),
+		dtmfAcks: make(chan dtmfAck, 8),
 	}
 	// Seed 8 initial 20ms credits (160ms burst window) to fill the 100ms jitter pre-buffer immediately.
 	for i := 0; i < 8; i++ {
@@ -165,6 +174,8 @@ func (s *continuitySession) readLoop() {
 				Reason      string `json:"reason"`
 				HandoverVia string `json:"handoverVia"`
 				Detail      string `json:"detail"`
+				Digits      string `json:"digits"`
+				Method      string `json:"method"`
 			}
 			if json.Unmarshal(frame.Payload, &msg) == nil {
 				switch msg.Event {
@@ -179,6 +190,14 @@ func (s *continuitySession) readLoop() {
 						s.human.Store(true)
 					}
 					s.emit(ev)
+				case "dtmf_sent":
+					fmt.Fprintf(os.Stderr, "[continuity] dtmf_sent digits=%q method=%s detail=%s\n", msg.Digits, msg.Method, msg.Detail)
+					select {
+					case s.dtmfAcks <- dtmfAck{digits: msg.Digits, method: msg.Method, detail: msg.Detail}:
+					default:
+					}
+				case "warning":
+					fmt.Fprintf(os.Stderr, "[continuity] warning: %s\n", msg.Detail)
 				case "error":
 					s.emit(TransportEvent{State: StateEnded, Reason: ReasonError, Detail: msg.Detail, Err: errors.New(msg.Detail)})
 				}
@@ -281,21 +300,47 @@ func (s *continuitySession) SendDTMF(ctx context.Context, digits string) error {
 	if err != nil {
 		return err
 	}
+	// Drain any stale ack before sending the next DTMF sequence.
+	for {
+		select {
+		case <-s.dtmfAcks:
+		default:
+			goto drained
+		}
+	}
+drained:
 	if err := s.sendControl(map[string]interface{}{
 		"op":     "send_dtmf",
 		"digits": valid,
 	}); err != nil {
 		return err
 	}
-	// Hold through the synthesized DTMF playout window so CallSupervisor keeps
-	// dtmfActive=true and IVR barge-in cannot clear the tone mid-beep (VC-7).
+	// Wait for helper acknowledgement (AX / CGEvent native RFC 2833 vs in-band fallback).
+	// For in-band fallback, also hold through the synthesized playout window so CallSupervisor
+	// keeps dtmfActive=true and IVR barge-in cannot clear the tone mid-beep (VC-7).
 	wait := dtmfPlayoutDuration(valid)
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	ackTimeout := wait + 2*time.Second
+	if ackTimeout < 3*time.Second {
+		ackTimeout = 3 * time.Second
+	}
+	ackTimer := time.NewTimer(ackTimeout)
+	defer ackTimer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-timer.C:
+	case ack := <-s.dtmfAcks:
+		if ack.method == "inband" {
+			playTimer := time.NewTimer(wait)
+			defer playTimer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-playTimer.C:
+				return nil
+			}
+		}
+		return nil
+	case <-ackTimer.C:
 		return nil
 	}
 }
