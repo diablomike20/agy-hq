@@ -288,6 +288,9 @@ func TestContinuityTemplatesHardening(t *testing.T) {
 		"sendCGEventDTMFDigits",
 		`"star"`,
 		`"pound"`,
+		"SO_NOSIGPIPE",
+		"SIGPIPE",
+		"ptr[f * bCh + 1] = -v",
 	} {
 		if !strings.Contains(swift, want) {
 			t.Fatalf("main.swift missing expected hardening marker %q", want)

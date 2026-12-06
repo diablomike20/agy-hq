@@ -407,15 +407,38 @@ final class BlackHoleTXEngine {
             let firstCh = max(Int(first.mNumberChannels), 1)
             let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * firstCh)
             let (mono, credits) = self.txRing.pullResampled(outFrames: frameCount, outRate: self.outRate)
-            for buf in abl {
-                guard let mData = buf.mData else { continue }
-                let ptr = mData.assumingMemoryBound(to: Float.self)
-                let bCh = max(Int(buf.mNumberChannels), 1)
-                let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * bCh)
-                let lim = min(frames, mono.count)
-                for f in 0..<lim {
-                    let v = mono[f]
-                    for c in 0..<bCh { ptr[f * bCh + c] = v }
+            // Write anti-phase (+v on ch0, -v on ch1) into BlackHole 2ch.
+            // macOS avconferenced AUVPAggregate enables a reference tap on BlackHole 2ch's output
+            // stream and downmixes (L+R)/2 as its AEC echo reference, while taking ch0 as mic input.
+            // Anti-phase makes the AEC reference sum identically to 0.0 so Voice Processing never
+            // cancels out TX speech, while ch0 delivers full-level unaltered speech to the callee.
+            if abl.count == 1 {
+                if let buf = abl.first, let mData = buf.mData {
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    let bCh = max(Int(buf.mNumberChannels), 1)
+                    let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * bCh)
+                    let lim = min(frames, mono.count)
+                    for f in 0..<lim {
+                        let v = mono[f]
+                        ptr[f * bCh] = v
+                        if bCh >= 2 {
+                            ptr[f * bCh + 1] = -v
+                            for c in 2..<bCh { ptr[f * bCh + c] = 0 }
+                        }
+                    }
+                }
+            } else {
+                for (bIdx, buf) in abl.enumerated() {
+                    guard let mData = buf.mData else { continue }
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    let bCh = max(Int(buf.mNumberChannels), 1)
+                    let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * bCh)
+                    let lim = min(frames, mono.count)
+                    let sign: Float = (bIdx == 1) ? -1.0 : (bIdx == 0 ? 1.0 : 0.0)
+                    for f in 0..<lim {
+                        let v = mono[f] * sign
+                        for c in 0..<bCh { ptr[f * bCh + c] = v }
+                    }
                 }
             }
             self.monitor.pushMono(mono, srcRate: self.outRate)
@@ -618,6 +641,10 @@ final class UnixFrameSocket {
     init(path: String) throws {
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { throw NSError(domain: "HQContinuityHelper", code: 1, userInfo: [NSLocalizedDescriptionKey: "socket() failed"]) }
+        // Prevent SIGPIPE termination on trailing audio writes when Go closes the socket on hangup,
+        // guaranteeing ctrl.shutdown() always restores the user's default microphone.
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let utf8 = path.utf8CString
@@ -1536,6 +1563,7 @@ do {
     let sock = try UnixFrameSocket(path: sockPath)
     let ctrl = ContinuityController(sock: sock, micRestorePath: micRestorePath)
 
+    signal(SIGPIPE, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     signal(SIGINT, SIG_IGN)
     let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))

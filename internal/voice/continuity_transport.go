@@ -363,10 +363,18 @@ func (s *continuitySession) Hangup(ctx context.Context, reason DisconnectReason)
 	if s.human.Load() {
 		return errors.New("hangup forbidden after human handover (VC-9)")
 	}
-	return s.sendControl(map[string]interface{}{
+	err := s.sendControl(map[string]interface{}{
 		"op":     "hangup",
 		"reason": string(reason),
 	})
+	if err == nil {
+		// Give helper a short window to press End and restore default microphone before Close().
+		select {
+		case <-ctx.Done():
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	return err
 }
 
 func (s *continuitySession) Close() error {
