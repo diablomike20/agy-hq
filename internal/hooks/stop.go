@@ -474,7 +474,10 @@ func HandleStop(r io.Reader, w io.Writer, vaultDir string) error {
 				}
 			}
 
-			if payload.TranscriptPath != "" {
+			// When hq daemon is live, defer heavy 4-5MB obs/index.json reconciliation & budget
+			// circuit-breaker sync to the daemon's async /api/console-sync worker so Stop hooks
+			// do not add 200-700ms of observability overhead to fast turns.
+			if payload.TranscriptPath != "" && (store.InGoTest() || !kernel.IsDaemonActiveFast(vaultDir)) {
 				_, _ = obs.ReconcileSubagentAttribution(vaultDir)
 				_, _ = obs.SyncDailyBudgetCircuitBreaker(vaultDir, time.Now())
 			}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/zjshen14/agy-hq/internal/events"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/obs"
 	"github.com/zjshen14/agy-hq/internal/obs/metrics"
 	"github.com/zjshen14/agy-hq/internal/store"
 )
@@ -178,6 +179,8 @@ func registerConsoleSyncRoute(mux *http.ServeMux, vaultDir, csrfToken string) {
 							time.Sleep(consoleSyncDebounceWindow)
 						}
 						for dirty.Swap(false) {
+							_, _ = obs.ReconcileSubagentAttribution(vaultDir)
+							_, _ = obs.SyncDailyBudgetCircuitBreaker(vaultDir, time.Now())
 							_ = syncMarkdownConsoleWithTrigger(vaultDir, 60*time.Second, "daemon_async")
 						}
 					}()

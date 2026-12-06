@@ -1171,6 +1171,116 @@ func ParseSingleTurnSlice(transcriptPath string, stepStartIdx int) TurnMetrics {
 	return acc.Finish()
 }
 
+// ReadLatestContextTokensTail reads only the tail of transcriptPath (256 KB -> 1 MB) to extract
+// the latest CurrentContextTokens and CompactedPendingNextTurn in <1ms, avoiding multi-MB full-file
+// JSON scans on every PreToolUse hook. Falls back to full ParseSingleTurnSlice only if no
+// PLANNER_RESPONSE or CHECKPOINT step appears in the tail window.
+func ReadLatestContextTokensTail(transcriptPath string) (currentTokens int64, compactedPending bool) {
+	if transcriptPath == "" {
+		return 0, false
+	}
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return 0, false
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return 0, false
+	}
+	size := st.Size()
+	if size <= 0 {
+		_ = f.Close()
+		return 0, false
+	}
+
+	scanTailChunk := func(window int64) (tok int64, comp bool, found bool) {
+		offset := int64(0)
+		if size > window {
+			offset = size - window
+		}
+		if _, sErr := f.Seek(offset, io.SeekStart); sErr != nil {
+			return 0, false, false
+		}
+		buf, rErr := io.ReadAll(f)
+		if rErr != nil || len(buf) == 0 {
+			return 0, false, false
+		}
+		// If we seeked mid-file, discard the partial first line.
+		if offset > 0 {
+			if nl := strings.IndexByte(string(buf), '\n'); nl >= 0 {
+				buf = buf[nl+1:]
+			} else {
+				return 0, false, false
+			}
+		}
+		for len(buf) > 0 {
+			var line []byte
+			if nl := indexByte(buf, '\n'); nl >= 0 {
+				line = buf[:nl]
+				buf = buf[nl+1:]
+			} else {
+				line = buf
+				buf = nil
+			}
+			if len(line) == 0 {
+				continue
+			}
+			// Fast substring pre-filter before json.Unmarshal so GENERIC tool outputs cost ~0ns.
+			if !containsAnyBytes(line, []byte("PLANNER_RESPONSE"), []byte("CHECKPOINT")) {
+				continue
+			}
+			var raw transcript.RawStep
+			if json.Unmarshal(line, &raw) != nil {
+				continue
+			}
+			normalizeRawStep(&raw)
+			if raw.Type == "CHECKPOINT" && isCompletedCheckpointStatus(raw.Status) {
+				tok = 0
+				comp = true
+				found = true
+			} else if raw.Type == "PLANNER_RESPONSE" {
+				if ctx := raw.InputTokens + raw.CacheReadTokens; ctx > 0 {
+					tok = ctx
+					comp = false
+					found = true
+				}
+			}
+		}
+		return tok, comp, found
+	}
+
+	for _, win := range []int64{256 * 1024, 1024 * 1024} {
+		tok, comp, found := scanTailChunk(win)
+		if found || size <= win {
+			_ = f.Close()
+			return tok, comp
+		}
+	}
+	_ = f.Close()
+	tm := ParseSingleTurnSlice(transcriptPath, 0)
+	return tm.CurrentContextTokens, tm.CompactedPendingNextTurn
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, ch := range b {
+		if ch == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func containsAnyBytes(haystack []byte, needles ...[]byte) bool {
+	s := string(haystack)
+	for _, n := range needles {
+		if strings.Contains(s, string(n)) {
+			return true
+		}
+	}
+	return false
+}
+
 // TranscriptContextState captures a conversation's latest context window size and uncompacted planner activity.
 type TranscriptContextState struct {
 	CurrentContextTokens            int64

@@ -1,7 +1,9 @@
 package obs
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,5 +115,38 @@ func TestAntigravityE2ETurnLatencyWaterfallAndAnatomy(t *testing.T) {
 	}
 	if len(anat.TopTools) != 2 || anat.TopTools[0].Tool != "read_file" || anat.TopTools[1].Tool != "run_command" {
 		t.Fatalf("unexpected TopTools: %+v", anat.TopTools)
+	}
+}
+
+func TestReadLatestContextTokensTailLargeTranscript(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "transcript.jsonl")
+	var b strings.Builder
+	// Write >350 KB of filler GENERIC steps so the initial 256 KB tail seek skips the beginning.
+	b.WriteString(`{"step_index":0,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T10:00:00Z","input_tokens":50000,"cache_read_tokens":0,"output_tokens":100}` + "\n")
+	pad := strings.Repeat("a", 4096)
+	for i := 1; i <= 90; i++ {
+		b.WriteString(`{"step_index":1,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T10:00:01Z","content":"` + pad + `"}` + "\n")
+	}
+	b.WriteString(`{"step_index":91,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T10:00:05Z","input_tokens":45000,"cache_read_tokens":120000,"output_tokens":200}` + "\n")
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, comp := ReadLatestContextTokensTail(p)
+	if tok != 165000 || comp {
+		t.Fatalf("ReadLatestContextTokensTail = (%d, %v), want (165000, false)", tok, comp)
+	}
+
+	// Append a completed CHECKPOINT and confirm compactedPending flips to true.
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"step_index":92,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-06T10:00:08Z"}` + "\n")
+	_ = f.Close()
+
+	tok2, comp2 := ReadLatestContextTokensTail(p)
+	if tok2 != 0 || !comp2 {
+		t.Fatalf("post-checkpoint ReadLatestContextTokensTail = (%d, %v), want (0, true)", tok2, comp2)
 	}
 }

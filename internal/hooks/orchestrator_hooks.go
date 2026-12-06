@@ -135,30 +135,30 @@ func evaluateContextWatermarkNudge(vaultDir string, payload ToolCallPayload) (st
 	if coordFresh && compFresh {
 		return "", false
 	}
-	tm := obs.ParseSingleTurnSlice(payload.TranscriptPath, 0)
-	if tm.CompactedPendingNextTurn {
+	currentCtx, compactedPending := obs.ReadLatestContextTokensTail(payload.TranscriptPath)
+	if compactedPending {
 		return "", false
 	}
 	if !coordFresh {
 		ceiling := obs.LoadBudgetConfig(vaultDir).EffectiveContextCeiling()
 		highThresh := max(int64(float64(ceiling)*coordinatorHighContextFraction), PreCompactionFlushTokens)
-		if tm.CurrentContextTokens >= highThresh {
+		if currentCtx >= highThresh {
 			slug := markContextNudgeAndSlug(vaultDir, coordMarker, payload.ConversationID)
-			pct := (float64(tm.CurrentContextTokens) / float64(ceiling)) * 100.0
+			pct := (float64(currentCtx) / float64(ceiling)) * 100.0
 			return fmt.Sprintf(
 				"⚠️ [Coordinator 60%% Context Watermark]: Context is at %s / %s (%.0f%% of ceiling). Delegate heavy file reads to subagents, save handoff state via `hq progress save --task=%s --goal=\"...\" --done=\"...\" --next=\"...\"`, and consider `/compact` between waves.",
-				obs.FormatTokensCompact(tm.CurrentContextTokens),
+				obs.FormatTokensCompact(currentCtx),
 				obs.FormatTokensCompact(ceiling),
 				pct,
 				slug,
 			), true
 		}
 	}
-	if !compFresh && tm.CurrentContextTokens >= PreCompactionFlushTokens {
+	if !compFresh && currentCtx >= PreCompactionFlushTokens {
 		slug := markContextNudgeAndSlug(vaultDir, compMarker, payload.ConversationID)
 		return fmt.Sprintf(
 			"💡 [Pre-Compaction Checkpoint Nudge]: Context has reached %s tokens (threshold: 120k). Before running `/compact` or ending a long turn, save a structured checkpoint via `./bin/hq progress save --task=%s --goal=\"...\" --done=\"...\" --next=\"...\"` so progress survives compaction.",
-			obs.FormatTokensCompact(tm.CurrentContextTokens), slug,
+			obs.FormatTokensCompact(currentCtx), slug,
 		), true
 	}
 	return "", false
