@@ -313,7 +313,7 @@ var (
 		"extension": true, "connector": true, "triggers": true, "sidecar": true,
 		"connector-driver": true, "channel": true, "delegate": true,
 		"pulse": true, "space": true, "cancel": true, "approvals": true,
-		"models": true, "tz": true, "monitor": true,
+		"models": true, "tz": true, "monitor": true, "call": true,
 		// Prose words that can follow `hq` in descriptive sentences
 		"daemon_gatekeeper": true, "binary": true, "cli": true, "microkernel": true,
 	}

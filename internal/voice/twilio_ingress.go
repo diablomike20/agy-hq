@@ -1,12 +1,17 @@
 package voice
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
-
-	"github.com/zjshen14/agy-hq/internal/ws"
+	"time"
 )
 
 var (
@@ -35,14 +40,16 @@ func lookupActiveTwilioSession(callID string) (*TwilioSession, bool) {
 
 // NewTwilioIngressHandler returns the isolated HTTP+WSS handler for daemon port 127.0.0.1:4243.
 // Twilio webhooks & Media Streams NEVER mount on :4242 (VC-10).
+// After validating X-Twilio-Signature at the ingress edge, requests are served either in-process
+// (unit tests) or transparently bridged over the worker's 0600 AF_UNIX socket (<call-id>-tw.sock).
 func NewTwilioIngressHandler(vaultDir string) http.Handler {
 	mux := http.NewServeMux()
 
-	verifyReq := func(w http.ResponseWriter, r *http.Request, isWS bool) (Config, bool) {
+	verifyReq := func(w http.ResponseWriter, r *http.Request, isWS bool) ([]byte, bool) {
 		cfg, err := LoadConfig(vaultDir)
 		if err != nil || strings.TrimSpace(cfg.Twilio.AuthToken) == "" || strings.TrimSpace(cfg.Twilio.PublicBaseURL) == "" {
 			http.Error(w, "twilio ingress not configured", http.StatusServiceUnavailable)
-			return cfg, false
+			return nil, false
 		}
 		base := strings.TrimRight(strings.TrimSpace(cfg.Twilio.PublicBaseURL), "/")
 		if isWS {
@@ -51,114 +58,73 @@ func NewTwilioIngressHandler(vaultDir string) http.Handler {
 		}
 		fullURL := base + r.URL.RequestURI()
 		var params url.Values
+		var rawBody []byte
 		if !isWS && r.Method == http.MethodPost {
-			_ = r.ParseForm()
-			params = r.PostForm
+			rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 256*1024))
+			_ = r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(rawBody))
+			parsed, _ := url.ParseQuery(string(rawBody))
+			params = parsed
 		}
 		if !VerifyTwilioSignature(cfg.Twilio.AuthToken, fullURL, params, r.Header.Get("X-Twilio-Signature")) {
 			http.Error(w, "invalid X-Twilio-Signature", http.StatusForbidden)
-			return cfg, false
+			return nil, false
 		}
-		return cfg, true
+		return rawBody, true
 	}
 
-	mux.HandleFunc("/voice/twilio/twiml/callee/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := verifyReq(w, r, false); !ok {
-			return
-		}
-		callID := strings.TrimPrefix(r.URL.Path, "/voice/twilio/twiml/callee/")
-		sess, ok := lookupActiveTwilioSession(callID)
-		if !ok {
-			http.Error(w, "unknown call", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-		_, _ = w.Write([]byte(sess.RenderCalleeTwiML()))
-	})
-
-	mux.HandleFunc("/voice/twilio/twiml/ai/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := verifyReq(w, r, false); !ok {
-			return
-		}
-		callID := strings.TrimPrefix(r.URL.Path, "/voice/twilio/twiml/ai/")
-		sess, ok := lookupActiveTwilioSession(callID)
-		if !ok {
-			http.Error(w, "unknown call", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-		_, _ = w.Write([]byte(sess.RenderAIStreamTwiML()))
-	})
-
-	mux.HandleFunc("/voice/twilio/whisper/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := verifyReq(w, r, false); !ok {
-			return
-		}
-		callID := strings.TrimPrefix(r.URL.Path, "/voice/twilio/whisper/")
-		sess, ok := lookupActiveTwilioSession(callID)
-		if !ok {
-			http.Error(w, "unknown call", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-		_, _ = w.Write([]byte(sess.RenderOwnerWhisperTwiML()))
-	})
-
-	mux.HandleFunc("/voice/twilio/whisper-confirm/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := verifyReq(w, r, false); !ok {
-			return
-		}
-		callID := strings.TrimPrefix(r.URL.Path, "/voice/twilio/whisper-confirm/")
-		sess, ok := lookupActiveTwilioSession(callID)
-		if !ok {
-			http.Error(w, "unknown call", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-		_, _ = w.Write([]byte(sess.ConfirmOwnerWhisper(r.FormValue("Digits"))))
-	})
-
-	mux.HandleFunc("/voice/twilio/status/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := verifyReq(w, r, false); !ok {
-			return
-		}
-		callID := strings.TrimPrefix(r.URL.Path, "/voice/twilio/status/")
-		if sess, ok := lookupActiveTwilioSession(callID); ok {
-			status := strings.ToLower(strings.TrimSpace(r.FormValue("CallStatus")))
-			switch status {
-			case "ringing":
-				sess.emit(TransportEvent{State: StateRinging})
-			case "busy":
-				sess.emit(TransportEvent{State: StateEnded, Reason: ReasonBusy})
-			case "no-answer":
-				sess.emit(TransportEvent{State: StateEnded, Reason: ReasonNoAnswer})
-			case "failed", "canceled":
-				sess.emit(TransportEvent{State: StateEnded, Reason: ReasonError})
-			case "completed":
-				if !sess.humanJoined.Load() {
-					sess.emit(TransportEvent{State: StateEnded, Reason: ReasonRemoteHangup})
-				}
+	dispatch := func(prefix string, isWS bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			rawBody, ok := verifyReq(w, r, isWS)
+			if !ok {
+				return
 			}
+			callID := strings.TrimPrefix(r.URL.Path, prefix)
+			if err := ValidateCallID(callID); err != nil {
+				http.Error(w, "invalid call id", http.StatusBadRequest)
+				return
+			}
+			if rawBody != nil {
+				r.Body = io.NopCloser(bytes.NewReader(rawBody))
+				r.ContentLength = int64(len(rawBody))
+			}
+			// 1. Fast path: in-process session (tests / embedded worker).
+			if sess, found := lookupActiveTwilioSession(callID); found {
+				sess.ServeSessionRoute(w, r)
+				return
+			}
+			// 2. Cross-process path: bridge verified HTTP or WebSocket upgrade to worker's 0600 AF_UNIX socket.
+			sockPath := TwilioSocketPath(vaultDir, callID)
+			if _, statErr := os.Stat(sockPath); statErr != nil {
+				http.Error(w, "unknown call", http.StatusNotFound)
+				return
+			}
+			proxy := &httputil.ReverseProxy{
+				Director: func(outReq *http.Request) {
+					outReq.URL.Scheme = "http"
+					outReq.URL.Host = "twilio-worker.local"
+					outReq.Host = "twilio-worker.local"
+				},
+				Transport: &http.Transport{
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+						d := net.Dialer{Timeout: 3 * time.Second}
+						return d.DialContext(ctx, "unix", sockPath)
+					},
+				},
+				ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+					http.Error(rw, "call worker unavailable", http.StatusBadGateway)
+				},
+			}
+			proxy.ServeHTTP(w, r)
 		}
-		w.WriteHeader(http.StatusNoContent)
-	})
+	}
 
-	mux.HandleFunc("/voice/twilio/stream/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := verifyReq(w, r, true); !ok {
-			return
-		}
-		callID := strings.TrimPrefix(r.URL.Path, "/voice/twilio/stream/")
-		sess, ok := lookupActiveTwilioSession(callID)
-		if !ok {
-			http.Error(w, "unknown call", http.StatusNotFound)
-			return
-		}
-		conn, err := ws.Upgrade(w, r, nil, nil)
-		if err != nil {
-			return
-		}
-		_ = sess.ServeMediaStream(conn)
-	})
+	mux.HandleFunc("/voice/twilio/twiml/callee/", dispatch("/voice/twilio/twiml/callee/", false))
+	mux.HandleFunc("/voice/twilio/twiml/ai/", dispatch("/voice/twilio/twiml/ai/", false))
+	mux.HandleFunc("/voice/twilio/whisper/", dispatch("/voice/twilio/whisper/", false))
+	mux.HandleFunc("/voice/twilio/whisper-confirm/", dispatch("/voice/twilio/whisper-confirm/", false))
+	mux.HandleFunc("/voice/twilio/status/", dispatch("/voice/twilio/status/", false))
+	mux.HandleFunc("/voice/twilio/stream/", dispatch("/voice/twilio/stream/", true))
 
 	return mux
 }

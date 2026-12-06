@@ -24,6 +24,7 @@ var CoreOSSkillSlugs = []string{
 // StarterSkillSlugs lists opt-in starter skill templates embedded in templates/skills/.
 var StarterSkillSlugs = []string{
 	"gchat",
+	"voice-call",
 	"swe-pulse",
 	"ledger-ingest",
 	"tax-prep",

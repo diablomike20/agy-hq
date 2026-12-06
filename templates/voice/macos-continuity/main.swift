@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import AVFoundation
 import ApplicationServices
 import AppKit
 import Darwin
@@ -751,7 +752,11 @@ final class ContinuityController {
     private var humanJoined = false
     private var stopped = false
     private var dialConfirmed = false
-    private var logProcess: Process?
+    private var callSeenActive = false
+    private var hangupRequested = false
+    private var fsmStage = 0 // 0=dialing, 1=ringing, 2=connected, 3=ended
+    private var inactiveStreak = 0
+    private var statePollTimer: DispatchSourceTimer?
     private var txSeq: UInt32 = 0
     private var rxSeq: UInt32 = 0
 
@@ -827,6 +832,7 @@ final class ContinuityController {
         case "hangup":
             stateLock.lock()
             let joined = humanJoined
+            hangupRequested = true
             stateLock.unlock()
             if !joined {
                 pressAXEndButton()
@@ -886,7 +892,7 @@ final class ContinuityController {
             }
         }
         sock.sendJSON(["event": "state", "state": "dialing"])
-        startTelephonyLogObserver()
+        startCallStatePoller()
 
         // Poll briefly for the outbound Call confirmation prompt on macOS Notification Center /
         // Phone / FaceTime (never clicking incoming call Accept/Answer banners).
@@ -939,42 +945,120 @@ final class ContinuityController {
 
     private var dialStartedAt: Date = Date()
 
-    private func startTelephonyLogObserver() {
+    // Monotonic call-state poller fusing Phone/FaceTime AX active-call windows and CoreAudio
+    // avconferenced process activity — replaces buffered `/usr/bin/log stream` parsing (D6).
+    private func startCallStatePoller() {
         self.dialStartedAt = Date()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        p.arguments = [
-            "stream", "--style", "compact",
-            "--predicate", "subsystem == \"com.apple.calls.callservicesd\" OR subsystem == \"com.apple.TelephonyUtilities\""
-        ]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
-            let data = fh.availableData
-            guard let self = self, !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            let lower = text.lowercased()
-            if lower.contains("sending") || lower.contains("ringing") || lower.contains("dialing") {
-                self.markDialConfirmed()
-                self.sock.sendJSON(["event": "state", "state": "ringing"])
-            }
-            if lower.contains("active") && (lower.contains("tucall") || lower.contains("callstate") || lower.contains("connected")) {
-                self.markDialConfirmed()
-                self.sock.sendJSON(["event": "state", "state": "connected"])
-            }
-            // macOS 26 callservicesd emits exact "All calls ended." and "Session ended with reason"
-            // when the active Continuity call disconnects (never match routine XPC transaction counts).
-            if Date().timeIntervalSince(self.dialStartedAt) >= 4.0 &&
-                (lower.contains("all calls ended") ||
-                 lower.contains("session ended with reason") ||
-                 (lower.contains("disconnected") && lower.contains("tucall"))) {
-                if !self.isStoppedOrHuman() {
-                    self.shutdown(reason: "remote_hangup")
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(350))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, !self.isStopped() else { return }
+            self.pollCallStateTick()
+        }
+        timer.resume()
+        self.statePollTimer = timer
+    }
+
+    private func hasActiveContinuityCallUI() -> (hasCallWindow: Bool, hasDurationTimer: Bool) {
+        guard AXIsProcessTrusted() else { return (false, false) }
+        for app in runningContinuityApps(bundleIDs: ["com.apple.mobilephone", "com.apple.FaceTime"]) {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            for win in axWindows(axApp) {
+                if app.bundleIdentifier == "com.apple.mobilephone" && isMainRecentsWindow(win) {
+                    continue
+                }
+                if isActiveCallWindow(win) {
+                    let hasTimer = axTreeContainsDurationLabel(root: win)
+                    return (true, hasTimer)
                 }
             }
         }
-        try? p.run()
-        self.logProcess = p
+        return (false, false)
+    }
+
+    private func axTreeContainsDurationLabel(root: AXUIElement, depth: Int = 0, maxDepth: Int = 14) -> Bool {
+        if depth > maxDepth { return false }
+        let role = axStringAttr(root, kAXRoleAttribute)
+        if role == (kAXStaticTextRole as String) {
+            let val = axStringAttr(root, kAXValueAttribute)
+            let title = axStringAttr(root, kAXTitleAttribute)
+            for cand in [val, title] {
+                if looksLikeCallDuration(cand) {
+                    return true
+                }
+            }
+        }
+        for child in axChildren(root) {
+            if axTreeContainsDurationLabel(root: child, depth: depth + 1, maxDepth: maxDepth) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func looksLikeCallDuration(_ s: String) -> Bool {
+        let parts = s.split(separator: ":")
+        guard parts.count == 2 || parts.count == 3 else { return false }
+        for p in parts {
+            guard p.count >= 1 && p.count <= 2 && p.allSatisfy({ $0.isNumber }) else { return false }
+        }
+        return true
+    }
+
+    private func pollCallStateTick() {
+        let elapsed = Date().timeIntervalSince(dialStartedAt)
+        let procs = findContinuityAudioProcessObjects()
+        let audioActive = !procs.isEmpty
+        let uiState = hasActiveContinuityCallUI()
+        let anyActive = audioActive || uiState.hasCallWindow
+
+        stateLock.lock()
+        let stage = fsmStage
+        let confirmed = dialConfirmed
+        let seenActive = callSeenActive
+        let human = humanJoined
+        stateLock.unlock()
+
+        if anyActive || confirmed {
+            stateLock.lock()
+            inactiveStreak = 0
+            if anyActive {
+                dialConfirmed = true
+            }
+            if stage < 1 && (confirmed || anyActive) {
+                fsmStage = 1
+                stateLock.unlock()
+                sock.sendJSON(["event": "state", "state": "ringing"])
+                return
+            }
+            if stage < 2 && (uiState.hasDurationTimer || (audioActive && elapsed >= 2.0)) {
+                fsmStage = 2
+                callSeenActive = true
+                stateLock.unlock()
+                sock.sendJSON(["event": "state", "state": "connected"])
+                return
+            }
+            if anyActive && !seenActive && elapsed >= 1.5 {
+                callSeenActive = true
+            }
+            stateLock.unlock()
+            return
+        }
+
+        // Neither active call UI nor Continuity audio is present.
+        if seenActive || (confirmed && elapsed >= 6.0) {
+            stateLock.lock()
+            inactiveStreak += 1
+            let streak = inactiveStreak
+            stateLock.unlock()
+            // 4 consecutive ticks (~1.4s) of confirmed inactivity -> call ended cleanly (also resolves B2 post-handover).
+            if streak >= 4 {
+                shutdown(reason: human ? "handover_detached" : "remote_hangup")
+            }
+        } else if elapsed >= 18.0 {
+            // Never connected (e.g. confirm banner dismissed or iPhone unreachable).
+            shutdown(reason: "no_answer")
+        }
     }
 
     private func runningContinuityApps(bundleIDs: [String] = kContinuityBundleIDs) -> [NSRunningApplication] {
@@ -1097,18 +1181,27 @@ final class ContinuityController {
         }
     }
 
-    // 3-tier DTMF delivery:
+    private enum AXDTMFResult {
+        case success(String)
+        case partial(String)
+        case unavailable
+    }
+
+    // 2-tier DTMF delivery (D5):
     //  1) AX keypad buttons inside the active call window (native carrier RFC 2833, zero focus steal)
-    //  2) CGEvent keystrokes targeted to the active call window (native carrier RFC 2833 fallback)
-    //  3) Synthesized ITU-T Q.23 in-band audio into BlackHole 2ch (last resort when AX unavailable)
+    //  2) Synthesized ITU-T Q.23 in-band audio into BlackHole 2ch (ONLY when 0 digits were pressed via AX)
     private func sendDTMFDigits(_ digits: String) -> (String, String) {
         let axTrusted = AXIsProcessTrusted()
         if axTrusted {
-            if let axDetail = pressAXKeypadDigits(digits) {
+            switch pressAXKeypadDigits(digits) {
+            case .success(let axDetail):
                 return ("ax", axDetail)
-            }
-            if let cgDetail = sendCGEventDTMFDigits(digits) {
-                return ("cgevent", cgDetail)
+            case .partial(let partialDetail):
+                // Never replay in-band after partial AX digits were already dialed (prevents double-dialing).
+                sock.sendJSON(["event": "warning", "detail": partialDetail])
+                return ("ax_partial", partialDetail)
+            case .unavailable:
+                break
             }
         }
         let pcm = synthesizeDTMF24k(digits)
@@ -1116,8 +1209,8 @@ final class ContinuityController {
             txRing.pushCurrentEpoch(pcmBytes: pcm)
         }
         let reason = axTrusted
-            ? "active call keypad not found via AX/CGEvent; fell back to inband audio"
-            : "AXIsProcessTrusted()==false; fell back to inband audio (grant Accessibility via `hq call doctor --request-ax` for native RFC 2833 DTMF)"
+            ? "active call keypad not found via AX; fell back to inband audio"
+            : "AXIsProcessTrusted()==false; fell back to inband audio (run `hq call setup` to grant Accessibility for native RFC 2833 DTMF)"
         return ("inband", reason)
     }
 
@@ -1169,10 +1262,10 @@ final class ContinuityController {
         return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
     }
 
-    private func pressAXKeypadDigits(_ digits: String) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+    private func pressAXKeypadDigits(_ digits: String) -> AXDTMFResult {
+        guard AXIsProcessTrusted() else { return .unavailable }
         let cleanDigits = digits.filter { $0 != "w" && $0 != "W" && $0 != "," }
-        guard !cleanDigits.isEmpty else { return "pause-only" }
+        guard !cleanDigits.isEmpty else { return .success("pause-only") }
 
         // Gather candidate roots with Active Call windows strictly first, excluding Phone's main
         // Recents/Dialer window so we never type digits into the new-call dialer popover.
@@ -1229,84 +1322,13 @@ final class ContinuityController {
                 }
             }
             if pressedCount == cleanDigits.count {
-                return "pressed \(pressedCount) digit(s) in \(bid)"
+                return .success("pressed \(pressedCount) digit(s) in \(bid)")
+            }
+            if pressedCount > 0 {
+                return .partial("partially pressed \(pressedCount)/\(cleanDigits.count) digit(s) in \(bid); skipping inband replay to avoid double-dial")
             }
         }
-        return nil
-    }
-
-    private func dtmfCGKeySpec(for ch: Character) -> (CGKeyCode, CGEventFlags, UniChar)? {
-        switch ch {
-        case "0": return (29, [], 0x30)
-        case "1": return (18, [], 0x31)
-        case "2": return (19, [], 0x32)
-        case "3": return (20, [], 0x33)
-        case "4": return (21, [], 0x34)
-        case "5": return (23, [], 0x35)
-        case "6": return (22, [], 0x36)
-        case "7": return (26, [], 0x37)
-        case "8": return (28, [], 0x38)
-        case "9": return (25, [], 0x39)
-        case "*": return (28, .maskShift, 0x2A)
-        case "#": return (20, .maskShift, 0x23)
-        default: return nil
-        }
-    }
-
-    // Sends DTMF keystrokes via CGEvent directly to Phone.app / FaceTime.app's active call window
-    // so Catalyst/AppKit translates them into native carrier RFC 2833 tones even when AX keypad
-    // buttons are collapsed or inaccessible.
-    private func sendCGEventDTMFDigits(_ digits: String) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
-        let cleanDigits = digits.filter { $0 != "w" && $0 != "W" && $0 != "," }
-        guard !cleanDigits.isEmpty else { return "pause-only" }
-
-        let callAppIDs = ["com.apple.mobilephone", "com.apple.FaceTime"]
-        var targetApp: NSRunningApplication?
-        var targetWin: AXUIElement?
-        for app in runningContinuityApps(bundleIDs: callAppIDs) {
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            for win in axWindows(axApp) {
-                if isActiveCallWindow(win) {
-                    targetApp = app
-                    targetWin = win
-                    break
-                }
-            }
-            if targetWin != nil { break }
-        }
-        guard let app = targetApp, let win = targetWin else { return nil }
-
-        // Ensure the active call window (not the Recents/Search window) is raised & main.
-        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-        _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-        let pid = app.processIdentifier
-        let bid = app.bundleIdentifier ?? "com.apple.mobilephone"
-
-        guard let src = CGEventSource(stateID: .hidSystemState) else { return nil }
-        var sentCount = 0
-        for ch in digits {
-            if ch == "w" || ch == "W" || ch == "," {
-                Thread.sleep(forTimeInterval: 0.50)
-                continue
-            }
-            guard let (keyCode, flags, uni) = dtmfCGKeySpec(for: ch),
-                  let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
-                continue
-            }
-            down.flags = flags
-            up.flags = flags
-            var u = uni
-            down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
-            up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
-            down.postToPid(pid)
-            Thread.sleep(forTimeInterval: 0.08)
-            up.postToPid(pid)
-            sentCount += 1
-            Thread.sleep(forTimeInterval: 0.14)
-        }
-        return sentCount == cleanDigits.count ? "posted \(sentCount) CGEvent keystroke(s) to \(bid) pid=\(pid)" : nil
+        return .unavailable
     }
 
     @discardableResult
@@ -1377,9 +1399,22 @@ final class ContinuityController {
             return
         }
         stopped = true
+        fsmStage = 3
+        let needFailClosedEnd = !humanJoined && !hangupRequested && (dialConfirmed || callSeenActive) &&
+            reason != "remote_hangup" && reason != "handover_detached" && reason != "no_answer"
+        if needFailClosedEnd {
+            hangupRequested = true
+        }
         stateLock.unlock()
+
+        statePollTimer?.cancel()
+        statePollTimer = nil
         stopAudioEngines()
-        logProcess?.terminate()
+        // B1: Never leave an active Continuity call open on the room mic if worker exits/crashes.
+        if needFailClosedEnd {
+            pressAXEndButton()
+            Thread.sleep(forTimeInterval: 0.15)
+        }
         restoreDefaultInput()
         sock.sendJSON(["event": "state", "state": "ended", "reason": reason])
     }
@@ -1446,39 +1481,192 @@ func synthesizeDTMF24k(_ digits: String) -> Data {
     return out
 }
 
-// MARK: - CLI Entrypoint
+// MARK: - CLI Entrypoint & Truthful TCC Probes (B8)
 
-func probeAudioCapturePermission() -> Bool {
+// Verifies real kTCCServiceAudioCapture permission (not merely AudioHardwareCreateProcessTap == noErr,
+// which silently delivers 0.0 samples when TCC is denied). Renders an inaudible silent-bus 1 kHz test
+// tone into BlackHole 2ch (zero speaker noise) and asserts non-zero peak amplitude on a global tap IOProc.
+func probeAudioCapturePermission() -> (granted: Bool, detail: String) {
     if #available(macOS 14.2, *) {
-        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-        desc.name = "HQDoctorProbe"
-        desc.isPrivate = true
-        var tapID = AudioObjectID(kAudioObjectUnknown)
-        let st = AudioHardwareCreateProcessTap(desc, &tapID)
-        if st == noErr && tapID != AudioObjectID(kAudioObjectUnknown) {
-            _ = AudioHardwareDestroyProcessTap(tapID)
-            return true
+        guard let bhID = findAudioDeviceByUID(kBlackHole2chUID) else {
+            // Still create/destroy a tap so macOS registers the app in System Audio Recording TCC if needed.
+            let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+            desc.name = "HQDoctorProbe"
+            desc.isPrivate = true
+            var tapID = AudioObjectID(kAudioObjectUnknown)
+            if AudioHardwareCreateProcessTap(desc, &tapID) == noErr && tapID != AudioObjectID(kAudioObjectUnknown) {
+                _ = AudioHardwareDestroyProcessTap(tapID)
+            }
+            return (false, "BlackHole 2ch missing; cannot run live non-zero tap probe")
         }
-        return false
+
+        // 1. Start a silent-bus 1 kHz probe tone onto BlackHole 2ch (never audible on real speakers).
+        var tonePhase: Double = 0.0
+        let bhRate = getDeviceNominalSampleRate(bhID)
+        var toneProcID: AudioDeviceIOProcID?
+        let toneSt = AudioDeviceCreateIOProcIDWithBlock(&toneProcID, bhID, nil) { _, _, _, outData, _ in
+            let outList = UnsafeMutableAudioBufferListPointer(outData)
+            for buf in outList {
+                guard let raw = buf.mData else { continue }
+                let ch = max(1, Int(buf.mNumberChannels))
+                let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * ch)
+                let ptr = raw.assumingMemoryBound(to: Float.self)
+                for f in 0..<frames {
+                    let s = Float(0.08 * sin(2.0 * Double.pi * 1000.0 * tonePhase / bhRate))
+                    tonePhase += 1.0
+                    for c in 0..<ch {
+                        ptr[f * ch + c] = s
+                    }
+                }
+            }
+        }
+        guard toneSt == noErr, let validToneProc = toneProcID else {
+            return (false, "failed to create BlackHole 2ch probe render IOProc")
+        }
+        if AudioDeviceStart(bhID, validToneProc) != noErr {
+            _ = AudioDeviceDestroyIOProcID(bhID, validToneProc)
+            return (false, "failed to start BlackHole 2ch probe render IOProc")
+        }
+        defer {
+            _ = AudioDeviceStop(bhID, validToneProc)
+            _ = AudioDeviceDestroyIOProcID(bhID, validToneProc)
+        }
+
+        // 2. Attach a private ProcessTap aggregate device & measure peak captured sample amplitude.
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.name = "HQDoctorLiveProbe"
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+        var tapID = AudioObjectID(kAudioObjectUnknown)
+        let tapSt = AudioHardwareCreateProcessTap(desc, &tapID)
+        guard tapSt == noErr, tapID != AudioObjectID(kAudioObjectUnknown) else {
+            return (false, "AudioHardwareCreateProcessTap failed (\(tapSt))")
+        }
+        defer { _ = AudioHardwareDestroyProcessTap(tapID) }
+
+        guard let tapUID = getCFStringProperty(tapID, kAudioTapPropertyUID), !tapUID.isEmpty else {
+            return (false, "missing AudioTap UID")
+        }
+        let aggUID = "com.agyhq.probe-agg.\(UUID().uuidString)"
+        let aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey as String: "HQDoctorProbeAgg",
+            kAudioAggregateDeviceUIDKey as String: aggUID,
+            kAudioAggregateDeviceIsPrivateKey as String: true,
+            kAudioAggregateDeviceIsStackedKey as String: false,
+            kAudioAggregateDeviceTapAutoStartKey as String: true,
+            kAudioAggregateDeviceTapListKey as String: [
+                [
+                    kAudioSubTapUIDKey as String: tapUID,
+                    kAudioSubTapDriftCompensationKey as String: true
+                ]
+            ]
+        ]
+        var aggID = AudioDeviceID(kAudioObjectUnknown)
+        guard AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &aggID) == noErr,
+              aggID != AudioDeviceID(kAudioObjectUnknown) else {
+            return (false, "failed to create probe aggregate device")
+        }
+        defer { _ = AudioHardwareDestroyAggregateDevice(aggID) }
+
+        let peakLock = NSLock()
+        var maxAbs: Float = 0.0
+        var callbacks = 0
+        var rxProcID: AudioDeviceIOProcID?
+        let rxSt = AudioDeviceCreateIOProcIDWithBlock(&rxProcID, aggID, nil) { _, inData, _, _, _ in
+            let inList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+            var localMax: Float = 0.0
+            for buf in inList {
+                guard let raw = buf.mData, buf.mDataByteSize > 0 else { continue }
+                let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+                let ptr = raw.assumingMemoryBound(to: Float.self)
+                for i in 0..<count {
+                    let a = abs(ptr[i])
+                    if a > localMax { localMax = a }
+                }
+            }
+            peakLock.lock()
+            callbacks += 1
+            if localMax > maxAbs { maxAbs = localMax }
+            peakLock.unlock()
+        }
+        guard rxSt == noErr, let validRxProc = rxProcID else {
+            return (false, "failed to attach probe tap IOProc")
+        }
+        if AudioDeviceStart(aggID, validRxProc) != noErr {
+            _ = AudioDeviceDestroyIOProcID(aggID, validRxProc)
+            return (false, "failed to start probe tap IOProc")
+        }
+        defer {
+            _ = AudioDeviceStop(aggID, validRxProc)
+            _ = AudioDeviceDestroyIOProcID(aggID, validRxProc)
+        }
+
+        for _ in 0..<18 {
+            Thread.sleep(forTimeInterval: 0.025)
+            peakLock.lock()
+            let cur = maxAbs
+            peakLock.unlock()
+            if cur > 1e-4 {
+                return (true, String(format: "verified live ProcessTap audio capture (peak=%.4f)", cur))
+            }
+        }
+        peakLock.lock()
+        let finalPeak = maxAbs
+        let finalCB = callbacks
+        peakLock.unlock()
+        return (false, String(format: "ProcessTap returned silence (peak=%.6f over %d callbacks — grant System Audio Recording Only to HQContinuityHelper.app)", finalPeak, finalCB))
     }
-    return false
+    return (false, "macOS 14.2+ required for AudioHardwareCreateProcessTap")
 }
 
-func runDoctorMode(outPath: String) {
+func checkMicrophonePermission(prompt: Bool) -> Bool {
+    let st = AVCaptureDevice.authorizationStatus(for: .audio)
+    if st == .authorized { return true }
+    if !prompt || st == .denied || st == .restricted {
+        return false
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var granted = false
+    AVCaptureDevice.requestAccess(for: .audio) { ok in
+        granted = ok
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 20.0)
+    return granted
+}
+
+func buildDoctorReport(promptPermissions: Bool) -> [String: Any] {
+    if promptPermissions {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+    }
     let curIn = getDefaultInputDevice()
     let curUID = getDeviceUID(curIn) ?? ""
     let hasBH = findAudioDeviceByUID(kBlackHole2chUID) != nil
     let micBusy = curIn != AudioDeviceID(kAudioObjectUnknown) && isDeviceRunningSomewhere(curIn)
-    let axTrusted = AXIsProcessTrusted()
-    let audioCaptureOK = probeAudioCapturePermission()
-    let report: [String: Any] = [
+    let micGranted = checkMicrophonePermission(prompt: promptPermissions)
+    let (audioCaptureOK, audioDetail) = probeAudioCapturePermission()
+    let axTrusted: Bool
+    if promptPermissions {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        axTrusted = AXIsProcessTrustedWithOptions(opts)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    } else {
+        axTrusted = AXIsProcessTrusted()
+    }
+    return [
         "bundleId": Bundle.main.bundleIdentifier ?? "com.agyhq.continuity-helper",
+        "micGranted": micGranted,
         "axTrusted": axTrusted,
         "audioCaptureGranted": audioCaptureOK,
+        "audioCaptureDetail": audioDetail,
         "blackHole2chFound": hasBH,
         "defaultInputUid": curUID,
         "defaultInputBusy": micBusy
     ]
+}
+
+func writeJSONReport(_ report: [String: Any], outPath: String) {
     if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted]) {
         if !outPath.isEmpty {
             try? data.write(to: URL(fileURLWithPath: outPath), options: .atomic)
@@ -1486,6 +1674,14 @@ func runDoctorMode(outPath: String) {
             print(str)
         }
     }
+}
+
+func runDoctorMode(outPath: String) {
+    writeJSONReport(buildDoctorReport(promptPermissions: false), outPath: outPath)
+}
+
+func runOnboardMode(outPath: String) {
+    writeJSONReport(buildDoctorReport(promptPermissions: true), outPath: outPath)
 }
 
 func runRestoreMicMode(_ uid: String) {
@@ -1508,16 +1704,14 @@ func runPromptAXMode() {
         "bundleId": Bundle.main.bundleIdentifier ?? "com.agyhq.continuity-helper",
         "axTrusted": trusted
     ]
-    if let data = try? JSONSerialization.data(withJSONObject: report),
-       let str = String(data: data, encoding: .utf8) {
-        print(str)
-    }
+    writeJSONReport(report, outPath: "")
     exit(0)
 }
 
 var sockPath = ""
 var micRestorePath = ""
 var doctorMode = false
+var onboardMode = false
 var doctorOutPath = ""
 var promptAXMode = false
 var restoreUID = ""
@@ -1525,6 +1719,8 @@ var restoreUID = ""
 for arg in CommandLine.arguments.dropFirst() {
     if arg == "--doctor" {
         doctorMode = true
+    } else if arg == "--onboard" {
+        onboardMode = true
     } else if arg == "--prompt-ax" {
         promptAXMode = true
     } else if arg.hasPrefix("--doctor-out=") {
@@ -1542,6 +1738,10 @@ if doctorMode {
     runDoctorMode(outPath: doctorOutPath)
     exit(0)
 }
+if onboardMode {
+    runOnboardMode(outPath: doctorOutPath)
+    exit(0)
+}
 if promptAXMode {
     runPromptAXMode()
 }
@@ -1549,7 +1749,7 @@ if !restoreUID.isEmpty {
     runRestoreMicMode(restoreUID)
 }
 guard !sockPath.isEmpty else {
-    fputs("usage: HQContinuityHelper --sock=<path> [--mic-restore=<path>] | --doctor | --prompt-ax | --restore-mic=<uid>\n", stderr)
+    fputs("usage: HQContinuityHelper --sock=<path> [--mic-restore=<path>] | --doctor | --onboard | --prompt-ax | --restore-mic=<uid>\n", stderr)
     exit(2)
 }
 

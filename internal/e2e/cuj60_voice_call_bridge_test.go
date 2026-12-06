@@ -81,13 +81,22 @@ func TestCUJ60_VoiceCallApprovalGateBargeInAndTransportParity(t *testing.T) {
 
 	baseEnv := append(os.Environ(), "HQ_ROOT_DIR="+env.rootDir, "HQ_VAULT_DIR="+env.vaultDir)
 
-	// 2. Verify direct `hq call start` without HQ_APPROVAL_EXEC_* capability fails closed in-binary (VC-2).
+	// 2. Verify direct `hq call start` without HQ_APPROVAL_EXEC_* capability AND direct `hq call worker`
+	//    without single-use worker launch token both fail closed in-binary (VC-2 / B4).
 	{
 		cmd := exec.Command(env.binPath, "call", "start", "--plan-file=/dev/null")
 		cmd.Env = baseEnv
 		out, err := cmd.CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "human-approved execution token") {
 			t.Fatalf("expected in-binary approval token failure on direct `hq call start`, err=%v out=%s", err, string(out))
+		}
+	}
+	{
+		cmd := exec.Command(env.binPath, "call", "worker", "--call=call-direct-bypass-01")
+		cmd.Env = baseEnv
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "worker launch token") {
+			t.Fatalf("expected in-binary B4 worker auth failure on direct `hq call worker`, err=%v out=%s", err, string(out))
 		}
 	}
 
@@ -108,10 +117,17 @@ func TestCUJ60_VoiceCallApprovalGateBargeInAndTransportParity(t *testing.T) {
 	mustRunV3(t, env, "call", "use", "macos-continuity")
 	mustRunV3(t, env, "call", "use", "loopback-mock")
 
-	// Mock Gemini Live WSS + Voice Replication HTTP server.
+	// Mock Gemini Live WSS + Flash Summarize HTTP server.
 	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1beta/voices" && r.Method == http.MethodPost {
-			_ = json.NewEncoder(w).Encode(map[string]string{"voice_key": "voicekey_cuj60_stateless"})
+		if strings.Contains(r.URL.Path, ":generateContent") && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"candidates": []map[string]interface{}{{
+					"content": map[string]interface{}{
+						"parts": []map[string]string{{"text": `{"outcome":"completed","recap":"Spoke with Acme Dental.","follow_up":false}`}},
+					},
+				}},
+			})
 			return
 		}
 		conn, err := ws.Upgrade(w, r, nil, nil)
@@ -164,32 +180,26 @@ func TestCUJ60_VoiceCallApprovalGateBargeInAndTransportParity(t *testing.T) {
 		t.Fatalf("hq call init --stdin-json failed: %v\n%s", err, string(out))
 	}
 
-	// Verify stateless Personal Voice enrollment (`store=false` -> voicekey_...) and VC-11 bank block.
-	srcWAV := filepath.Join(t.TempDir(), "src.wav")
-	conWAV := filepath.Join(t.TempDir(), "con.wav")
-	_ = os.WriteFile(srcWAV, []byte("RIFFsrc"), 0o600)
-	_ = os.WriteFile(conWAV, []byte("RIFFcon"), 0o600)
-	mustRunV3(t, env, "call", "voice", "enroll", "--lang=en-US", "--source="+srcWAV, "--consent="+conWAV)
-
-	bankCmd := exec.Command(env.binPath, "call", "propose",
-		"--to=+18005550199", "--callee=Chase Bank", "--goal=Check balance", "--voice=my-voice", "--allow-off-hours")
-	bankCmd.Env = baseEnv
-	if out, err := bankCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "VC-11") {
-		t.Fatalf("expected VC-11 bank block on --voice=my-voice, err=%v out=%s", err, string(out))
-	}
-
-	// 5. Full Approval -> Non-Blocking Setsid Worker (<2s) -> Listen-In -> Steer -> Takeover -> Taint-on-Transcript!
+	// Verify CallBrief + Option C disclosure mode in `hq call propose` preview.
 	propOut := mustRunV3(t, env, "call", "propose",
-		"--to=+18005550199", "--callee=Acme Dental", "--goal=Book cleaning", "--allow-off-hours", "--json")
+		"--to=+18005550199", "--callee=Acme Dental", "--goal=Book cleaning",
+		"--allowed-facts=Name: Alex; Callback: +14155550100",
+		"--forbidden=No credit card",
+		"--bounds=Free cleaning check only",
+		"--allow-off-hours", "--json")
 	var staged struct {
 		Proposal approvals.Proposal `json:"proposal"`
 		Plan     voice.CallPlan     `json:"plan"`
+		Preview  string             `json:"preview"`
 	}
 	if err := json.Unmarshal([]byte(propOut), &staged); err != nil {
 		t.Fatalf("parse propose json: %v\n%s", err, propOut)
 	}
-	if staged.Plan.MaxDurationSecs != 1800 || staged.Plan.MaxCostUSD != 1.00 || staged.Plan.MonitorAudio {
-		t.Fatalf("expected locked RFC-0034 defaults (1800s / $1.00 / quiet), got %+v", staged.Plan)
+	if staged.Plan.MaxDurationSecs != 1800 || staged.Plan.MaxCostUSD != 1.00 || staged.Plan.MonitorAudio || staged.Plan.DisclosureMode != voice.DisclosureStandard {
+		t.Fatalf("expected locked RFC-0034 defaults (1800s / $1.00 / quiet / standard disclosure), got %+v", staged.Plan)
+	}
+	if !strings.Contains(staged.Preview, "Disclosable Facts:") || !strings.Contains(staged.Preview, "Decision Bounds:") {
+		t.Fatalf("expected CallBrief fields in approval preview, got:\n%s", staged.Preview)
 	}
 
 	// ApproveProposal MUST execute `hq call start --plan-file=/dev/fd/3`, spawn detached Setsid worker, and return < 2s (VC-3)!
@@ -212,6 +222,13 @@ func TestCUJ60_VoiceCallApprovalGateBargeInAndTransportParity(t *testing.T) {
 	}
 	defer func() {
 		_ = syscall.Kill(started.WorkerPID, syscall.SIGTERM)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(started.WorkerPID, 0); err != nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
 	}()
 
 	// Wait briefly for initial mock Gemini Live turns & scrubbed transcript to flush.
@@ -231,6 +248,18 @@ func TestCUJ60_VoiceCallApprovalGateBargeInAndTransportParity(t *testing.T) {
 	hangupCmd.Env = baseEnv
 	if out, err := hangupCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "VC-9") {
 		t.Fatalf("expected VC-9 hangup refusal after human takeover, err=%v out=%s", err, string(out))
+	}
+
+	// Verify taint-free `hq call summarize` does NOT taint the caller conversation.
+	sumConv := "00000000-0000-4000-8000-0000000060b1"
+	sumCmd := exec.Command(env.binPath, "call", "summarize", "--call="+started.CallID, "--json")
+	sumCmd.Env = append(append([]string(nil), baseEnv...), "ANTIGRAVITY_CONVERSATION_ID="+sumConv)
+	sumOut, err := sumCmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(sumOut), "Spoke with Acme Dental") {
+		t.Fatalf("hq call summarize failed: err=%v out=%s", err, string(sumOut))
+	}
+	if _, tainted := taint.IsTainted(env.vaultDir, sumConv); tainted {
+		t.Fatalf("expected `hq call summarize` NOT to taint caller session %s", sumConv)
 	}
 
 	// Reading scrubbed transcript must scrub SSN and taint the caller LLM conversation (VC-5).

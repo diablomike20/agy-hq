@@ -43,7 +43,8 @@ func TestDestinationAndCallPlanFirewall(t *testing.T) {
 		CalleeName:      "Acme Dental",
 		Goal:            "Book a cleaning appointment",
 		Transport:       "loopback-mock",
-		VoiceMode:       VoiceModeMyVoice,
+		VoiceMode:       VoiceModeAssistant,
+		DisclosureMode:  DisclosureStandard,
 		MaxDurationSecs: DefaultMaxDurationSecs,
 		MaxCostUSD:      DefaultMaxCostUSD,
 		CalleeTimezone:  "UTC",
@@ -59,15 +60,27 @@ func TestDestinationAndCallPlanFirewall(t *testing.T) {
 		t.Fatal("expected expired NotAfter plan to fail closed")
 	}
 
-	// VC-11: bank/gov targets must reject my-voice to avoid SynthID/Pindrop fraud locks.
-	bankPlan := basePlan
-	bankPlan.CalleeName = "Chase Bank Support"
-	if err := ValidateCallPlan(bankPlan, daytime); err == nil {
-		t.Fatal("expected bank target with --voice=my-voice to be blocked (VC-11)")
+	// Unsupported voice mode or disclosure mode must fail closed.
+	badVoice := basePlan
+	badVoice.VoiceMode = VoiceMode("my-voice")
+	if err := ValidateCallPlan(badVoice, daytime); err == nil {
+		t.Fatal("expected removed my-voice mode to fail validation")
 	}
-	bankPlan.VoiceMode = VoiceModeAssistant
-	if err := ValidateCallPlan(bankPlan, daytime); err != nil {
-		t.Fatalf("expected bank target with --voice=assistant to pass, got: %v", err)
+	badDisc := basePlan
+	badDisc.DisclosureMode = DisclosureMode("none")
+	if err := ValidateCallPlan(badDisc, daytime); err == nil {
+		t.Fatal("expected invalid disclosure mode to fail validation")
+	}
+
+	// Verify Option C disclosure modes.
+	basePlan.OwnerDisplayName = "Alex"
+	if got := MandatoryOpeningDisclosure(basePlan); !strings.Contains(got, "AI assistant") || !strings.Contains(got, "recorded") {
+		t.Fatalf("expected standard disclosure to mention AI assistant + recorded, got %q", got)
+	}
+	recOnly := basePlan
+	recOnly.DisclosureMode = DisclosureRecordingOnly
+	if got := MandatoryOpeningDisclosure(recOnly); strings.Contains(got, "AI assistant") || !strings.Contains(got, "recorded") {
+		t.Fatalf("expected recording_only disclosure to mention recorded only, got %q", got)
 	}
 }
 
@@ -131,7 +144,8 @@ func TestTwilioIngressSignatureCapAndScreenedHandover(t *testing.T) {
 		DestinationE164: "+18005550199",
 		CalleeName:      "Acme Dental",
 	}, "secret-cap-token-999")
-	registerActiveTwilioSession("call-tw-01", sess)
+	// Deliberately DO NOT register in the in-process map so this test proves the cross-process
+	// AF_UNIX bridge (`:4243` daemon -> `<call-id>-tw.sock` worker) works end-to-end for HTTP + WSS!
 	defer sess.Close()
 
 	// 1. Reject invalid X-Twilio-Signature.
@@ -283,9 +297,12 @@ func TestContinuityTemplatesHardening(t *testing.T) {
 		"setActivationPolicy(.prohibited)",
 		"app.run()",
 		"--prompt-ax",
+		"--onboard",
 		"isMainRecentsWindow",
 		"isActiveCallWindow",
-		"sendCGEventDTMFDigits",
+		"startCallStatePoller",
+		"AXDTMFResult",
+		"needFailClosedEnd",
 		`"star"`,
 		`"pound"`,
 		"SO_NOSIGPIPE",
@@ -294,6 +311,14 @@ func TestContinuityTemplatesHardening(t *testing.T) {
 	} {
 		if !strings.Contains(swift, want) {
 			t.Fatalf("main.swift missing expected hardening marker %q", want)
+		}
+	}
+	for _, removed := range []string{
+		"sendCGEventDTMFDigits",
+		"startTelephonyLogObserver",
+	} {
+		if strings.Contains(swift, removed) {
+			t.Fatalf("main.swift must not retain removed legacy code %q", removed)
 		}
 	}
 }
@@ -351,14 +376,14 @@ func TestContinuitySessionSendDTMFAckAndInbandHold(t *testing.T) {
 		t.Fatalf("expected fast return on AX DTMF ack, took %v", elapsed)
 	}
 
-	// 2. CGEvent native RFC 2833 ack also returns promptly.
-	methodCh <- "cgevent"
+	// 2. Partial AX ack returns promptly without in-band double-dial replay.
+	methodCh <- "ax_partial"
 	t1 := time.Now()
 	if err := sess.SendDTMF(context.Background(), "2*#"); err != nil {
-		t.Fatalf("SendDTMF cgevent: %v", err)
+		t.Fatalf("SendDTMF ax_partial: %v", err)
 	}
 	if elapsed := time.Since(t1); elapsed > 250*time.Millisecond {
-		t.Fatalf("expected fast return on CGEvent DTMF ack, took %v", elapsed)
+		t.Fatalf("expected fast return on ax_partial DTMF ack, took %v", elapsed)
 	}
 
 	// 3. In-band fallback holds through dtmfPlayoutDuration so barge-in cannot clear the tone mid-beep.

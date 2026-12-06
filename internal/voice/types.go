@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/yamlmini"
 )
 
 // CallState models the canonical lifecycle of an outbound voice call across transports.
@@ -53,13 +54,35 @@ const (
 	ReasonHandoverDone DisconnectReason = "handover_detached"
 )
 
-// VoiceMode selects whether the AI speaks with a prebuilt studio voice or the user's replicated voice.
+// VoiceMode selects the Gemini Live voice mode (studio assistant).
 type VoiceMode string
 
 const (
 	VoiceModeAssistant VoiceMode = "assistant"
-	VoiceModeMyVoice   VoiceMode = "my-voice"
 )
+
+// DisclosureMode controls the opening disclosure policy (RFC-0034 v1.1 / VC-8).
+type DisclosureMode string
+
+const (
+	DisclosureStandard      DisclosureMode = "standard"       // Natural 1-sentence Duplex-style AI + recording opener (default)
+	DisclosureRecordingOnly DisclosureMode = "recording_only" // Recording notice only; disclose AI honestly if asked
+	DisclosureStrictClip    DisclosureMode = "strict_clip"    // Formal AI + recording notice on every call
+)
+
+// NormalizeDisclosureMode validates a disclosure mode string, defaulting empty to standard.
+func NormalizeDisclosureMode(raw string) (DisclosureMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(DisclosureStandard):
+		return DisclosureStandard, nil
+	case string(DisclosureRecordingOnly):
+		return DisclosureRecordingOnly, nil
+	case string(DisclosureStrictClip):
+		return DisclosureStrictClip, nil
+	default:
+		return "", fmt.Errorf("unsupported disclosure mode %q (expected standard, recording_only, or strict_clip)", raw)
+	}
+}
 
 // Default per-call safety ceilings locked by RFC-0034 §9.
 const (
@@ -73,10 +96,11 @@ const (
 
 // TransportCapabilities advertises transport features to approval cards and supervisor UI.
 type TransportCapabilities struct {
-	ExclusiveHostAudio      bool   `json:"exclusiveHostAudio"`
-	CallerIDLabel           string `json:"callerIdLabel"`
-	SupportsDesktopTakeover bool   `json:"supportsDesktopTakeover"`
-	SupportsPhoneTakeover   bool   `json:"supportsPhoneTakeover"`
+	ExclusiveHostAudio      bool    `json:"exclusiveHostAudio"`
+	CallerIDLabel           string  `json:"callerIdLabel"`
+	SupportsDesktopTakeover bool    `json:"supportsDesktopTakeover"`
+	SupportsPhoneTakeover   bool    `json:"supportsPhoneTakeover"`
+	EstRatePerMinUSD        float64 `json:"estRatePerMinUsd,omitempty"`
 }
 
 // DialRequest carries validated call parameters down to a CallTransport driver.
@@ -120,26 +144,57 @@ type TransportSession interface {
 	Close() error
 }
 
+// CallBrief captures structured pre-call preparation fields so the AI only discloses
+// approved facts and respects explicit decision bounds.
+type CallBrief struct {
+	Objective        string   `json:"objective,omitempty"`
+	SuccessCriteria  string   `json:"successCriteria,omitempty"`
+	AllowedFacts     []string `json:"allowedFacts,omitempty"`
+	Forbidden        []string `json:"forbidden,omitempty"`
+	DecisionBounds   string   `json:"decisionBounds,omitempty"`
+	VoicemailScript  string   `json:"voicemailScript,omitempty"`
+	AskOwnerTriggers []string `json:"askOwnerTriggers,omitempty"`
+}
+
+// CallOutcome holds kernel-validated, taint-free typed results reported by end_call.
+type CallOutcome struct {
+	Outcome          string  `json:"outcome,omitempty"` // completed, scheduled, quote_received, voicemail, no_answer, refused, needs_owner
+	AppointmentAt    string  `json:"appointmentAt,omitempty"`
+	PriceUSD         float64 `json:"priceUsd,omitempty"`
+	ConfirmationCode string  `json:"confirmationCode,omitempty"`
+	FollowUp         bool    `json:"followUp,omitempty"`
+}
+
+// CallMetadata stores quarantined free-text notes & summary inside private/voice/transcripts/<id>.meta.json (0600).
+type CallMetadata struct {
+	CallID    string   `json:"callId"`
+	Summary   string   `json:"summary,omitempty"`
+	Notes     []string `json:"notes,omitempty"`
+	UpdatedAt string   `json:"updatedAt"`
+}
+
 // CallPlan is the immutable, SHA-256-pinned execution plan piped over /dev/fd/3 on `hq approve`.
 type CallPlan struct {
-	SchemaVersion    int       `json:"schemaVersion"`
-	CallID           string    `json:"callId"`
-	DestinationE164  string    `json:"destinationE164"`
-	CalleeName       string    `json:"calleeName"`
-	CalleeCategory   string    `json:"calleeCategory,omitempty"` // "", "business", "bank", "gov", "personal"
-	Goal             string    `json:"goal"`
-	Transport        string    `json:"transport"`
-	VoiceMode        VoiceMode `json:"voiceMode"`
-	VoiceName        string    `json:"voiceName,omitempty"`
-	MaxDurationSecs  int       `json:"maxDurationSecs"`
-	MaxCostUSD       float64   `json:"maxCostUsd"`
-	MonitorAudio     bool      `json:"monitorAudio"`
-	AllowOffHours    bool      `json:"allowOffHours,omitempty"`
-	CalleeTimezone   string    `json:"calleeTimezone,omitempty"`
-	OwnerDisplayName string    `json:"ownerDisplayName,omitempty"`
-	ConversationID   string    `json:"conversationId,omitempty"`
-	CreatedAt        string    `json:"createdAt"`
-	NotAfter         string    `json:"notAfter"`
+	SchemaVersion    int            `json:"schemaVersion"`
+	CallID           string         `json:"callId"`
+	DestinationE164  string         `json:"destinationE164"`
+	CalleeName       string         `json:"calleeName"`
+	CalleeCategory   string         `json:"calleeCategory,omitempty"` // "", "business", "bank", "gov", "personal"
+	Goal             string         `json:"goal"`
+	Brief            *CallBrief     `json:"brief,omitempty"`
+	Transport        string         `json:"transport"`
+	VoiceMode        VoiceMode      `json:"voiceMode"`
+	VoiceName        string         `json:"voiceName,omitempty"`
+	DisclosureMode   DisclosureMode `json:"disclosureMode,omitempty"`
+	MaxDurationSecs  int            `json:"maxDurationSecs"`
+	MaxCostUSD       float64        `json:"maxCostUsd"`
+	MonitorAudio     bool           `json:"monitorAudio"`
+	AllowOffHours    bool           `json:"allowOffHours,omitempty"`
+	CalleeTimezone   string         `json:"calleeTimezone,omitempty"`
+	OwnerDisplayName string         `json:"ownerDisplayName,omitempty"`
+	ConversationID   string         `json:"conversationId,omitempty"`
+	CreatedAt        string         `json:"createdAt"`
+	NotAfter         string         `json:"notAfter"`
 }
 
 // TwilioConfig holds Twilio Media Streams credentials inside <vault>/private/voice/config.json (0600).
@@ -156,31 +211,19 @@ type TwilioConfig struct {
 
 // Config is persisted in <vault>/private/voice/config.json (0600, LLM-invisible).
 type Config struct {
-	SchemaVersion       int          `json:"schemaVersion"`
-	DefaultTransport    string       `json:"defaultTransport"`
-	GeminiAPIKey        string       `json:"geminiApiKey,omitempty"`
-	GeminiLiveURL       string       `json:"geminiLiveUrl,omitempty"`
-	GeminiAPIBaseURL    string       `json:"geminiApiBaseUrl,omitempty"`
-	DefaultVoiceMode    VoiceMode    `json:"defaultVoiceMode,omitempty"`
-	AssistantVoiceName  string       `json:"assistantVoiceName,omitempty"`
-	OwnerDisplayName    string       `json:"ownerDisplayName,omitempty"`
-	MonitorAudioDefault bool         `json:"monitorAudioDefault"`
-	MaxDurationSecs     int          `json:"maxDurationSecs"`
-	MaxCostUSD          float64      `json:"maxCostUsd"`
-	Twilio              TwilioConfig `json:"twilio,omitempty"`
-}
-
-// VoicePersona stores local metadata and client-managed voicekey_... state (store=false default).
-type VoicePersona struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	Language      string `json:"language"`
-	StoreRemote   bool   `json:"storeRemote"`
-	VoiceKey      string `json:"voiceKey,omitempty"`      // stateless voicekey_... (7d TTL)
-	RemoteVoiceID string `json:"remoteVoiceId,omitempty"` // imported or stored voice_... ID
-	SourceWAV     string `json:"sourceWav,omitempty"`
-	ConsentWAV    string `json:"consentWav,omitempty"`
-	CreatedAt     string `json:"createdAt"`
-	ExpiresAt     string `json:"expiresAt,omitempty"`
+	SchemaVersion       int            `json:"schemaVersion"`
+	DefaultTransport    string         `json:"defaultTransport"`
+	GeminiAPIKey        string         `json:"geminiApiKey,omitempty"`
+	GeminiLiveURL       string         `json:"geminiLiveUrl,omitempty"`
+	GeminiAPIBaseURL    string         `json:"geminiApiBaseUrl,omitempty"`
+	DefaultVoiceMode    VoiceMode      `json:"defaultVoiceMode,omitempty"`
+	AssistantVoiceName  string         `json:"assistantVoiceName,omitempty"`
+	DisclosureMode      DisclosureMode `json:"disclosureMode,omitempty"`
+	OwnerDisplayName    string         `json:"ownerDisplayName,omitempty"`
+	MonitorAudioDefault bool           `json:"monitorAudioDefault"`
+	MaxDurationSecs     int            `json:"maxDurationSecs"`
+	MaxCostUSD          float64        `json:"maxCostUsd"`
+	Twilio              TwilioConfig   `json:"twilio,omitempty"`
 }
 
 // PendingOwnerPrompt tracks a live Tier-1 ask_owner escalation waiting on owner input.
@@ -211,7 +254,7 @@ type CallRecord struct {
 	HeartbeatAt      string              `json:"heartbeatAt,omitempty"`
 	DurationSecs     int                 `json:"durationSecs"`
 	EstimatedCostUSD float64             `json:"estimatedCostUsd"`
-	Notes            []string            `json:"notes,omitempty"`
+	Outcome          *CallOutcome        `json:"outcome,omitempty"`
 	PendingPrompt    *PendingOwnerPrompt `json:"pendingPrompt,omitempty"`
 	ConversationID   string              `json:"conversationId,omitempty"`
 }
@@ -247,14 +290,6 @@ func ConfigPath(vaultDir string) string {
 	return filepath.Join(VoicePrivateDir(vaultDir), "config.json")
 }
 
-func PersonaDir(vaultDir string) string {
-	return filepath.Join(VoicePrivateDir(vaultDir), "persona")
-}
-
-func PersonaPath(vaultDir string) string {
-	return filepath.Join(PersonaDir(vaultDir), "persona.json")
-}
-
 func RunDir(vaultDir string) string {
 	return filepath.Join(VoicePrivateDir(vaultDir), "run")
 }
@@ -263,8 +298,20 @@ func ControlSocketPath(vaultDir, callID string) string {
 	return boundedUnixSocketPath(vaultDir, callID+".sock")
 }
 
+func ControlTokenPath(vaultDir, callID string) string {
+	return filepath.Join(RunDir(vaultDir), callID+".token")
+}
+
+func WorkerAuthPath(vaultDir, callID string) string {
+	return filepath.Join(RunDir(vaultDir), callID+".wauth")
+}
+
 func HelperSocketPath(vaultDir, callID string) string {
 	return boundedUnixSocketPath(vaultDir, callID+"-h.sock")
+}
+
+func TwilioSocketPath(vaultDir, callID string) string {
+	return boundedUnixSocketPath(vaultDir, callID+"-tw.sock")
 }
 
 // boundedUnixSocketPath stays strictly under macOS's 104-byte sockaddr_un.sun_path ceiling
@@ -287,6 +334,10 @@ func TranscriptPath(vaultDir, callID string) string {
 	return filepath.Join(VoicePrivateDir(vaultDir), "transcripts", callID+".jsonl")
 }
 
+func CallMetaPath(vaultDir, callID string) string {
+	return filepath.Join(VoicePrivateDir(vaultDir), "transcripts", callID+".meta.json")
+}
+
 func CallsLedgerPath(vaultDir string) string {
 	return filepath.Join(vaultDir, "memory", "calls.json")
 }
@@ -302,6 +353,7 @@ func DefaultConfig() Config {
 		DefaultTransport:    DefaultTransportName,
 		DefaultVoiceMode:    VoiceModeAssistant,
 		AssistantVoiceName:  DefaultAssistantVoice,
+		DisclosureMode:      DisclosureStandard,
 		MonitorAudioDefault: false,
 		MaxDurationSecs:     DefaultMaxDurationSecs,
 		MaxCostUSD:          DefaultMaxCostUSD,
@@ -337,6 +389,23 @@ func LoadConfig(vaultDir string) (Config, error) {
 	}
 	if strings.TrimSpace(cfg.AssistantVoiceName) == "" {
 		cfg.AssistantVoiceName = DefaultAssistantVoice
+	}
+	if dm, dErr := NormalizeDisclosureMode(string(cfg.DisclosureMode)); dErr == nil {
+		cfg.DisclosureMode = dm
+	} else {
+		cfg.DisclosureMode = DisclosureStandard
+	}
+	// Allow <vault>/config.yaml `voice.disclosure` to override when set.
+	if vaultDir != "" {
+		if rawYAML, yErr := os.ReadFile(filepath.Join(vaultDir, "config.yaml")); yErr == nil {
+			yamlmini.ScanSection(string(rawYAML), "voice", func(_ int, clean string) {
+				if k, v, ok := yamlmini.SplitKV(clean); ok && k == "disclosure" {
+					if dm, dErr := NormalizeDisclosureMode(yamlmini.UnquoteScalar(v)); dErr == nil {
+						cfg.DisclosureMode = dm
+					}
+				}
+			})
+		}
 	}
 	if cfg.MaxDurationSecs <= 0 {
 		cfg.MaxDurationSecs = DefaultMaxDurationSecs
@@ -387,36 +456,67 @@ func SetDefaultTransport(vaultDir, transportName string) (Config, error) {
 	return cfg, nil
 }
 
-// LoadPersona reads <vault>/private/voice/persona/persona.json if present.
-func LoadPersona(vaultDir string) (VoicePersona, bool, error) {
-	p := PersonaPath(vaultDir)
-	raw, err := os.ReadFile(p)
+// ReadCallMetadata loads quarantined free-text notes & summary for callID.
+func ReadCallMetadata(vaultDir, callID string) (CallMetadata, error) {
+	meta := CallMetadata{CallID: callID}
+	raw, err := os.ReadFile(CallMetaPath(vaultDir, callID))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return VoicePersona{}, false, nil
+			return meta, nil
 		}
-		return VoicePersona{}, false, err
+		return meta, err
 	}
-	var vp VoicePersona
-	if err := json.Unmarshal(raw, &vp); err != nil {
-		return VoicePersona{}, false, err
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return meta, err
 	}
-	return vp, true, nil
+	if meta.CallID == "" {
+		meta.CallID = callID
+	}
+	return meta, nil
 }
 
-// SavePersona persists <vault>/private/voice/persona/persona.json with 0600 permissions.
-func SavePersona(vaultDir string, vp VoicePersona) error {
-	if vp.SchemaVersion <= 0 {
-		vp.SchemaVersion = 1
+// AppendCallNote appends a scrubbed note to private/voice/transcripts/<id>.meta.json (0600).
+func AppendCallNote(vaultDir, callID, targetPhoneE164, note string) error {
+	scrubbed := ScrubTranscript(vaultDir, note, targetPhoneE164)
+	if strings.TrimSpace(scrubbed) == "" {
+		return nil
 	}
-	if err := os.MkdirAll(PersonaDir(vaultDir), 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(vp, "", "  ")
+	meta, err := ReadCallMetadata(vaultDir, callID)
 	if err != nil {
 		return err
 	}
-	return store.WriteAtomic(PersonaPath(vaultDir), append(data, '\n'), 0o600)
+	if len(meta.Notes) < 50 {
+		meta.Notes = append(meta.Notes, scrubbed)
+	}
+	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	return saveCallMetadata(vaultDir, meta)
+}
+
+// SaveCallSummary persists a scrubbed quarantined summary into private/voice/transcripts/<id>.meta.json (0600).
+func SaveCallSummary(vaultDir, callID, targetPhoneE164, summary string) error {
+	scrubbed := ScrubTranscript(vaultDir, summary, targetPhoneE164)
+	if strings.TrimSpace(scrubbed) == "" {
+		return nil
+	}
+	meta, err := ReadCallMetadata(vaultDir, callID)
+	if err != nil {
+		return err
+	}
+	meta.Summary = scrubbed
+	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	return saveCallMetadata(vaultDir, meta)
+}
+
+func saveCallMetadata(vaultDir string, meta CallMetadata) error {
+	p := CallMetaPath(vaultDir, meta.CallID)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return store.WriteAtomic(p, append(data, '\n'), 0o600)
 }
 
 // UpsertCallRecord inserts or updates a CallRecord in <vault>/memory/calls.json under store.RankCalls = 38.
@@ -543,7 +643,10 @@ func ReapOrphanCalls(ctx context.Context, vaultDir string) (int, error) {
 				if c.ControlSock != "" {
 					_ = os.Remove(c.ControlSock)
 				}
+				_ = os.Remove(ControlTokenPath(vaultDir, c.CallID))
+				_ = os.Remove(WorkerAuthPath(vaultDir, c.CallID))
 				_ = os.Remove(HelperSocketPath(vaultDir, c.CallID))
+				_ = os.Remove(TwilioSocketPath(vaultDir, c.CallID))
 				changed = true
 				reaped++
 			}
@@ -650,9 +753,8 @@ func ReadTranscriptEntries(vaultDir, callID string) ([]TranscriptEntry, error) {
 // =========================================================================
 
 var (
-	reE164Strict      = regexp.MustCompile(`^\+[1-9]\d{6,14}$`)
-	reValidCallID     = regexp.MustCompile(`^call-[a-z0-9][a-z0-9\-]{2,48}$`)
-	reBankOrGovCallee = regexp.MustCompile(`(?i)\b(?:bank|chase|citibank|wells\s+fargo|bofa|bank\s+of\s+america|amex|american\s+express|schwab|fidelity|vanguard|irs|social\s+security|ssa|dmv|uscis|medicare|treasury|credit\s+union)\b`)
+	reE164Strict  = regexp.MustCompile(`^\+[1-9]\d{6,14}$`)
+	reValidCallID = regexp.MustCompile(`^call-[a-z0-9][a-z0-9\-]{2,48}$`)
 )
 
 // High-risk NANP premium/international Caribbean/Pacific area codes frequently abused in toll fraud.
@@ -770,16 +872,12 @@ func ValidateCallPlan(plan CallPlan, now time.Time) error {
 		return fmt.Errorf("maxCostUsd %.2f out of range (0.01..25.00)", plan.MaxCostUSD)
 	}
 	switch plan.VoiceMode {
-	case "", VoiceModeAssistant, VoiceModeMyVoice:
+	case "", VoiceModeAssistant:
 	default:
-		return fmt.Errorf("unsupported voice mode %q (expected assistant or my-voice)", plan.VoiceMode)
+		return fmt.Errorf("unsupported voice mode %q (only studio 'assistant' mode is supported)", plan.VoiceMode)
 	}
-	if plan.VoiceMode == VoiceModeMyVoice {
-		cat := strings.ToLower(strings.TrimSpace(plan.CalleeCategory))
-		if cat == "bank" || cat == "gov" || cat == "government" || cat == "brokerage" ||
-			reBankOrGovCallee.MatchString(plan.CalleeName) || reBankOrGovCallee.MatchString(plan.Goal) {
-			return fmt.Errorf("voice mode 'my-voice' is blocked on bank/brokerage/government targets (%s) to prevent SynthID/Pindrop voice-biometric account freezes (VC-11); use --voice=assistant", plan.CalleeName)
-		}
+	if _, err := NormalizeDisclosureMode(string(plan.DisclosureMode)); err != nil {
+		return err
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -808,15 +906,23 @@ func ValidateCallPlan(plan CallPlan, now time.Time) error {
 	return nil
 }
 
-// MandatoryOpeningDisclosure builds the concise, natural opening disclosure (VC-8 & VC-11).
-// Keeps California recording notice brief without sounding like a robocall; always honest if asked directly.
+// MandatoryOpeningDisclosure builds the opening disclosure according to plan.DisclosureMode (VC-8).
+// Default ("standard") uses a short, natural Duplex-style AI + recording opener on the first human turn.
 func MandatoryOpeningDisclosure(plan CallPlan) string {
 	owner := strings.TrimSpace(plan.OwnerDisplayName)
 	if owner == "" {
-		owner = "the homeowner"
+		owner = "the caller"
 	}
-	if plan.VoiceMode == VoiceModeMyVoice {
-		return fmt.Sprintf("Hi, calling on behalf of %s on a recorded line.", owner)
+	mode, err := NormalizeDisclosureMode(string(plan.DisclosureMode))
+	if err != nil {
+		mode = DisclosureStandard
 	}
-	return fmt.Sprintf("Hi, I'm calling for %s — quick heads-up this call's recorded.", owner)
+	switch mode {
+	case DisclosureRecordingOnly:
+		return fmt.Sprintf("Hi, I'm calling for %s — quick heads-up this call is recorded.", owner)
+	case DisclosureStrictClip:
+		return fmt.Sprintf("Hello, this is an automated AI assistant calling on behalf of %s. This call is being recorded and transcribed.", owner)
+	default:
+		return fmt.Sprintf("Hi, I'm an AI assistant calling for %s — quick heads-up this call is recorded.", owner)
+	}
 }

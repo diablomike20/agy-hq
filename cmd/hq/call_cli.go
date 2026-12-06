@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/authz"
 	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/kernel"
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/taint"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/voice"
@@ -32,14 +35,12 @@ func runCallCLI(rootDir, vaultDir string, args []string) {
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "setup":
+		runCallSetupCLI(vaultDir, rest)
 	case "init":
 		runCallInitCLI(vaultDir, rest)
 	case "use":
 		runCallUseCLI(vaultDir, rest)
-	case "voice":
-		runCallVoiceCLI(vaultDir, rest)
-	case "setup":
-		runCallSetupCLI(vaultDir, rest)
 	case "doctor":
 		runCallDoctorCLI(vaultDir, rest)
 	case "test-live":
@@ -52,6 +53,8 @@ func runCallCLI(rootDir, vaultDir string, args []string) {
 		runCallWorkerCLI(vaultDir, rest)
 	case "status":
 		runCallStatusCLI(vaultDir, rest)
+	case "summarize":
+		runCallSummarizeCLI(vaultDir, rest)
 	case "transcript":
 		runCallTranscriptCLI(vaultDir, rest)
 	case "listen":
@@ -71,20 +74,34 @@ func runCallCLI(rootDir, vaultDir string, args []string) {
 func printCallUsage() {
 	fmt.Println(`Usage: hq call <subcommand> [flags]
 
-Subcommands:
-  init [--stdin-json]                                  Configure <vault>/private/voice/config.json (0600)
-  use <macos-continuity|twilio-media-streams|loopback-mock>  Swap default CallTransport in 1 command
-  voice <enroll|import|status|test|revoke>             Manage optional personal voice replication (--voice=my-voice)
-  setup [--transport=macos-continuity]                 Compile embedded HQContinuityHelper.app & stage trust.json proposal
-  doctor [--transport=...] [--repair] [--request-ax] [--json] Verify bundle trust, signing, BlackHole 2ch, TCC, or repair mic state
+Setup & Diagnostics:
+  setup [--transport=macos-continuity|twilio-media-streams] [--reconfigure] [--stage-only] [--json]
+                                                       Resumable 1-command voice-call setup wizard (config, signing, helper, TCC, skill)
+  doctor [--transport=...] [--quick] [--repair] [--request-ax] [--json]
+                                                       Verify bundle trust, signing, BlackHole 2ch, live TCC, or repair mic state
+  use <macos-continuity|twilio-media-streams|loopback-mock>
+                                                       Swap active default CallTransport in 1 command
+  init [--stdin-json]                                  Configure <vault>/private/voice/config.json (0600) non-interactively or via prompts
   test-live [--prompt="..."] [--play]                  Verify real Gemini Live API WebSocket auth & 24kHz audio synthesis
-  propose --to=<E.164> --callee="..." --goal="..."     Stage an approval-bound outbound call proposal (30m / $1.00 defaults)
-  status [--call=<id>] [--json]                        Show active/recent call status, cost meter & transport (taint-free)
-  transcript [--call=<id>] [--json]                    Read scrubbed call transcript (marks caller LLM session tainted)
+
+Calling & Live Controls:
+  propose --to=<E.164> --callee="..." --goal="..." [--brief-file=...] [--disclosure=standard|recording_only|strict_clip]
+                                                       Stage an approval-bound outbound call proposal (30m / $1.00 defaults)
+  status [--call=<id>] [--json]                        Show active/recent call status, typed outcome & cost meter (taint-free)
+  summarize [--call=<id>] [--json]                     Return a taint-free structured recap via Go-internal Gemini Flash extraction
+  transcript [--call=<id>] [--json]                    Read raw scrubbed call transcript (marks caller LLM session tainted)
   listen [--call=<id>] --on|--off                      Toggle live "Listen In" speaker audio
-  steer [--call=<id>] --say="..."                      Send authenticated owner mid-call steering via toolResponse
+  steer [--call=<id>] --say="..."                      Send authenticated owner mid-call steering
   takeover [--call=<id>] [--via=desktop|phone]         Hard-stop AI, disarm watchdogs & hand live voice to Desktop/Phone
   hangup [--call=<id>]                                 End an active AI-driven call (disarmed once human joins)`)
+}
+
+func isInteractiveTTY() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
 func runCallInitCLI(vaultDir string, args []string) {
@@ -118,8 +135,10 @@ func runCallInitCLI(vaultDir string, args []string) {
 		if patch.AssistantVoiceName != "" {
 			cfg.AssistantVoiceName = patch.AssistantVoiceName
 		}
-		if patch.DefaultVoiceMode != "" {
-			cfg.DefaultVoiceMode = patch.DefaultVoiceMode
+		if patch.DisclosureMode != "" {
+			dm, dErr := voice.NormalizeDisclosureMode(string(patch.DisclosureMode))
+			dieIfErr("hq call init disclosure mode", dErr)
+			cfg.DisclosureMode = dm
 		}
 		if patch.MaxDurationSecs > 0 {
 			cfg.MaxDurationSecs = patch.MaxDurationSecs
@@ -155,6 +174,12 @@ func runCallInitCLI(vaultDir string, args []string) {
 		if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
 			cfg.OwnerDisplayName = strings.TrimSpace(line)
 		}
+		fmt.Printf("Opening disclosure mode (standard|recording_only|strict_clip) [%s]: ", cfg.DisclosureMode)
+		if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+			dm, dErr := voice.NormalizeDisclosureMode(line)
+			dieIfErr("hq call init disclosure mode", dErr)
+			cfg.DisclosureMode = dm
+		}
 		fmt.Print("Paid-Tier Google AI Studio GEMINI_API_KEY (leave blank to keep existing): ")
 		if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
 			cfg.GeminiAPIKey = strings.TrimSpace(line)
@@ -162,8 +187,8 @@ func runCallInitCLI(vaultDir string, args []string) {
 	}
 
 	dieIfErr("hq call init save config", voice.SaveConfig(vaultDir, cfg))
-	fmt.Printf("Saved voice configuration to %s (0600, transport=%s, maxDuration=%ds, maxCost=$%.2f)\n",
-		voice.ConfigPath(vaultDir), cfg.DefaultTransport, cfg.MaxDurationSecs, cfg.MaxCostUSD)
+	fmt.Printf("Saved voice configuration to %s (0600, transport=%s, disclosure=%s, maxDuration=%ds, maxCost=$%.2f)\n",
+		voice.ConfigPath(vaultDir), cfg.DefaultTransport, cfg.DisclosureMode, cfg.MaxDurationSecs, cfg.MaxCostUSD)
 }
 
 func runCallUseCLI(vaultDir string, args []string) {
@@ -183,127 +208,298 @@ func runCallUseCLI(vaultDir string, args []string) {
 	fmt.Printf("Active default CallTransport switched to %s\n", cfg.DefaultTransport)
 }
 
-func runCallVoiceCLI(vaultDir string, args []string) {
-	if len(args) == 0 {
-		fatalf("usage: hq call voice <enroll|import|status|test|revoke>")
-	}
-	cfg, err := voice.LoadConfig(vaultDir)
-	dieIfErr("hq call voice load config", err)
-
-	sub, rest := args[0], args[1:]
-	switch sub {
-	case "enroll":
-		fs := flag.NewFlagSet("call voice enroll", flag.ExitOnError)
-		lang := fs.String("lang", "en-US", "Locale for voice replication consent statement (e.g. en-US, zh-CN)")
-		sourceWAV := fs.String("source", "", "Path to 10-30s 24kHz mono 16-bit source WAV sample")
-		consentWAV := fs.String("consent", "", "Path to 24kHz mono 16-bit consent WAV reciting verbatim consent sentence")
-		storeRemote := fs.Bool("store-remote", false, "Store voice profile on Google servers instead of stateless voicekey_... (default false)")
-		asJSON := fs.Bool("json", false, "Output JSON")
-		_ = fs.Parse(rest)
-
-		if strings.TrimSpace(*sourceWAV) == "" || strings.TrimSpace(*consentWAV) == "" {
-			fmt.Printf("Personal Voice Enrollment (%s):\n", *lang)
-			fmt.Printf("1. Record a 15s natural speech sample (24kHz mono 16-bit WAV) -> --source=<path>\n")
-			fmt.Printf("2. Record the verbatim consent line (24kHz mono 16-bit WAV) -> --consent=<path>:\n   %q\n", voice.ConsentStatementForLocale(*lang))
-			fmt.Println("3. Re-run: hq call voice enroll --lang=" + *lang + " --source=<src.wav> --consent=<consent.wav>")
-			os.Exit(1)
-		}
-		vp, eErr := voice.EnrollVoicePersona(context.Background(), vaultDir, cfg, *lang, *sourceWAV, *consentWAV, *storeRemote)
-		dieIfErr("hq call voice enroll", eErr)
-		if *asJSON {
-			printJSON(vp)
-			return
-		}
-		fmt.Printf("Enrolled personal voice persona (lang=%s, storeRemote=%v, expiresAt=%s)\n", vp.Language, vp.StoreRemote, vp.ExpiresAt)
-
-	case "import":
-		fs := flag.NewFlagSet("call voice import", flag.ExitOnError)
-		voiceID := fs.String("id", "", "Existing Google AI Studio voice_... ID")
-		lang := fs.String("lang", "en-US", "Locale")
-		_ = fs.Parse(rest)
-		vp, iErr := voice.ImportVoicePersona(vaultDir, *voiceID, *lang)
-		dieIfErr("hq call voice import", iErr)
-		fmt.Printf("Imported AI Studio voice persona %s (lang=%s)\n", vp.RemoteVoiceID, vp.Language)
-
-	case "status":
-		fs, asJSON := newJSONFlagSet("call voice status")
-		_ = fs.Parse(rest)
-		vp, ok, pErr := voice.LoadPersona(vaultDir)
-		dieIfErr("hq call voice status", pErr)
-		if *asJSON {
-			printJSON(map[string]interface{}{"enrolled": ok, "persona": vp})
-			return
-		}
-		if !ok {
-			fmt.Println("No personal voice persona enrolled (defaulting to studio --voice=assistant).")
-			return
-		}
-		fmt.Printf("Personal voice enrolled: lang=%s storeRemote=%v expiresAt=%s\n", vp.Language, vp.StoreRemote, vp.ExpiresAt)
-
-	case "test":
-		fs := flag.NewFlagSet("call voice test", flag.ExitOnError)
-		text := fs.String("text", "Hi there! I'm Zhijie Shen's AI assistant calling in their authorized voice on a transcribed line. Do you offer free on-site quotes for backyard fence repairs in Santa Clara?", "Text to synthesize")
-		play := fs.Bool("play", false, "Play synthesized 24kHz audio on Mac speakers via afplay")
-		outFile := fs.String("out", "", "Optional output WAV file path")
-		_ = fs.Parse(rest)
-		ref, rErr := voice.EnsureValidVoiceRef(context.Background(), vaultDir, cfg)
-		dieIfErr("hq call voice test", rErr)
-		var pcm []byte
-		dieIfErr("hq call voice test synthesize", voice.SynthesizeReplicatedSpeech(context.Background(), cfg, ref, *text, func(b []byte) {
-			pcm = append(pcm, b...)
-		}))
-		durSec := float64(len(pcm)) / (24000.0 * 2.0)
-		fmt.Printf("Synthesized %d bytes (%.2fs @ 24kHz) using personal voice persona\n", len(pcm), durSec)
-		wavTarget := strings.TrimSpace(*outFile)
-		if wavTarget == "" && *play {
-			wavTarget = filepath.Join(os.TempDir(), "hq-my-voice-test.wav")
-		}
-		if wavTarget != "" && len(pcm) > 0 {
-			dieIfErr("write test wav", writePCM24kWAV(wavTarget, pcm))
-			if *play {
-				_ = exec.Command("/usr/bin/afplay", wavTarget).Run()
-			}
-		}
-
-	case "revoke":
-		dieIfErr("hq call voice revoke", voice.RevokeVoicePersona(context.Background(), vaultDir, cfg))
-		fmt.Println("Revoked and deleted personal voice persona.")
-
-	default:
-		fatalf("unknown `hq call voice` subcommand %q (expected enroll, import, status, test, revoke)", sub)
-	}
-}
-
 func runCallSetupCLI(vaultDir string, args []string) {
 	fs := flag.NewFlagSet("call setup", flag.ExitOnError)
-	transport := fs.String("transport", "macos-continuity", "Transport to set up (macos-continuity)")
-	asJSON := fs.Bool("json", false, "Output JSON")
+	transport := fs.String("transport", "macos-continuity", "Transport to set up (macos-continuity or twilio-media-streams)")
+	stageOnly := fs.Bool("stage-only", false, "Only compile helper & stage extension_trust proposal (non-interactive)")
+	reconfigure := fs.Bool("reconfigure", false, "Re-prompt for config fields even if already set")
+	skipSkill := fs.Bool("skip-skill", false, "Skip installing the voice-call starter skill")
+	asJSON := fs.Bool("json", false, "Output JSON (non-interactive)")
 	_ = fs.Parse(args)
 
-	if strings.ToLower(strings.TrimSpace(*transport)) != "macos-continuity" {
-		fatalf("hq call setup only compiles helper bundles for --transport=macos-continuity")
+	trName := strings.ToLower(strings.TrimSpace(*transport))
+	if trName != "macos-continuity" && trName != "twilio-media-streams" {
+		fatalf("hq call setup supports --transport=macos-continuity or --transport=twilio-media-streams (got %q)", *transport)
 	}
+
 	convID := vault.ResolveConversationID()
-	prop, bundle, signNote, err := voice.BuildAndStageContinuityHelper(vaultDir, convID)
-	dieIfErr("hq call setup", err)
-	if *asJSON {
-		printJSON(map[string]interface{}{
-			"proposal": prop,
-			"sourceId": bundle.Target.SourceID,
-			"files":    len(bundle.Target.Files),
-			"signing":  signNote,
-		})
+	interactive := !*stageOnly && !*asJSON && convID == "" && isInteractiveTTY()
+
+	// Ensure voice-call pre-call interview starter skill is installed unless skipped.
+	if !*skipSkill {
+		_, _, _ = vault.AddStarterSkill(vaultDir, "", "voice-call", false)
+	}
+
+	// Non-interactive / agent path: strictly preserve VC-4 staged extension_trust proposal.
+	if !interactive {
+		if trName == "twilio-media-streams" {
+			cfg, err := voice.SetDefaultTransport(vaultDir, trName)
+			dieIfErr("hq call setup twilio", err)
+			checks := voice.RunDoctor(vaultDir, trName, false)
+			if *asJSON {
+				printJSON(map[string]interface{}{
+					"transport": cfg.DefaultTransport,
+					"ready":     voice.CheckDoctorAllPassed(checks),
+					"checks":    checks,
+				})
+				return
+			}
+			fmt.Printf("Default transport set to %s. Configure Twilio credentials via `hq call init --stdin-json`.\n", cfg.DefaultTransport)
+			for _, c := range checks {
+				fmt.Printf("[%s] %-26s %s\n", c.Status, c.Name, c.Detail)
+			}
+			return
+		}
+		prop, bundle, signNote, err := voice.BuildAndStageContinuityHelper(vaultDir, convID)
+		dieIfErr("hq call setup", err)
+		if *asJSON {
+			printJSON(map[string]interface{}{
+				"proposal": prop,
+				"sourceId": bundle.Target.SourceID,
+				"files":    len(bundle.Target.Files),
+				"signing":  signNote,
+			})
+			return
+		}
+		fmt.Printf("Compiled %s (%d files, %s)\n", voice.ContinuityBundlePath(vaultDir), len(bundle.Target.Files), signNote)
+		fmt.Printf("Staged trust proposal %s (sha256: %s)\nApprove via `hq approve %s --sha256=%s` to pin into private/trust.json.\n",
+			prop.ID, prop.SHA256[:12], prop.ID, prop.SHA256[:12])
 		return
 	}
-	fmt.Printf("Compiled %s (%d files, %s)\n", voice.ContinuityBundlePath(vaultDir), len(bundle.Target.Files), signNote)
-	fmt.Printf("Staged trust proposal %s (sha256: %s)\nApprove via `hq approve %s --sha256=%s` to pin into private/trust.json.\n",
-		prop.ID, prop.SHA256[:12], prop.ID, prop.SHA256[:12])
+
+	// Interactive TTY resumable 1-command onboarding wizard for human operators.
+	runInteractiveVoiceSetupWizard(vaultDir, trName, *reconfigure)
+}
+
+func runInteractiveVoiceSetupWizard(vaultDir, trName string, reconfigure bool) {
+	br := bufio.NewReader(os.Stdin)
+	fmt.Printf("=== agy-hq Voice Call Setup (%s) ===\n\n", trName)
+
+	cfg, err := voice.LoadConfig(vaultDir)
+	dieIfErr("load voice config", err)
+	cfgChanged := false
+	if cfg.DefaultTransport != trName {
+		cfg.DefaultTransport = trName
+		cfgChanged = true
+	}
+
+	// Step 1: Configuration (Gemini API key, owner display name, disclosure mode, optional Twilio).
+	fmt.Println("[1/5] Voice Configuration (stored in 0600 private/voice/config.json)")
+	if reconfigure || strings.TrimSpace(cfg.OwnerDisplayName) == "" {
+		fmt.Printf("  Owner display name for call openings [%s]: ", cfg.OwnerDisplayName)
+		if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+			cfg.OwnerDisplayName = strings.TrimSpace(line)
+			cfgChanged = true
+		}
+	} else {
+		fmt.Printf("  [PASS] Owner display name: %s\n", cfg.OwnerDisplayName)
+	}
+	if reconfigure || strings.TrimSpace(cfg.GeminiAPIKey) == "" {
+		fmt.Print("  Paid-Tier Google AI Studio GEMINI_API_KEY: ")
+		if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+			cfg.GeminiAPIKey = strings.TrimSpace(line)
+			cfgChanged = true
+		}
+	} else {
+		fmt.Println("  [PASS] GEMINI_API_KEY already configured")
+	}
+	if reconfigure {
+		fmt.Printf("  Opening disclosure mode (standard|recording_only|strict_clip) [%s]: ", cfg.DisclosureMode)
+		if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+			if dm, dErr := voice.NormalizeDisclosureMode(line); dErr == nil {
+				cfg.DisclosureMode = dm
+				cfgChanged = true
+			}
+		}
+	} else {
+		fmt.Printf("  [PASS] Opening disclosure mode: %s\n", cfg.DisclosureMode)
+	}
+
+	if trName == "twilio-media-streams" {
+		if reconfigure || strings.TrimSpace(cfg.Twilio.AccountSID) == "" {
+			fmt.Printf("  Twilio Account SID [%s]: ", cfg.Twilio.AccountSID)
+			if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+				cfg.Twilio.AccountSID = strings.TrimSpace(line)
+				cfgChanged = true
+			}
+		}
+		if reconfigure || strings.TrimSpace(cfg.Twilio.AuthToken) == "" {
+			fmt.Print("  Twilio Auth Token: ")
+			if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+				cfg.Twilio.AuthToken = strings.TrimSpace(line)
+				cfgChanged = true
+			}
+		}
+		if reconfigure || strings.TrimSpace(cfg.Twilio.FromNumberE164) == "" {
+			fmt.Printf("  Twilio From Number E.164 [%s]: ", cfg.Twilio.FromNumberE164)
+			if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+				cfg.Twilio.FromNumberE164 = strings.TrimSpace(line)
+				cfgChanged = true
+			}
+		}
+		if reconfigure || strings.TrimSpace(cfg.Twilio.OwnerPhoneE164) == "" {
+			fmt.Printf("  Owner Phone E.164 for handover [%s]: ", cfg.Twilio.OwnerPhoneE164)
+			if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+				cfg.Twilio.OwnerPhoneE164 = strings.TrimSpace(line)
+				cfgChanged = true
+			}
+		}
+		if reconfigure || strings.TrimSpace(cfg.Twilio.PublicBaseURL) == "" {
+			fmt.Printf("  Public HTTPS Base URL forwarding to %s [%s]: ", cfg.Twilio.IngressBindAddr, cfg.Twilio.PublicBaseURL)
+			if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+				cfg.Twilio.PublicBaseURL = strings.TrimSpace(line)
+				cfgChanged = true
+			}
+		}
+		if cfgChanged {
+			dieIfErr("save voice config", voice.SaveConfig(vaultDir, cfg))
+		}
+		fmt.Println("\n[2/2] Running Twilio Doctor Checks...")
+		checks := voice.RunDoctor(vaultDir, trName, true)
+		for _, c := range checks {
+			fmt.Printf("  [%s] %-26s %s\n", c.Status, c.Name, c.Detail)
+		}
+		if voice.CheckDoctorAllPassed(checks) {
+			fmt.Println("\nTwilio Media Streams setup complete! Ensure `hq daemon` is running so :4243 receives webhooks.")
+		}
+		return
+	}
+
+	if cfgChanged {
+		dieIfErr("save voice config", voice.SaveConfig(vaultDir, cfg))
+	}
+
+	if runtime.GOOS != "darwin" {
+		fatalf("macos-continuity setup requires macOS (darwin); use --transport=twilio-media-streams on %s", runtime.GOOS)
+	}
+
+	// Step 2: Check / offer BlackHole 2ch installation.
+	fmt.Println("\n[2/5] Checking Virtual Audio Driver (BlackHole 2ch)")
+	bhInstalled := false
+	if _, statErr := os.Stat("/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver"); statErr == nil {
+		bhInstalled = true
+		fmt.Println("  [PASS] BlackHole 2ch driver found")
+	} else {
+		fmt.Print("  BlackHole 2ch not found. Install now via `brew install blackhole-2ch`? [Y/n]: ")
+		ans, _ := br.ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(ans)); a == "" || a == "y" || a == "yes" {
+			brewCmd := exec.Command("brew", "install", "blackhole-2ch")
+			brewCmd.Stdout = os.Stdout
+			brewCmd.Stderr = os.Stderr
+			if err := brewCmd.Run(); err != nil {
+				fmt.Printf("  [WARN] brew install blackhole-2ch failed (%v); install manually and re-run `hq call setup`.\n", err)
+			} else {
+				fmt.Println("  Restarting CoreAudio daemon (`sudo killall coreaudiod`) so macOS loads BlackHole 2ch...")
+				killCmd := exec.Command("sudo", "killall", "coreaudiod")
+				killCmd.Stdin = os.Stdin
+				killCmd.Stdout = os.Stdout
+				killCmd.Stderr = os.Stderr
+				_ = killCmd.Run()
+				time.Sleep(1500 * time.Millisecond)
+				bhInstalled = true
+			}
+		}
+	}
+
+	// Step 3: Compile & sign HQContinuityHelper.app with persistent Keychain identity + pin trust.
+	fmt.Println("\n[3/5] Building & Signing HQContinuityHelper.app")
+	bundlePath := voice.ContinuityBundlePath(vaultDir)
+	needBuild := reconfigure || voice.VerifyTrustedAppBundle(vaultDir, bundlePath) != nil
+	if !needBuild {
+		fmt.Println("  [PASS] HQContinuityHelper.app already compiled, signed, and trusted in private/trust.json")
+	} else {
+		prop, bundle, signNote, bErr := voice.BuildAndStageContinuityHelper(vaultDir, "")
+		dieIfErr("compile helper bundle", bErr)
+		fmt.Printf("  Compiled %s (%d files, %s)\n", bundlePath, len(bundle.Target.Files), signNote)
+		fmt.Printf("  Pin SHA-256 trust for %s into private/trust.json now? [Y/n]: ", bundle.Target.SourceID)
+		ans, _ := br.ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(ans)); a == "" || a == "y" || a == "yes" {
+			dieIfErr("pin helper trust", extension.UpsertTrustTarget(vaultDir, bundle.Target))
+			_ = approvals.RejectProposalWithOptions(vaultDir, prop.ID, approvals.RejectOptions{
+				Reason:         "pinned directly during interactive hq call setup",
+				SuppressResume: true,
+			})
+			fmt.Println("  [PASS] Pinned HQContinuityHelper.app into private/trust.json")
+		} else {
+			fmt.Printf("  Staged proposal %s; run `hq approve %s --sha256=%s` then re-run `hq call setup`.\n", prop.ID, prop.ID, prop.SHA256[:12])
+			return
+		}
+	}
+
+	// Step 4: Guided macOS TCC Permissions (Microphone, System Audio Recording, Accessibility).
+	fmt.Println("\n[4/5] Verifying macOS Permissions for HQContinuityHelper.app")
+	if !bhInstalled {
+		fmt.Println("  [WARN] Skipping live audio-capture verification until BlackHole 2ch is installed.")
+	} else {
+		rep, pErr := voice.RunContinuityOnboardProbe(vaultDir)
+		if pErr != nil {
+			fmt.Printf("  [WARN] Helper onboarding probe returned: %v\n", pErr)
+		} else {
+			type permItem struct {
+				name    string
+				granted bool
+				url     string
+				hint    string
+			}
+			checkPerms := func(r voice.ContinuityProbeReport) []permItem {
+				return []permItem{
+					{
+						name:    "Microphone",
+						granted: r.MicGranted,
+						url:     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+						hint:    "Enable HQContinuityHelper in System Settings -> Privacy & Security -> Microphone",
+					},
+					{
+						name:    "System Audio Recording Only",
+						granted: r.AudioCaptureGranted,
+						url:     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+						hint:    "Enable HQContinuityHelper under System Audio Recording Only in Screen & System Audio Recording",
+					},
+					{
+						name:    "Accessibility (native carrier DTMF)",
+						granted: r.AXTrusted,
+						url:     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+						hint:    "Enable HQContinuityHelper in System Settings -> Privacy & Security -> Accessibility",
+					},
+				}
+			}
+			for _, item := range checkPerms(rep) {
+				if item.granted {
+					fmt.Printf("  [PASS] %s\n", item.name)
+					continue
+				}
+				fmt.Printf("  [ACTION NEEDED] %s: %s\n", item.name, item.hint)
+				_ = exec.Command("/usr/bin/open", item.url).Run()
+				fmt.Print("    Toggle it ON in System Settings, then press Enter to re-verify (or 's' to skip): ")
+				line, _ := br.ReadString('\n')
+				if strings.EqualFold(strings.TrimSpace(line), "s") {
+					continue
+				}
+				if updated, uErr := voice.RunContinuityOnboardProbe(vaultDir); uErr == nil {
+					rep = updated
+				}
+			}
+		}
+	}
+
+	// Step 5: Final doctor summary.
+	fmt.Println("\n[5/5] Final Readiness Check (`hq call doctor`)")
+	checks := voice.RunDoctor(vaultDir, trName, true)
+	for _, c := range checks {
+		fmt.Printf("  [%s] %-26s %s\n", c.Status, c.Name, c.Detail)
+	}
+	if voice.CheckDoctorAllPassed(checks) {
+		fmt.Println("\nAll checks passed! Next: verify iPhone -> Settings -> Apps -> Phone -> Calls on Other Devices is ON, then ask your agent to place a call.")
+	} else {
+		fmt.Println("\nRe-run `hq call setup` anytime to resume remaining steps (already-completed steps are skipped automatically).")
+	}
 }
 
 func runCallDoctorCLI(vaultDir string, args []string) {
 	fs := flag.NewFlagSet("call doctor", flag.ExitOnError)
 	transport := fs.String("transport", "", "Transport to inspect (defaults to configured defaultTransport)")
 	repair := fs.Bool("repair", false, "Reap orphaned calls and repair stale mic_restore.json")
+	quick := fs.Bool("quick", false, "Emit concise ready status (sets exit code 1 if any check fails when non-JSON)")
 	requestAX := fs.Bool("request-ax", false, "Register HQContinuityHelper.app in macOS Accessibility Settings via AXIsProcessTrustedWithOptions")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	_ = fs.Parse(args)
@@ -312,12 +508,23 @@ func runCallDoctorCLI(vaultDir string, args []string) {
 		dieIfErr("hq call doctor --request-ax", voice.RequestContinuityAccessibilityPrompt(vaultDir))
 	}
 	checks := voice.RunDoctor(vaultDir, *transport, *repair)
+	ready := voice.CheckDoctorAllPassed(checks)
 	if *asJSON {
+		if *quick {
+			printJSON(map[string]interface{}{
+				"ready":  ready,
+				"checks": checks,
+			})
+			return
+		}
 		printJSON(checks)
 		return
 	}
 	for _, c := range checks {
 		fmt.Printf("[%s] %-26s %s\n", c.Status, c.Name, c.Detail)
+	}
+	if *quick && !ready {
+		os.Exit(1)
 	}
 }
 
@@ -339,6 +546,7 @@ func runCallTestLiveCLI(vaultDir string, args []string) {
 		Goal:             "Verify live Gemini WebSocket voice synthesis",
 		Transport:        "loopback-mock",
 		VoiceMode:        voice.VoiceModeAssistant,
+		DisclosureMode:   cfg.DisclosureMode,
 		MaxDurationSecs:  60,
 		MaxCostUSD:       0.10,
 		OwnerDisplayName: cfg.OwnerDisplayName,
@@ -422,9 +630,15 @@ func runCallProposeCLI(vaultDir string, args []string) {
 	callee := fs.String("callee", "", "Callee display name (e.g. 'Acme Dental')")
 	category := fs.String("category", "", "Optional callee category (business, personal, bank, gov)")
 	goal := fs.String("goal", "", "Concise approved goal for the phone call")
+	briefFile := fs.String("brief-file", "", "Optional JSON file containing structured CallBrief")
+	allowedFacts := fs.String("allowed-facts", "", "Optional semicolon-separated approved facts the AI may share if asked")
+	forbidden := fs.String("forbidden", "", "Optional semicolon-separated facts or commitments forbidden on this call")
+	decisionBounds := fs.String("bounds", "", "Optional decision authority / price / scheduling bounds")
+	voicemailScript := fs.String("voicemail", "", "Optional short voicemail script if call goes to voicemail")
 	transportFlag := fs.String("transport", "", "Override CallTransport (defaults to config defaultTransport)")
-	voiceFlag := fs.String("voice", "", "Voice persona mode: assistant (default) or my-voice")
-	voiceName := fs.String("voice-name", "", "Optional Gemini studio voice name (e.g. Puck, Kore)")
+	voiceFlag := fs.String("voice", "", "Voice persona mode: assistant (default)")
+	voiceName := fs.String("voice-name", "", "Optional Gemini studio voice name (e.g. Aoede, Puck, Kore)")
+	disclosureFlag := fs.String("disclosure", "", "Opening disclosure mode: standard (default), recording_only, or strict_clip")
 	maxDur := fs.Duration("max-duration", 0, "Maximum call duration (default 30m)")
 	maxCost := fs.Float64("max-cost", 0, "Maximum call cost in USD (default 1.00)")
 	monitorAudio := fs.Bool("listen-in", false, "Start with Listen-In audio enabled (default false: quiet)")
@@ -449,10 +663,50 @@ func runCallProposeCLI(vaultDir string, args []string) {
 
 	vMode := voice.VoiceMode(strings.ToLower(strings.TrimSpace(*voiceFlag)))
 	if vMode == "" {
-		vMode = cfg.DefaultVoiceMode
-	}
-	if vMode == "" {
 		vMode = voice.VoiceModeAssistant
+	}
+
+	discMode := cfg.DisclosureMode
+	if strings.TrimSpace(*disclosureFlag) != "" {
+		dm, dErr := voice.NormalizeDisclosureMode(*disclosureFlag)
+		dieIfErr("hq call propose disclosure", dErr)
+		discMode = dm
+	}
+
+	var brief *voice.CallBrief
+	if strings.TrimSpace(*briefFile) != "" {
+		rawBrief, bErr := os.ReadFile(strings.TrimSpace(*briefFile))
+		dieIfErr("hq call propose read brief-file", bErr)
+		var b voice.CallBrief
+		dieIfErr("hq call propose decode brief-file", json.Unmarshal(rawBrief, &b))
+		brief = &b
+	}
+	splitSemi := func(s string) []string {
+		var out []string
+		for _, part := range strings.Split(s, ";") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	if strings.TrimSpace(*allowedFacts) != "" || strings.TrimSpace(*forbidden) != "" ||
+		strings.TrimSpace(*decisionBounds) != "" || strings.TrimSpace(*voicemailScript) != "" {
+		if brief == nil {
+			brief = &voice.CallBrief{}
+		}
+		if facts := splitSemi(*allowedFacts); len(facts) > 0 {
+			brief.AllowedFacts = append(brief.AllowedFacts, facts...)
+		}
+		if forb := splitSemi(*forbidden); len(forb) > 0 {
+			brief.Forbidden = append(brief.Forbidden, forb...)
+		}
+		if strings.TrimSpace(*decisionBounds) != "" {
+			brief.DecisionBounds = strings.TrimSpace(*decisionBounds)
+		}
+		if strings.TrimSpace(*voicemailScript) != "" {
+			brief.VoicemailScript = strings.TrimSpace(*voicemailScript)
+		}
 	}
 
 	durSecs := cfg.MaxDurationSecs
@@ -472,9 +726,11 @@ func runCallProposeCLI(vaultDir string, args []string) {
 		CalleeName:       strings.TrimSpace(*callee),
 		CalleeCategory:   strings.TrimSpace(*category),
 		Goal:             strings.TrimSpace(*goal),
+		Brief:            brief,
 		Transport:        tr.Name(),
 		VoiceMode:        vMode,
 		VoiceName:        strings.TrimSpace(*voiceName),
+		DisclosureMode:   discMode,
 		MaxDurationSecs:  durSecs,
 		MaxCostUSD:       costCap,
 		MonitorAudio:     *monitorAudio || cfg.MonitorAudioDefault,
@@ -491,21 +747,33 @@ func runCallProposeCLI(vaultDir string, args []string) {
 	dieIfErr("hq call propose marshal plan", err)
 
 	caps := tr.Capabilities()
-	voiceBanner := "Studio Assistant (" + cfg.AssistantVoiceName + ")"
-	if plan.VoiceMode == voice.VoiceModeMyVoice {
-		voiceBanner = "PERSONAL REPLICATED VOICE (my-voice; transparent AI disclosure still spoken first)"
+	voiceLabel := cfg.AssistantVoiceName
+	if plan.VoiceName != "" {
+		voiceLabel = plan.VoiceName
 	}
-	preview := fmt.Sprintf(
-		"Call %s (%s)\nTransport: %s — Caller ID: %s\nVoice: %s\nGoal: %s\nLimits: max %dm | max $%.2f | Listen-In: %v | Expires: %s\nOpening disclosure: %q",
-		plan.CalleeName, plan.DestinationE164, plan.Transport, caps.CallerIDLabel,
-		voiceBanner, plan.Goal, plan.MaxDurationSecs/60, plan.MaxCostUSD, plan.MonitorAudio, plan.NotAfter,
-		voice.MandatoryOpeningDisclosure(plan),
-	)
+	var previewBuf strings.Builder
+	fmt.Fprintf(&previewBuf, "Call %s (%s)\nTransport: %s — Caller ID: %s\nVoice: Studio Assistant (%s)\nGoal: %s",
+		plan.CalleeName, plan.DestinationE164, plan.Transport, caps.CallerIDLabel, voiceLabel, plan.Goal)
+	if plan.Brief != nil {
+		if len(plan.Brief.AllowedFacts) > 0 {
+			fmt.Fprintf(&previewBuf, "\nDisclosable Facts: %s", strings.Join(plan.Brief.AllowedFacts, "; "))
+		}
+		if len(plan.Brief.Forbidden) > 0 {
+			fmt.Fprintf(&previewBuf, "\nForbidden: %s", strings.Join(plan.Brief.Forbidden, "; "))
+		}
+		if plan.Brief.DecisionBounds != "" {
+			fmt.Fprintf(&previewBuf, "\nDecision Bounds: %s", plan.Brief.DecisionBounds)
+		}
+	}
+	fmt.Fprintf(&previewBuf, "\nLimits: max %dm | max $%.2f | Listen-In: %v | Expires: %s\nOpening disclosure (%s): %q",
+		plan.MaxDurationSecs/60, plan.MaxCostUSD, plan.MonitorAudio, plan.NotAfter,
+		plan.DisclosureMode, voice.MandatoryOpeningDisclosure(plan))
+	preview := previewBuf.String()
 
 	exe := extension.ResolveSelfHQExecutable()
 	prop, err := approvals.CreateWithOptions(vaultDir, approvals.CreateOptions{
 		ActionType:     "voice_call",
-		Summary:        fmt.Sprintf("Place voice call to %s (%s) via %s [%s]", plan.CalleeName, plan.DestinationE164, plan.Transport, plan.VoiceMode),
+		Summary:        fmt.Sprintf("Place voice call to %s (%s) via %s", plan.CalleeName, plan.DestinationE164, plan.Transport),
 		CommandArgv:    []string{exe, "call", "start", "--plan-file={{payload_file}}"},
 		ConversationID: plan.ConversationID,
 		PayloadBytes:   append(planBytes, '\n'),
@@ -514,6 +782,7 @@ func runCallProposeCLI(vaultDir string, args []string) {
 			"destination":  plan.DestinationE164,
 			"transport":    plan.Transport,
 			"voiceMode":    string(plan.VoiceMode),
+			"disclosure":   string(plan.DisclosureMode),
 			"expiresAt":    plan.NotAfter,
 			"bodyPreview":  preview,
 			"draftPayload": string(planBytes),
@@ -533,8 +802,8 @@ func runCallProposeCLI(vaultDir string, args []string) {
 }
 
 // runCallStartCLI is strictly approval-only: verifies HQ_APPROVAL_EXEC_* in-binary (VC-2),
-// reads the SHA-256-verified CallPlan from /dev/fd/3, and spawns a detached Setsid worker
-// returning in <500ms without leaking CombinedOutput pipes (VC-3).
+// reads the SHA-256-verified CallPlan from /dev/fd/3, mints a single-use worker launch token (B4),
+// and spawns a detached Setsid worker returning in <500ms without leaking CombinedOutput pipes (VC-3).
 func runCallStartCLI(vaultDir string, args []string) {
 	fs := flag.NewFlagSet("call start", flag.ExitOnError)
 	planFile := fs.String("plan-file", "", "Verified CallPlan path (typically /dev/fd/3 from hq approve)")
@@ -555,6 +824,12 @@ func runCallStartCLI(vaultDir string, args []string) {
 	if err := os.MkdirAll(voice.RunDir(vaultDir), 0o700); err != nil {
 		fatalf("hq call start mkdir run: %v", err)
 	}
+
+	// B4: Mint single-use 0600 worker launch token so `hq call worker` cannot be invoked directly.
+	workerAuth := store.RandomHex(32)
+	wauthPath := voice.WorkerAuthPath(vaultDir, plan.CallID)
+	dieIfErr("hq call start write worker auth", store.WriteAtomic(wauthPath, []byte(workerAuth+"\n"), 0o600))
+
 	logPath := filepath.Join(voice.RunDir(vaultDir), plan.CallID+".log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	dieIfErr("hq call start open worker log", err)
@@ -578,10 +853,11 @@ func runCallStartCLI(vaultDir string, args []string) {
 	workerCmd.Stdout = logFile
 	workerCmd.Stderr = logFile
 	workerCmd.ExtraFiles = []*os.File{planR, readyW} // child fd 3 = planR, fd 4 = readyW
-	workerCmd.Env = approvals.SanitizedApprovalEnv(vaultDir)
+	workerCmd.Env = append(approvals.SanitizedApprovalEnv(vaultDir), "HQ_VOICE_WORKER_AUTH="+workerAuth)
 	workerCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := workerCmd.Start(); err != nil {
+		_ = os.Remove(wauthPath)
 		_ = planR.Close()
 		_ = planW.Close()
 		_ = readyR.Close()
@@ -627,6 +903,20 @@ func runCallWorkerCLI(vaultDir string, args []string) {
 	callID := fs.String("call", "", "Canonical call ID")
 	_ = fs.Parse(args)
 
+	// B4: Verify & consume single-use worker launch auth token before reading fd 3.
+	cid := strings.TrimSpace(*callID)
+	if err := voice.ValidateCallID(cid); err != nil {
+		fatalf("hq call worker denied (B4): valid --call id is required")
+	}
+	envTok := strings.TrimSpace(os.Getenv("HQ_VOICE_WORKER_AUTH"))
+	wauthPath := voice.WorkerAuthPath(vaultDir, cid)
+	diskTokRaw, rErr := os.ReadFile(wauthPath)
+	_ = os.Remove(wauthPath)
+	diskTok := strings.TrimSpace(string(diskTokRaw))
+	if rErr != nil || envTok == "" || diskTok == "" || subtle.ConstantTimeCompare([]byte(envTok), []byte(diskTok)) != 1 {
+		fatalf("hq call worker denied (B4): missing or invalid single-use worker launch token; stage via `hq call propose` and execute via `hq approve`")
+	}
+
 	planFile := os.NewFile(3, "plan-pipe")
 	readyFile := os.NewFile(4, "ready-pipe")
 	signalReady := func(msg string) {
@@ -648,7 +938,7 @@ func runCallWorkerCLI(vaultDir string, args []string) {
 		signalReady("ERR: parse plan: " + err.Error())
 		os.Exit(1)
 	}
-	if strings.TrimSpace(*callID) != "" && plan.CallID != strings.TrimSpace(*callID) {
+	if plan.CallID != cid {
 		signalReady("ERR: call id mismatch")
 		os.Exit(1)
 	}
@@ -697,13 +987,69 @@ func runCallStatusCLI(vaultDir string, args []string) {
 		printJSON(rec)
 		return
 	}
-	fmt.Printf("Call %s [%s] -> %s (%s)\n  Transport: %s | Voice: %s | Listen-In: %v | Duration: %ds | Est Cost: $%.4f\n",
-		rec.CallID, rec.State, rec.CalleeName, rec.DestinationE164, rec.Transport, rec.VoiceMode, rec.MonitorAudio, rec.DurationSecs, rec.EstimatedCostUSD)
+	fmt.Printf("Call %s [%s] -> %s (%s)\n  Transport: %s | Listen-In: %v | Duration: %ds | Est Cost: $%.4f\n",
+		rec.CallID, rec.State, rec.CalleeName, rec.DestinationE164, rec.Transport, rec.MonitorAudio, rec.DurationSecs, rec.EstimatedCostUSD)
+	if rec.Outcome != nil {
+		fmt.Printf("  Outcome: %s", rec.Outcome.Outcome)
+		if rec.Outcome.AppointmentAt != "" {
+			fmt.Printf(" | Appt: %s", rec.Outcome.AppointmentAt)
+		}
+		if rec.Outcome.PriceUSD > 0 {
+			fmt.Printf(" | Price: $%.2f", rec.Outcome.PriceUSD)
+		}
+		if rec.Outcome.ConfirmationCode != "" {
+			fmt.Printf(" | Conf: %s", rec.Outcome.ConfirmationCode)
+		}
+		if rec.Outcome.FollowUp {
+			fmt.Printf(" | Follow-up: true")
+		}
+		fmt.Println()
+	}
 	if rec.PendingPrompt != nil {
 		fmt.Printf("  Pending Question: %s (options: %s)\n", rec.PendingPrompt.Question, strings.Join(rec.PendingPrompt.Options, " | "))
 	}
-	if len(rec.Notes) > 0 {
-		fmt.Printf("  Notes: %s\n", strings.Join(rec.Notes, "; "))
+}
+
+func runCallSummarizeCLI(vaultDir string, args []string) {
+	fs := flag.NewFlagSet("call summarize", flag.ExitOnError)
+	callID := fs.String("call", "", "Call ID (defaults to most recent)")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	_ = fs.Parse(args)
+
+	cfg, err := voice.LoadConfig(vaultDir)
+	dieIfErr("hq call summarize load config", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sum, err := voice.SummarizeCall(ctx, vaultDir, cfg, *callID)
+	dieIfErr("hq call summarize", err)
+	if *asJSON {
+		printJSON(sum)
+		return
+	}
+	fmt.Printf("Call %s -> %s (%s)\n", sum.CallID, sum.CalleeName, sum.DestinationE164)
+	fmt.Printf("Outcome: %s | Duration: %ds | Est Cost: $%.4f | Declassified by: %s\n",
+		sum.Outcome, sum.DurationSecs, sum.EstimatedCostUSD, sum.DeclassifiedBy)
+	if sum.AppointmentAt != "" {
+		fmt.Printf("Appointment: %s\n", sum.AppointmentAt)
+	}
+	if sum.PriceUSD > 0 {
+		fmt.Printf("Quoted Price: $%.2f\n", sum.PriceUSD)
+	}
+	if sum.ConfirmationCode != "" {
+		fmt.Printf("Confirmation: %s\n", sum.ConfirmationCode)
+	}
+	fmt.Printf("\nRecap: %s\n", sum.Recap)
+	if len(sum.KeyPoints) > 0 {
+		fmt.Println("\nKey Points:")
+		for _, kp := range sum.KeyPoints {
+			fmt.Printf("  - %s\n", kp)
+		}
+	}
+	if len(sum.ActionItems) > 0 {
+		fmt.Println("\nAction Items:")
+		for _, ai := range sum.ActionItems {
+			fmt.Printf("  - %s\n", ai)
+		}
 	}
 }
 
@@ -716,7 +1062,7 @@ func runCallTranscriptCLI(vaultDir string, args []string) {
 	rec, err := voice.GetCallRecord(vaultDir, *callID)
 	dieIfErr("hq call transcript lookup", err)
 
-	// VC-5: Reading external counterparty speech transcripts taints the caller LLM session.
+	// VC-5: Reading raw external counterparty speech transcripts taints the caller LLM session.
 	if convID := vault.ResolveConversationID(); convID != "" {
 		_ = taint.MarkSession(vaultDir, convID, "voice_transcript:"+rec.CallID)
 	}
@@ -751,11 +1097,12 @@ func runCallListenCLI(vaultDir string, args []string) {
 func runCallSteerCLI(vaultDir string, args []string) {
 	fs := flag.NewFlagSet("call steer", flag.ExitOnError)
 	callID := fs.String("call", "", "Call ID (defaults to active call)")
-	say := fs.String("say", "", "Owner directive or option answer to deliver via authenticated toolResponse")
+	say := fs.String("say", "", "Owner directive or option answer")
 	_ = fs.Parse(args)
 
-	// VC-5: Deny unprompted steering from [Auto], subagent, or tainted sessions.
-	if convID := vault.ResolveConversationID(); convID != "" {
+	// VC-5 / B5: Deny unprompted steering from [Auto], subagent, or tainted sessions.
+	convID := vault.ResolveConversationID()
+	if convID != "" {
 		isFD := kernel.IsFrontDeskConversation(vaultDir, convID)
 		pol := authz.Resolve(vaultDir, convID, authz.ResolveHints{
 			IsFrontDesk:  isFD,
@@ -765,6 +1112,8 @@ func runCallSteerCLI(vaultDir string, args []string) {
 		if pol.Tainted || pol.IngressTrust != authz.IngressOwnerInteractive {
 			fatalf("hq call steer denied (VC-5): only interactive untainted owner sessions may steer live calls (profile=%s)", pol.Profile)
 		}
+	} else if strings.TrimSpace(os.Getenv("ANTIGRAVITY_SOURCE_METADATA")) != "" {
+		fatalf("hq call steer denied (VC-5): agent metadata present without resolvable conversation ID")
 	}
 	if flags := approvals.ScanOutboundContextualPII(vaultDir, *say); len(flags) > 0 {
 		fatalf("hq call steer blocked by contextual PII guard: %s", strings.Join(flags, ", "))

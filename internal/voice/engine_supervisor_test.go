@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +24,8 @@ func TestNativeLiveSupervisorBargeInSteeringAndTakeover(t *testing.T) {
 		toolResponses   []map[string]interface{}
 		sawClientUser   bool
 	)
+
+	tr := NewLoopbackTransport()
 
 	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -49,7 +49,8 @@ func TestNativeLiveSupervisorBargeInSteeringAndTakeover(t *testing.T) {
 		mu.Unlock()
 		_ = conn.WriteJSON(map[string]interface{}{"setupComplete": map[string]interface{}{}})
 
-		// 2. Emit initial audio + outputTranscript, then interrupted (barge-in!), then ask_owner tool call.
+		// 2. Emit initial audio + outputTranscript, wait deterministically until TX pacer delivers
+		//    the audio chunk to the loopback session, then emit interrupted (barge-in!) + ask_owner.
 		pcm24k := make([]byte, 960)
 		_ = conn.WriteJSON(map[string]interface{}{
 			"serverContent": map[string]interface{}{
@@ -68,7 +69,15 @@ func TestNativeLiveSupervisorBargeInSteeringAndTakeover(t *testing.T) {
 				"responseTokenCount": 500,
 			},
 		})
-		time.Sleep(30 * time.Millisecond)
+		waitTX := time.Now().Add(1 * time.Second)
+		for time.Now().Before(waitTX) {
+			if sess := tr.LastSession(); sess != nil {
+				if _, txTot, _, _, _, _, _ := sess.Snapshot(); txTot > 0 {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		_ = conn.WriteJSON(map[string]interface{}{
 			"serverContent": map[string]interface{}{
 				"interrupted":        true,
@@ -129,7 +138,6 @@ func TestNativeLiveSupervisorBargeInSteeringAndTakeover(t *testing.T) {
 		AllowOffHours:   true,
 	}
 
-	tr := NewLoopbackTransport()
 	readyCh := make(chan struct{})
 	sup, err := NewCallSupervisor(SupervisorOptions{
 		VaultDir:  vaultDir,
@@ -168,7 +176,12 @@ func TestNativeLiveSupervisorBargeInSteeringAndTakeover(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Verify Listen-In toggle works over control socket.
+	// Verify mutating control command without valid token fails closed (B5).
+	if _, err := SendControlCommand(vaultDir, plan.CallID, ControlRequest{Op: "listen", Token: "wrong-token", Enabled: true}); err == nil {
+		t.Fatal("expected control socket mutation with wrong token to fail closed (B5)")
+	}
+
+	// Verify Listen-In toggle works over control socket (auto-attaching 0600 control token).
 	listenResp, err := SendControlCommand(vaultDir, plan.CallID, ControlRequest{Op: "listen", Enabled: true})
 	if err != nil || listenResp.Record == nil || !listenResp.Record.MonitorAudio {
 		t.Fatalf("expected listen toggle ON, got resp=%+v err=%v", listenResp, err)
@@ -228,68 +241,115 @@ func TestNativeLiveSupervisorBargeInSteeringAndTakeover(t *testing.T) {
 	}
 }
 
-func TestPersonalVoiceEnrollmentAutoRenewalAndStreamingTTS(t *testing.T) {
+func TestFailClosedHangupTypedOutcomeAndSummarize(t *testing.T) {
 	vaultDir := t.TempDir()
-	enrollCalls := 0
+
 	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/voices":
-			enrollCalls++
-			var body map[string]interface{}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["store"] != false {
-				http.Error(w, "expected store:false default (VC-11)", http.StatusBadRequest)
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			w.Header().Set("Content-Type", "application/json")
+			respJSON := `{"outcome":"scheduled","recap":"Booked dental cleaning for Alex on Tuesday at 10am.","appointment_at":"2026-12-08T10:00:00-08:00","price_usd":125,"confirmation_code":"CONF-9021","follow_up":false,"key_points":["Tuesday 10:00 AM confirmed","Estimated fee $125"],"action_items":[]}`
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"candidates": []map[string]interface{}{{
+					"content": map[string]interface{}{
+						"parts": []map[string]string{{"text": respJSON}},
+					},
+				}},
+			})
+			return
+		}
+		conn, err := ws.Upgrade(w, r, nil, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, _ = conn.ReadMessage() // setup
+		_ = conn.WriteJSON(map[string]interface{}{"setupComplete": map[string]interface{}{}})
+		_ = conn.WriteJSON(map[string]interface{}{
+			"serverContent": map[string]interface{}{
+				"inputTranscription": map[string]string{"text": "We booked you for Tuesday at 10am, confirmation CONF-9021, $125."},
+			},
+			"toolCall": map[string]interface{}{
+				"functionCalls": []map[string]interface{}{{
+					"id":   "tc-end-1",
+					"name": "end_call",
+					"args": map[string]interface{}{
+						"reason":            "completed",
+						"outcome":           "scheduled",
+						"appointment_at":    "2026-12-08T10:00:00-08:00",
+						"price_usd":         125.0,
+						"confirmation_code": "CONF-9021",
+						"follow_up":         false,
+						"summary":           "Booked cleaning for Tuesday 10am.",
+					},
+				}},
+			},
+		})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"voice_key": "voicekey_test_stateless_" + string(rune('0'+enrollCalls)),
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/interactions":
-			w.Header().Set("Content-Type", "text/event-stream")
-			chunk := base64.StdEncoding.EncodeToString([]byte{1, 2, 3, 4, 5, 6, 7, 8})
-			_, _ = w.Write([]byte("data: {\"delta\":{\"mime_type\":\"audio/l16;rate=24000\",\"data\":\"" + chunk + "\"}}\n\n"))
-			_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		default:
-			http.NotFound(w, r)
 		}
 	}))
 	defer mockAPI.Close()
 
 	cfg := DefaultConfig()
-	cfg.GeminiAPIKey = "test-gemini-key-voice-replication"
+	cfg.GeminiAPIKey = "test-key"
+	cfg.GeminiLiveURL = "ws://" + strings.TrimPrefix(mockAPI.URL, "http://")
 	cfg.GeminiAPIBaseURL = mockAPI.URL
 
-	srcWAV := filepath.Join(t.TempDir(), "src.wav")
-	conWAV := filepath.Join(t.TempDir(), "consent.wav")
-	_ = os.WriteFile(srcWAV, []byte("RIFFfakewavsource"), 0o600)
-	_ = os.WriteFile(conWAV, []byte("RIFFfakewavconsent"), 0o600)
+	plan := CallPlan{
+		SchemaVersion:   1,
+		CallID:          "call-outcome-01",
+		DestinationE164: "+18005550199",
+		CalleeName:      "Acme Dental",
+		Goal:            "Book cleaning",
+		Brief: &CallBrief{
+			AllowedFacts:   []string{"Name: Alex"},
+			Forbidden:      []string{"Payment card"},
+			DecisionBounds: "Under $150",
+		},
+		Transport:       "loopback-mock",
+		VoiceMode:       VoiceModeAssistant,
+		DisclosureMode:  DisclosureStandard,
+		MaxDurationSecs: 60,
+		MaxCostUSD:      1.00,
+		AllowOffHours:   true,
+	}
 
-	vp, err := EnrollVoicePersona(context.Background(), vaultDir, cfg, "en-US", srcWAV, conWAV, false)
+	tr := NewLoopbackTransport()
+	sup, err := NewCallSupervisor(SupervisorOptions{
+		VaultDir:  vaultDir,
+		Config:    cfg,
+		Plan:      plan,
+		Transport: tr,
+	})
 	if err != nil {
-		t.Fatalf("EnrollVoicePersona: %v", err)
+		t.Fatalf("NewCallSupervisor: %v", err)
 	}
-	if vp.StoreRemote || !strings.HasPrefix(vp.VoiceKey, "voicekey_") {
-		t.Fatalf("expected stateless voicekey_..., got %+v", vp)
+	rec, err := sup.Run(context.Background())
+	if err != nil {
+		t.Fatalf("sup.Run: %v", err)
 	}
-
-	// Simulate < 12h remaining TTL -> EnsureValidVoiceRef must auto-renew silently from local WAVs.
-	vp.ExpiresAt = time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
-	if err := SavePersona(vaultDir, vp); err != nil {
-		t.Fatal(err)
+	if rec.Outcome == nil || rec.Outcome.Outcome != "scheduled" || rec.Outcome.ConfirmationCode != "CONF-9021" || rec.Outcome.PriceUSD != 125.0 {
+		t.Fatalf("unexpected typed outcome: %+v", rec.Outcome)
 	}
-	renewed, err := EnsureValidVoiceRef(context.Background(), vaultDir, cfg)
-	if err != nil || enrollCalls != 2 || renewed == vp.VoiceKey {
-		t.Fatalf("expected silent voicekey auto-renewal (calls=%d), got %q err=%v", enrollCalls, renewed, err)
+	// B1: Verify finish() called Hangup() cleanly before closing.
+	if sess := tr.LastSession(); sess == nil {
+		t.Fatal("missing session")
+	} else if _, _, _, _, _, _, hungUp := sess.Snapshot(); !hungUp {
+		t.Fatal("expected fail-closed Hangup() on call completion (B1)")
 	}
-
-	// Stream 24kHz audio/l16 PCM from gemini-3.8-flash-lite-tts.
-	var gotPCM []byte
-	if err := SynthesizeReplicatedSpeech(context.Background(), cfg, renewed, "Hello there!", func(b []byte) {
-		gotPCM = append(gotPCM, b...)
-	}); err != nil {
-		t.Fatalf("SynthesizeReplicatedSpeech: %v", err)
+	// Verify quarantined free-text summary lives in private metadata.
+	meta, err := ReadCallMetadata(vaultDir, plan.CallID)
+	if err != nil || !strings.Contains(meta.Summary, "Tuesday 10am") {
+		t.Fatalf("expected quarantined summary in private metadata, got %+v err=%v", meta, err)
 	}
-	if len(gotPCM) != 8 {
-		t.Fatalf("expected 8 PCM bytes streamed, got %d", len(gotPCM))
+	// Verify taint-free in-binary SummarizeCall returns structured JSON recap.
+	sum, err := SummarizeCall(context.Background(), vaultDir, cfg, plan.CallID)
+	if err != nil {
+		t.Fatalf("SummarizeCall: %v", err)
+	}
+	if sum.Outcome != "scheduled" || sum.ConfirmationCode != "CONF-9021" || !strings.Contains(sum.Recap, "Tuesday") {
+		t.Fatalf("unexpected SummarizeCall result: %+v", sum)
 	}
 }

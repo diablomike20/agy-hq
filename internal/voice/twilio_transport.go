@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,6 +56,7 @@ func (t *TwilioTransport) Capabilities() TransportCapabilities {
 		CallerIDLabel:           fmt.Sprintf("%s (Twilio Media Streams)", from),
 		SupportsDesktopTakeover: true,
 		SupportsPhoneTakeover:   strings.TrimSpace(t.cfg.Twilio.OwnerPhoneE164) != "",
+		EstRatePerMinUSD:        t.cfg.Twilio.EstRatePerMinUSD,
 	}
 }
 
@@ -183,6 +187,9 @@ type TwilioSession struct {
 	stateMu sync.Mutex
 
 	wsConn      *ws.Conn
+	ipcLn       net.Listener
+	ipcSrv      *http.Server
+	ipcSockPath string
 	streamSID   string
 	calleeSID   string
 	aiSID       string
@@ -191,6 +198,24 @@ type TwilioSession struct {
 	aiDetached  atomic.Bool
 	closed      atomic.Bool
 	txEpoch     atomic.Uint32
+}
+
+type sameUIDListener struct {
+	net.Listener
+}
+
+func (l *sameUIDListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := VerifySameUIDPeer(conn); err != nil {
+			_ = conn.Close()
+			continue
+		}
+		return conn, nil
+	}
 }
 
 func newTwilioSession(tr *TwilioTransport, req DialRequest, capToken string) *TwilioSession {
@@ -206,7 +231,88 @@ func newTwilioSession(tr *TwilioTransport, req DialRequest, capToken string) *Tw
 		txRes:     NewResampler(24000, 8000),
 	}
 	s.monitorOn.Store(req.MonitorAudio)
+	s.startIPCServer()
 	return s
+}
+
+// startIPCServer binds a per-call 0600 AF_UNIX HTTP+WSS server so `hq daemon` (:4243)
+// can forward verified Twilio webhooks and Media Streams across OS processes to `hq call worker`.
+func (s *TwilioSession) startIPCServer() {
+	if s.transport == nil || strings.TrimSpace(s.transport.vaultDir) == "" || strings.TrimSpace(s.req.CallID) == "" {
+		return
+	}
+	sockPath := TwilioSocketPath(s.transport.vaultDir, s.req.CallID)
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return
+	}
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(s.ServeSessionRoute),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	s.ipcSockPath = sockPath
+	s.ipcLn = &sameUIDListener{Listener: ln}
+	s.ipcSrv = srv
+	go func() {
+		_ = srv.Serve(s.ipcLn)
+	}()
+}
+
+// ServeSessionRoute serves the authenticated Twilio TwiML, status, whisper, and Media Stream routes
+// for this session (both in-process and over the cross-process AF_UNIX bridge from :4243).
+func (s *TwilioSession) ServeSessionRoute(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/voice/twilio/twiml/callee/"):
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write([]byte(s.RenderCalleeTwiML()))
+	case strings.HasPrefix(r.URL.Path, "/voice/twilio/twiml/ai/"):
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write([]byte(s.RenderAIStreamTwiML()))
+	case strings.HasPrefix(r.URL.Path, "/voice/twilio/whisper/"):
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write([]byte(s.RenderOwnerWhisperTwiML()))
+	case strings.HasPrefix(r.URL.Path, "/voice/twilio/whisper-confirm/"):
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write([]byte(s.ConfirmOwnerWhisper(r.FormValue("Digits"))))
+	case strings.HasPrefix(r.URL.Path, "/voice/twilio/status/"):
+		_ = r.ParseForm()
+		status := strings.ToLower(strings.TrimSpace(r.FormValue("CallStatus")))
+		switch status {
+		case "ringing":
+			s.emit(TransportEvent{State: StateRinging})
+		case "busy":
+			s.emit(TransportEvent{State: StateEnded, Reason: ReasonBusy})
+		case "no-answer":
+			s.emit(TransportEvent{State: StateEnded, Reason: ReasonNoAnswer})
+		case "failed", "canceled":
+			s.emit(TransportEvent{State: StateEnded, Reason: ReasonError})
+		case "completed":
+			if !s.humanJoined.Load() {
+				s.emit(TransportEvent{State: StateEnded, Reason: ReasonRemoteHangup})
+			} else {
+				s.emit(TransportEvent{State: StateEnded, Reason: ReasonHandoverDone})
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case strings.HasPrefix(r.URL.Path, "/voice/twilio/stream/"):
+		conn, err := ws.Upgrade(w, r, nil, nil)
+		if err != nil {
+			return
+		}
+		_ = s.ServeMediaStream(conn)
+	default:
+		http.NotFound(w, r)
+	}
 }
 
 func (s *TwilioSession) setCalleeSID(sid string) {
@@ -474,9 +580,24 @@ func (s *TwilioSession) Close() error {
 	unregisterActiveTwilioSession(s.req.CallID)
 	s.stateMu.Lock()
 	conn := s.wsConn
+	ipcSrv := s.ipcSrv
+	ipcLn := s.ipcLn
+	ipcSock := s.ipcSockPath
+	s.ipcSrv = nil
+	s.ipcLn = nil
+	s.ipcSockPath = ""
 	s.stateMu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
+	}
+	if ipcSrv != nil {
+		_ = ipcSrv.Close()
+	}
+	if ipcLn != nil {
+		_ = ipcLn.Close()
+	}
+	if ipcSock != "" {
+		_ = os.Remove(ipcSock)
 	}
 	_ = s.rxW.Close()
 	_ = s.rxR.Close()

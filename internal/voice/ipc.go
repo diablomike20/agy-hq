@@ -88,6 +88,7 @@ func ReadWireFrame(r io.Reader) (WireFrame, error) {
 // ControlRequest is sent over <call-id>.sock by CLI, :4242 UI, or :4243 Twilio ingress.
 type ControlRequest struct {
 	Op           string       `json:"op"` // "status", "listen", "steer", "answer_prompt", "takeover", "hangup", "dtmf"
+	Token        string       `json:"token,omitempty"`
 	Enabled      bool         `json:"enabled,omitempty"`
 	Text         string       `json:"text,omitempty"`
 	ToolCallID   string       `json:"toolCallId,omitempty"`
@@ -166,7 +167,13 @@ func handleControlConn(ctx context.Context, conn net.Conn, handler ControlHandle
 
 // SendControlCommand sends a single JSON request over <call-id>.sock and parses ControlResponse.
 func SendControlCommand(vaultDir, callID string, req ControlRequest) (ControlResponse, error) {
-	sockPath := ControlSocketPath(vaultDir, strings.TrimSpace(callID))
+	cid := strings.TrimSpace(callID)
+	if req.Token == "" {
+		if rawTok, err := os.ReadFile(ControlTokenPath(vaultDir, cid)); err == nil {
+			req.Token = strings.TrimSpace(string(rawTok))
+		}
+	}
+	sockPath := ControlSocketPath(vaultDir, cid)
 	conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
 	if err != nil {
 		return ControlResponse{}, fmt.Errorf("connect call worker %s: %w", callID, err)

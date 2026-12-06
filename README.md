@@ -73,7 +73,7 @@ git clone https://github.com/zjshen14/agy-hq.git headquarter && cd headquarter &
 git clone https://github.com/zjshen14/agy-hq.git headquarter && cd headquarter && ./scripts/bootstrap.sh --global
 ```
 
-Installs `~/.local/bin/hq` on `PATH` and syncs the validated `agy-hq` v0.4.0 plugin bundle into `~/.gemini/config/plugins/agy-hq/` (`hq plugin status` / `hq plugin validate`) so your personal Agent OS, 3 Core OS skills (plus 6 opt-in starter templates installable into `<vault>/skills/` via `hq skill add`), Console sidecar, and private Vault work seamlessly from any folder or repository.
+Installs `~/.local/bin/hq` on `PATH` and syncs the validated `agy-hq` v0.4.0 plugin bundle into `~/.gemini/config/plugins/agy-hq/` (`hq plugin status` / `hq plugin validate`) so your personal Agent OS, 3 Core OS skills (plus 7 opt-in starter templates installable into `<vault>/skills/` via `hq skill add`), Console sidecar, and private Vault work seamlessly from any folder or repository.
 
 **What `bootstrap.sh` sets up automatically:**
 1. Compiles `./bin/hq` locally in `< 2s` from pure Go standard library source (`0` external `go.mod` dependencies, embedded starter `templates/`).
@@ -96,7 +96,7 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 ├── AGENTS.md                          # Contributor, RFC & CI engineering rules for agy-hq
 ├── cmd/hq/                            # Single static Go CLI entrypoint (zero external dependencies)
 ├── internal/                          # Pure-stdlib Go microkernel (approvals, authz, brief, channels, ci, connector, delegates, events, extension, gchat, hooks, kernel, living, monitors, obs, offer, outbox, plugin, pulse, redact, routing, rsi, sandbox, store, taint, timers, transcript, vault, version, watcher, webui, workspace, worktree, yamlmini, etc.)
-├── templates/                         # Embedded (//go:embed) starter blueprints, 6 opt-in skill templates (skills/), connectors & sidecar
+├── templates/                         # Embedded (//go:embed) starter blueprints, 7 opt-in skill templates (skills/), connectors & sidecar
 ├── docs/                              # PRDs (0001–0003), technical RFCs (0001–0032), ADRs (0001–0006), operator guides (`guides/`) & research archive (01–27)
 ├── assets/branding/                   # Official Asymmetric Wing Cradle icon pack & social preview
 ├── .agents/
@@ -120,7 +120,7 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 
 ## Built-In Skills
 
-`agy-hq` is **100% general-purpose out of the box**—you can ask it to debug any repository, write an essay, or plan a trip without pre-registering workflows. Following [RFC-0019](docs/design/0019-two-tier-rsi-vault-overlay.md), skills are separated into **3 Core OS Skills** (bundled cleanly with the plugin and upgraded atomically via `hq upgrade`) and **6 Opt-In Starter Templates** (`templates/skills/`, installed into your private `local/skills/` Vault via `./bin/hq skill add <name|--all>`):
+`agy-hq` is **100% general-purpose out of the box**—you can ask it to debug any repository, write an essay, or plan a trip without pre-registering workflows. Following [RFC-0019](docs/design/0019-two-tier-rsi-vault-overlay.md), skills are separated into **3 Core OS Skills** (bundled cleanly with the plugin and upgraded atomically via `hq upgrade`) and **7 Opt-In Starter Templates** (`templates/skills/`, installed into your private `local/skills/` Vault via `./bin/hq skill add <name|--all>`):
 
 ### Core OS Harness Skills (`.agents/plugins/agy-hq/skills/`)
 
@@ -135,6 +135,7 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 | Starter Skill | Trigger / Use Case | Built-In Guardrail |
 | :--- | :--- | :--- |
 | [`gchat`](templates/skills/gchat/SKILL.md) | Search, quarantined read, and 1-step outbound staging (`hq gchat propose`) for Google Chat Spaces/DMs *(auto-seeded on `hq gchat login`)* | Network-jailed CDP / OAuth transport + 1-tap SHA-256 send approval |
+| [`voice-call`](templates/skills/voice-call/SKILL.md) | Pre-call interview (`CallBrief`), approval-bound outbound calling (`hq call propose`), live steering, and taint-free `hq call summarize` recaps *(auto-seeded on `hq call setup`; see [Voice Calling Guide](docs/guides/voice-calling.md))* | Ring-0 `HQ_APPROVAL_EXEC_*` gate, `30m`/`$1` caps, and Go-internal declassification |
 | [`swe-pulse`](templates/skills/swe-pulse/SKILL.md) | Multi-repo software engineering in isolated `local/worktrees/<repo>-<task>/` checkouts + PR/CI checks | Third-party PR merges & external pushes gated by `hq propose` |
 | [`thesis-check`](templates/skills/thesis-check/SKILL.md) | Evaluates earnings releases and 10-K/10-Q/8-K filings against written theses & kill criteria | Mandatory filing/page citations; zero brokerage execution tools |
 | [`filing-diff`](templates/skills/filing-diff/SKILL.md) | Section-by-section semantic diff of consecutive SEC 10-K / 10-Q filings (risk factors, footnotes, MD&A) | Deterministic section pairing & verbatim delta citations |
@@ -231,6 +232,10 @@ agy-hq/                                # LAYER 1: Open-Source Agent OS (Tracked 
 | | `./bin/hq gchat read-quarantined --space=...` | Read Chat messages in sandboxed quarantine (taints session against egress) |
 | | `./bin/hq gchat draft / send-draft / precheck / triage / triage-result` | Draft management, pure-Go unread precheck, and quarantined triage |
 | | `./bin/hq gchat login / logout / restore-session / launch-chrome` | Guided Chrome login (`--remote` / `--reset`) and CDP session management |
+| **Voice Calling (`RFC-0034`)** | `./bin/hq call setup [--transport=macos-continuity\|twilio-media-streams]` | Resumable 1-command voice-call setup wizard (config, signing, helper, TCC, skill) — see [Voice Calling Guide](docs/guides/voice-calling.md) |
+| | `./bin/hq call doctor [--quick] [--repair] [--json]` | Verify helper trust, Keychain signing, BlackHole 2ch, live TCC probes, or repair mic state |
+| | `./bin/hq call propose --to=... --callee=... --goal=... [--brief-file=...]` | Stage approval-bound outbound call (`30m`/`$1` caps, `CallBrief`, disclosure mode) |
+| | `./bin/hq call status / summarize / listen / steer / takeover / hangup` | Monitor live call, fetch taint-free Gemini Flash recap, toggle Listen-In, steer, hand over, or end call |
 | **Memory & RSI Engine** | `./bin/hq memory status / topics / entities / search` | Inspect 4-layer memory hierarchy, Wiki pages, Entity Dossiers, and BM25 search |
 | | `./bin/hq memory lookup / add-entity / profile <get\|set\|unset>` | On-demand dossier lookup (`< 5ms`) and private household profile autofill |
 | | `./bin/hq memory forget "<query>" [--block-pii]` | Cascading 4-layer surgical scrub across facts, `MEMORY.md`, topics, entities, and notes |
@@ -254,7 +259,7 @@ Explore the **[Documentation Hub (`docs/README.md`)](docs/README.md)** for guide
 - **[System Architecture Overview](docs/architecture.md)** & **[Implementation Roadmap](docs/roadmap.md)**
 - **Product Specs (`PRD-0001` – `PRD-0003`):** Day-in-the-life UX, open-ended skills, and all 56 E2E Critical User Journey tests (`CUJs 1–54`)
 - **Technical RFCs (`RFC-0001` – `RFC-0032`):** Two-Layer Vault, 4-layer memory v2 & dreaming, SHA-256 approval policy, Google Chat & modular connector quarantine transports, bounded RSI v2 & held-out ratchet, token observability & 5-tab Console UX, CI/anti-slop gates, global plugin packaging, sidebar archive sync, taint/brief/extensions, durable runtime hardening, channel bridges, pluggable workspaces, scoped delegates, Muse proactive actions/Living Spaces, active TZ/live monitors/corroboration, and model-agnostic multi-agent routing
-- **Architecture Decision Records (`ADR-0001` – `ADR-0006`)**, **Operator Guides (`docs/guides/`)**, & **Research Archive (`01` – `27`)**
+- **Architecture Decision Records (`ADR-0001` – `ADR-0006`)**, **Operator Guides ([Voice Calling Setup](docs/guides/voice-calling.md), [Family Delegate Starter](docs/guides/family-delegate-starter.md))**, & **Research Archive (`01` – `30`)**
 
 ---
 

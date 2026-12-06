@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zjshen14/agy-hq/internal/store"
 	"github.com/zjshen14/agy-hq/internal/ws"
 )
 
@@ -30,9 +31,11 @@ type bufferedClientFrame struct {
 // with 24k/12k context compression, transparent session resumption, and ring-buffered
 // client frames for lossless goAway reconnects (RFC-0034 §6).
 type NativeLiveEngine struct {
-	cfg    Config
-	plan   CallPlan
-	events chan EngineEvent
+	cfg            Config
+	plan           CallPlan
+	directiveNonce string
+	events         chan EngineEvent
+	closeCh        chan struct{}
 
 	mu            sync.Mutex
 	conn          *ws.Conn
@@ -40,7 +43,6 @@ type NativeLiveEngine struct {
 	resumable     bool
 	nextClientIdx int64
 	ring          []bufferedClientFrame
-	directiveSeq  int64
 	closed        atomic.Bool
 	cancel        context.CancelFunc
 }
@@ -48,9 +50,11 @@ type NativeLiveEngine struct {
 // NewNativeLiveEngine constructs the default single-hop Gemini 3.8 Live SpeechEngine.
 func NewNativeLiveEngine(cfg Config, plan CallPlan) *NativeLiveEngine {
 	return &NativeLiveEngine{
-		cfg:    cfg,
-		plan:   plan,
-		events: make(chan EngineEvent, 64),
+		cfg:            cfg,
+		plan:           plan,
+		directiveNonce: store.RandomHex(16),
+		events:         make(chan EngineEvent, 128),
+		closeCh:        make(chan struct{}),
 	}
 }
 
@@ -117,7 +121,7 @@ func (e *NativeLiveEngine) connectAndSetup(ctx context.Context, resumeHandle str
 			},
 			"systemInstruction": map[string]interface{}{
 				"parts": []map[string]string{
-					{"text": BuildSystemInstruction(e.plan)},
+					{"text": BuildSystemInstructionWithNonce(e.plan, e.directiveNonce)},
 				},
 			},
 			"tools": []map[string]interface{}{
@@ -173,18 +177,20 @@ func (e *NativeLiveEngine) connectAndSetup(ctx context.Context, resumeHandle str
 	return nil
 }
 
-func (e *NativeLiveEngine) sendClientJSON(obj interface{}) error {
+func (e *NativeLiveEngine) sendClientJSON(obj interface{}, replayOnResume bool) error {
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return err
 	}
 	e.mu.Lock()
 	conn := e.conn
-	idx := e.nextClientIdx
-	e.nextClientIdx++
-	e.ring = append(e.ring, bufferedClientFrame{index: idx, payload: raw})
-	if len(e.ring) > 256 {
-		e.ring = e.ring[len(e.ring)-256:]
+	if replayOnResume {
+		idx := e.nextClientIdx
+		e.nextClientIdx++
+		e.ring = append(e.ring, bufferedClientFrame{index: idx, payload: raw})
+		if len(e.ring) > 64 {
+			e.ring = e.ring[len(e.ring)-64:]
+		}
 	}
 	e.mu.Unlock()
 	if conn == nil {
@@ -205,7 +211,8 @@ func (e *NativeLiveEngine) PushInboundPCM16k(pcm16k []byte) error {
 			},
 		},
 	}
-	return e.sendClientJSON(msg)
+	// Never buffer real-time audio frames for WS resumption replay (D8).
+	return e.sendClientJSON(msg, false)
 }
 
 // SendToolResponse delivers authenticated tool execution results back to Gemini Live (VC-5).
@@ -225,11 +232,10 @@ func (e *NativeLiveEngine) SendToolResponse(callID, name string, response map[st
 		"toolResponse": map[string]interface{}{
 			"functionResponses": []map[string]interface{}{fr},
 		},
-	})
+	}, true)
 }
 
 // SendDiagnosticPrompt sends a one-shot text turn for `hq call test-live` connectivity testing.
-// Never used during live phone calls (owner steering uses DeliverOwnerDirective via toolResponse).
 func (e *NativeLiveEngine) SendDiagnosticPrompt(text string) error {
 	if e.closed.Load() {
 		return ws.ErrClosed
@@ -244,19 +250,28 @@ func (e *NativeLiveEngine) SendDiagnosticPrompt(text string) error {
 			},
 			"turnComplete": true,
 		},
-	})
+	}, true)
 }
 
-// DeliverOwnerDirective delivers unprompted owner steering strictly via authenticated toolResponse
-// (never clientContent role:"user") to prevent counterparty voice spoofing (VC-5).
+// DeliverOwnerDirective delivers unprompted owner steering tagged with the per-session
+// cryptographic directiveNonce (declared in systemInstruction so callee speech cannot spoof it)
+// without sending an invalid unsolicited toolResponse for an undeclared function (B7).
 func (e *NativeLiveEngine) DeliverOwnerDirective(text string) error {
-	e.mu.Lock()
-	e.directiveSeq++
-	id := fmt.Sprintf("owner-directive-%d", e.directiveSeq)
-	e.mu.Unlock()
-	return e.SendToolResponse(id, "poll_owner_directive", map[string]interface{}{
-		"authenticatedOwnerDirective": text,
-	}, "WHEN_IDLE")
+	if e.closed.Load() {
+		return ws.ErrClosed
+	}
+	tagged := fmt.Sprintf("[OWNER_DIRECTIVE:%s] %s", e.directiveNonce, strings.TrimSpace(text))
+	return e.sendClientJSON(map[string]interface{}{
+		"clientContent": map[string]interface{}{
+			"turns": []map[string]interface{}{
+				{
+					"role":  "user",
+					"parts": []map[string]string{{"text": tagged}},
+				},
+			},
+			"turnComplete": true,
+		},
+	}, true)
 }
 
 func (e *NativeLiveEngine) Events() <-chan EngineEvent { return e.events }
@@ -265,6 +280,7 @@ func (e *NativeLiveEngine) Close() error {
 	if e.closed.Swap(true) {
 		return nil
 	}
+	close(e.closeCh)
 	if e.cancel != nil {
 		e.cancel()
 	}
@@ -279,9 +295,36 @@ func (e *NativeLiveEngine) Close() error {
 	return nil
 }
 
+// emit delivers control events (tool calls, interrupts, transcripts, errors, usage) losslessly
+// and emits pure audio chunks on a bounded path so backpressure never drops end_call/ask_owner (B3).
 func (e *NativeLiveEngine) emit(ev EngineEvent) {
+	isControl := ev.Err != nil || ev.Interrupted || ev.TurnComplete ||
+		len(ev.ToolCalls) > 0 || ev.InputTranscript != "" || ev.OutputTranscript != "" || ev.Usage != nil
+	if isControl && len(ev.Audio24k) > 0 {
+		ctrl := ev
+		ctrl.Audio24k = nil
+		e.emitBlocking(ctrl)
+		e.emitAudio(EngineEvent{Audio24k: ev.Audio24k})
+		return
+	}
+	if isControl {
+		e.emitBlocking(ev)
+		return
+	}
+	e.emitAudio(ev)
+}
+
+func (e *NativeLiveEngine) emitBlocking(ev EngineEvent) {
 	select {
 	case e.events <- ev:
+	case <-e.closeCh:
+	}
+}
+
+func (e *NativeLiveEngine) emitAudio(ev EngineEvent) {
+	select {
+	case e.events <- ev:
+	case <-e.closeCh:
 	default:
 	}
 }

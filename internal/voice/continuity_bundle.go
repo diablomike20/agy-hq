@@ -19,7 +19,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -91,6 +90,7 @@ func BuildAndStageContinuityHelper(vaultDir, convID string) (approvals.Proposal,
 	cmd := exec.Command("/usr/bin/xcrun", "swiftc", "-O",
 		"-framework", "CoreAudio",
 		"-framework", "AudioToolbox",
+		"-framework", "AVFoundation",
 		"-framework", "ApplicationServices",
 		"-framework", "AppKit",
 		srcFile, "-o", exePath,
@@ -401,6 +401,53 @@ type DoctorCheck struct {
 	Detail string `json:"detail"`
 }
 
+// ContinuityProbeReport is the JSON output returned by HQContinuityHelper.app --doctor / --onboard.
+type ContinuityProbeReport struct {
+	BundleID            string `json:"bundleId"`
+	MicGranted          bool   `json:"micGranted"`
+	AXTrusted           bool   `json:"axTrusted"`
+	AudioCaptureGranted bool   `json:"audioCaptureGranted"`
+	AudioCaptureDetail  string `json:"audioCaptureDetail,omitempty"`
+	BlackHole2chFound   bool   `json:"blackHole2chFound"`
+	DefaultInputBusy    bool   `json:"defaultInputBusy"`
+	DefaultInputUID     string `json:"defaultInputUid"`
+}
+
+// CheckDoctorAllPassed returns true when every doctor check is PASS (no FAIL or WARN).
+func CheckDoctorAllPassed(checks []DoctorCheck) bool {
+	if len(checks) == 0 {
+		return false
+	}
+	for _, c := range checks {
+		if c.Status != "PASS" {
+			return false
+		}
+	}
+	return true
+}
+
+// RunContinuityOnboardProbe launches HQContinuityHelper.app through LaunchServices with `--onboard`
+// to trigger macOS Microphone, System Audio Recording, and Accessibility TCC registrations under
+// `com.agyhq.continuity-helper` and return the live probe report.
+func RunContinuityOnboardProbe(vaultDir string) (ContinuityProbeReport, error) {
+	if runtime.GOOS != "darwin" {
+		return ContinuityProbeReport{}, errors.New("macos-continuity onboarding is only supported on macOS (darwin)")
+	}
+	bundlePath := ContinuityBundlePath(vaultDir)
+	if err := VerifyTrustedAppBundle(vaultDir, bundlePath); err != nil {
+		return ContinuityProbeReport{}, err
+	}
+	raw, err := runContinuityHelperProbe(bundlePath, "--onboard")
+	if err != nil {
+		return ContinuityProbeReport{}, err
+	}
+	var rep ContinuityProbeReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return ContinuityProbeReport{}, fmt.Errorf("decode helper onboard report: %w", err)
+	}
+	return rep, nil
+}
+
 // RunDoctor checks transport readiness, bundle trust, orphaned mic state, and config health.
 func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 	var checks []DoctorCheck
@@ -413,7 +460,7 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 		transportName = cfg.DefaultTransport
 	}
 	if strings.TrimSpace(cfg.GeminiAPIKey) == "" {
-		checks = append(checks, DoctorCheck{Name: "gemini_api_key", Status: "WARN", Detail: "missing Paid-Tier Gemini API key; run `hq call init`"})
+		checks = append(checks, DoctorCheck{Name: "gemini_api_key", Status: "FAIL", Detail: "missing Paid-Tier Gemini API key; run `hq call setup`"})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "gemini_api_key", Status: "PASS", Detail: "configured in private/voice/config.json (0600)"})
 	}
@@ -429,7 +476,8 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 		if json.Unmarshal(raw, &mr) == nil && mr.PrevInputUID != "" && !pidAlive(mr.WorkerPID) {
 			if repair && runtime.GOOS == "darwin" {
 				if vErr := VerifyTrustedAppBundle(vaultDir, ContinuityBundlePath(vaultDir)); vErr == nil {
-					_ = exec.Command(ContinuityExecutablePath(vaultDir), "--restore-mic="+mr.PrevInputUID).Run()
+					_ = exec.Command("/usr/bin/open", "-g", "-j", "-W", "-n", "-a", ContinuityBundlePath(vaultDir),
+						"--args", "--restore-mic="+mr.PrevInputUID).Run()
 				}
 				_ = os.Remove(MicRestorePath(vaultDir))
 				checks = append(checks, DoctorCheck{Name: "mic_restore", Status: "PASS", Detail: fmt.Sprintf("repaired stale mic_restore.json -> %s", mr.PrevInputUID)})
@@ -454,32 +502,39 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 				} else {
 					checks = append(checks, DoctorCheck{Name: "continuity_signing", Status: "WARN", Detail: signSummary})
 				}
-				out, dErr := runContinuityDoctorProbe(bundlePath, ContinuityExecutablePath(vaultDir))
+				out, dErr := runContinuityHelperProbe(bundlePath, "--doctor")
 				if dErr != nil {
-					checks = append(checks, DoctorCheck{Name: "continuity_helper_probe", Status: "WARN", Detail: dErr.Error()})
+					checks = append(checks, DoctorCheck{Name: "continuity_helper_probe", Status: "FAIL", Detail: dErr.Error()})
 				} else {
-					var rep struct {
-						AXTrusted           bool   `json:"axTrusted"`
-						AudioCaptureGranted bool   `json:"audioCaptureGranted"`
-						BlackHole2chFound   bool   `json:"blackHole2chFound"`
-						DefaultInputBusy    bool   `json:"defaultInputBusy"`
-						DefaultInputUID     string `json:"defaultInputUid"`
-					}
+					var rep ContinuityProbeReport
 					if json.Unmarshal(out, &rep) == nil {
 						if rep.BlackHole2chFound {
 							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "PASS", Detail: "BlackHole2ch_UID audio device detected"})
 						} else {
-							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "FAIL", Detail: "BlackHole 2ch not installed (`brew install blackhole-2ch`)"})
+							checks = append(checks, DoctorCheck{Name: "blackhole_2ch", Status: "FAIL", Detail: "BlackHole 2ch not installed (`brew install blackhole-2ch && sudo killall coreaudiod`)"})
+						}
+						if rep.MicGranted {
+							checks = append(checks, DoctorCheck{Name: "continuity_mic_tcc", Status: "PASS", Detail: "Microphone TCC authorized for com.agyhq.continuity-helper"})
+						} else {
+							checks = append(checks, DoctorCheck{Name: "continuity_mic_tcc", Status: "WARN", Detail: "Microphone permission not yet granted to HQContinuityHelper.app; run `hq call setup`"})
 						}
 						if rep.AudioCaptureGranted {
-							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "PASS", Detail: "AudioHardwareCreateProcessTap permitted"})
+							detail := rep.AudioCaptureDetail
+							if detail == "" {
+								detail = "AudioHardwareCreateProcessTap live capture verified"
+							}
+							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "PASS", Detail: detail})
 						} else {
-							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "FAIL", Detail: "grant System Audio Recording Only to HQContinuityHelper.app in System Settings -> Privacy & Security -> Screen & System Audio Recording"})
+							detail := rep.AudioCaptureDetail
+							if detail == "" {
+								detail = "grant System Audio Recording Only to HQContinuityHelper.app in System Settings -> Privacy & Security -> Screen & System Audio Recording"
+							}
+							checks = append(checks, DoctorCheck{Name: "system_audio_capture", Status: "FAIL", Detail: detail})
 						}
 						if rep.AXTrusted {
 							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "PASS", Detail: "AXIsProcessTrusted() == true on com.agyhq.continuity-helper (native RFC 2833 DTMF ready)"})
 						} else {
-							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "WARN", Detail: "grant Accessibility to HQContinuityHelper.app (never Antigravity.app or Terminal.app) for native carrier RFC 2833 DTMF; run `hq call doctor --request-ax` then enable in System Settings -> Privacy & Security -> Accessibility"})
+							checks = append(checks, DoctorCheck{Name: "continuity_ax_tcc", Status: "WARN", Detail: "grant Accessibility to HQContinuityHelper.app (never Antigravity.app or Terminal.app) for native RFC 2833 DTMF; run `hq call setup`"})
 						}
 						if rep.DefaultInputBusy {
 							checks = append(checks, DoctorCheck{Name: "mic_availability", Status: "WARN", Detail: "default microphone currently in use (" + rep.DefaultInputUID + ")"})
@@ -502,36 +557,29 @@ func RunDoctor(vaultDir, transportName string, repair bool) []DoctorCheck {
 		checks = append(checks, DoctorCheck{Name: "transport", Status: "FAIL", Detail: "unknown transport " + transportName})
 	}
 
-	// Persona status (informational).
-	if vp, ok, pErr := LoadPersona(vaultDir); pErr == nil && ok {
-		mode := "stateless voicekey (store=false)"
-		if vp.StoreRemote {
-			mode = "stored remote voice ID"
-		}
-		checks = append(checks, DoctorCheck{Name: "my_voice_persona", Status: "PASS", Detail: fmt.Sprintf("enrolled (%s, lang=%s)", mode, vp.Language)})
-	}
-
-	sort.SliceStable(checks, func(i, j int) bool { return i < j })
 	return checks
 }
 
-// runContinuityDoctorProbe invokes the helper bundle hidden & backgrounded through LaunchServices
-// (`/usr/bin/open -g -j -W -n -a ...`) so macOS TCC attributes Audio Capture and
-// Accessibility checks to `com.agyhq.continuity-helper` rather than the caller's
-// parent terminal/IDE, falling back to direct binary execution if needed.
-func runContinuityDoctorProbe(bundlePath, exePath string) ([]byte, error) {
-	tmpFile, err := os.CreateTemp("", "hq-continuity-doctor-*.json")
-	if err == nil {
-		tmpPath := tmpFile.Name()
-		_ = tmpFile.Close()
-		defer func() { _ = os.Remove(tmpPath) }()
-		cmd := exec.Command("/usr/bin/open", "-g", "-j", "-W", "-n", "-a", bundlePath,
-			"--args", "--doctor", "--doctor-out="+tmpPath)
-		if runErr := cmd.Run(); runErr == nil {
-			if data, rErr := os.ReadFile(tmpPath); rErr == nil && len(strings.TrimSpace(string(data))) > 0 {
-				return data, nil
-			}
-		}
+// runContinuityHelperProbe strictly invokes the helper bundle hidden & backgrounded through
+// LaunchServices (`/usr/bin/open -g -j -W -n -a ...`) so macOS TCC ALWAYS attributes checks
+// to `com.agyhq.continuity-helper` and never falls back to direct execution (B8).
+func runContinuityHelperProbe(bundlePath, modeFlag string) ([]byte, error) {
+	tmpFile, err := os.CreateTemp("", "hq-continuity-probe-*.json")
+	if err != nil {
+		return nil, fmt.Errorf("create temp probe file: %w", err)
 	}
-	return exec.Command(exePath, "--doctor").Output()
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	cmd := exec.Command("/usr/bin/open", "-g", "-j", "-W", "-n", "-a", bundlePath,
+		"--args", modeFlag, "--doctor-out="+tmpPath)
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		return nil, fmt.Errorf("launch helper probe (%s) via LaunchServices failed: %v (%s)", modeFlag, runErr, strings.TrimSpace(string(out)))
+	}
+	data, rErr := os.ReadFile(tmpPath)
+	if rErr != nil || len(strings.TrimSpace(string(data))) == 0 {
+		return nil, fmt.Errorf("helper probe (%s) produced empty report (bundle may need macOS approval or rebuild via `hq call setup`)", modeFlag)
+	}
+	return data, nil
 }

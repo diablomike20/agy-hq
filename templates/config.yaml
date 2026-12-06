@@ -70,6 +70,10 @@ spaces:
 console:
   listen_addr: "127.0.0.1:4242"
 
+# Optional voice-call bridge settings (RFC-0034 v1.1):
+# voice:
+#   disclosure: standard # standard (Duplex-style AI + recording opener) | recording_only | strict_clip
+
 approvals:
   # Owned GitHub/Git Forge repository globs (e.g. ["alice/*", "alice-org/*"]) used by third_party_only rules.
   owned_repos: []
