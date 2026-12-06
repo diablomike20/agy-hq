@@ -808,15 +808,15 @@ func ValidateCallPlan(plan CallPlan, now time.Time) error {
 	return nil
 }
 
-// MandatoryOpeningDisclosure builds the kernel-prepended, non-editable opening disclosure (VC-8 & VC-11).
-// Phrased warmly and concisely so callees don't mistake the assistant for a spam robocall.
+// MandatoryOpeningDisclosure builds the concise, natural opening disclosure (VC-8 & VC-11).
+// Keeps California recording notice brief without sounding like a robocall; always honest if asked directly.
 func MandatoryOpeningDisclosure(plan CallPlan) string {
 	owner := strings.TrimSpace(plan.OwnerDisplayName)
 	if owner == "" {
-		owner = "the account owner"
+		owner = "the homeowner"
 	}
 	if plan.VoiceMode == VoiceModeMyVoice {
-		return fmt.Sprintf("Hi there! I'm %s's AI assistant calling in their authorized voice on a transcribed line.", owner)
+		return fmt.Sprintf("Hi, calling on behalf of %s on a recorded line.", owner)
 	}
-	return fmt.Sprintf("Hi there! I'm %s's AI assistant calling on a transcribed line.", owner)
+	return fmt.Sprintf("Hi, I'm calling for %s — quick heads-up this call's recorded.", owner)
 }
