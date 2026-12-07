@@ -127,6 +127,22 @@ func processPathForPID(_ pid: pid_t) -> String {
     return String(cString: buf)
 }
 
+func isAudioProcessRunning(_ obj: AudioObjectID) -> Bool {
+    for sel in [kAudioProcessPropertyIsRunning, kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyIsRunningInput] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: sel,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &running) == noErr && running != 0 {
+            return true
+        }
+    }
+    return false
+}
+
 func findContinuityAudioProcessObjects() -> [AudioObjectID] {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -1005,10 +1021,56 @@ final class ContinuityController {
         return true
     }
 
+    private func detectCallFailureAlert() -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let failureNeedles = [
+            "call failed",
+            "same wi-fi network",
+            "iphone is not available",
+            "could not connect"
+        ]
+        for app in runningContinuityApps(bundleIDs: kContinuityBundleIDs) {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            let windows = axWindows(axApp)
+            let roots = windows.isEmpty ? [axApp] : windows
+            for root in roots {
+                if app.bundleIdentifier == "com.apple.mobilephone" && isMainRecentsWindow(root) {
+                    continue
+                }
+                if let hit = axTreeFindMatchingText(root: root, needlesLower: failureNeedles) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    private func axTreeFindMatchingText(root: AXUIElement, needlesLower: [String], depth: Int = 0, maxDepth: Int = 14) -> String? {
+        if depth > maxDepth { return nil }
+        let role = axStringAttr(root, kAXRoleAttribute)
+        if role == (kAXStaticTextRole as String) || role == (kAXWindowRole as String) || role == (kAXSheetRole as String) {
+            for cand in [axStringAttr(root, kAXValueAttribute), axStringAttr(root, kAXTitleAttribute), axStringAttr(root, kAXDescriptionAttribute)] {
+                let lower = cand.lowercased()
+                if lower.isEmpty { continue }
+                for needle in needlesLower {
+                    if lower.contains(needle) {
+                        return cand
+                    }
+                }
+            }
+        }
+        for child in axChildren(root) {
+            if let hit = axTreeFindMatchingText(root: child, needlesLower: needlesLower, depth: depth + 1, maxDepth: maxDepth) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     private func pollCallStateTick() {
         let elapsed = Date().timeIntervalSince(dialStartedAt)
         let procs = findContinuityAudioProcessObjects()
-        let audioActive = !procs.isEmpty
+        let audioActive = procs.contains(where: { isAudioProcessRunning($0) })
         let uiState = hasActiveContinuityCallUI()
         let anyActive = audioActive || uiState.hasCallWindow
 
@@ -1019,13 +1081,17 @@ final class ContinuityController {
         let human = humanJoined
         stateLock.unlock()
 
-        if anyActive || confirmed {
+        if !human && elapsed >= 2.0, let failMsg = detectCallFailureAlert() {
+            sock.sendJSON(["event": "warning", "detail": "Continuity call failed: \(failMsg)"])
+            shutdown(reason: "error")
+            return
+        }
+
+        if anyActive {
             stateLock.lock()
             inactiveStreak = 0
-            if anyActive {
-                dialConfirmed = true
-            }
-            if stage < 1 && (confirmed || anyActive) {
+            dialConfirmed = true
+            if stage < 1 {
                 fsmStage = 1
                 stateLock.unlock()
                 sock.sendJSON(["event": "state", "state": "ringing"])
@@ -1038,14 +1104,20 @@ final class ContinuityController {
                 sock.sendJSON(["event": "state", "state": "connected"])
                 return
             }
-            if anyActive && !seenActive && elapsed >= 1.5 {
+            if !seenActive && elapsed >= 1.5 {
                 callSeenActive = true
             }
             stateLock.unlock()
             return
         }
 
-        // Neither active call UI nor Continuity audio is present.
+        // Neither active call UI nor running Continuity audio is present.
+        if confirmed && stage < 1 {
+            stateLock.lock()
+            fsmStage = 1
+            stateLock.unlock()
+            sock.sendJSON(["event": "state", "state": "ringing"])
+        }
         if seenActive || (confirmed && elapsed >= 6.0) {
             stateLock.lock()
             inactiveStreak += 1
@@ -1053,7 +1125,8 @@ final class ContinuityController {
             stateLock.unlock()
             // 4 consecutive ticks (~1.4s) of confirmed inactivity -> call ended cleanly (also resolves B2 post-handover).
             if streak >= 4 {
-                shutdown(reason: human ? "handover_detached" : "remote_hangup")
+                let endReason = human ? "handover_detached" : (seenActive ? "remote_hangup" : "no_answer")
+                shutdown(reason: endReason)
             }
         } else if elapsed >= 18.0 {
             // Never connected (e.g. confirm banner dismissed or iPhone unreachable).

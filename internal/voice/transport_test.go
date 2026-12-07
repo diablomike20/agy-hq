@@ -301,6 +301,8 @@ func TestContinuityTemplatesHardening(t *testing.T) {
 		"isMainRecentsWindow",
 		"isActiveCallWindow",
 		"startCallStatePoller",
+		"isAudioProcessRunning",
+		"detectCallFailureAlert",
 		"AXDTMFResult",
 		"needFailClosedEnd",
 		`"star"`,
