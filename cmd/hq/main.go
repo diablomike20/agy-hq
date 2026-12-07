@@ -465,6 +465,9 @@ func main() {
 	case "models":
 		runModelsCLI(vaultDir, os.Args[2:])
 
+	case "completion":
+		runCompletionCLI(os.Args[2:])
+
 	default:
 		printUsage()
 		os.Exit(1)
@@ -516,6 +519,7 @@ Commands:
   memory <status|topics|add-fact|prune-fact|forget|entities|add-entity|lookup|profile|dream|dream-plan|dream-stage|compact|verify-transcript|commit>  4-layer living memory engine
   rsi <mine|record-correction|hypothesize|verify|probes|record-probe|propose|apply|stage-nightly|eval|ablate|export|migrate-overlays|status>  Two-Tier 4-Stage Agent Recursive Self-Improvement engine
   ci <check-pii|check-harness|scrub-history|pre-commit|pre-push|install-hooks>  CI/CD PII & Harness verification
+  completion <bash|zsh|fish>          Print a shell completion script for hq
   heartbeat [--dry-run]               Run 0-token gatekeeper pre-check and inbox router once
   daemon [install|uninstall|status]   Run or manage the HQ Console background daemon service
   webui [--addr=127.0.0.1:4242] [--no-heartbeat] [--read-only]  Start interactive Web UI Console & Antigravity Sidecar

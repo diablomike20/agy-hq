@@ -32,7 +32,7 @@ var knownCLICommands = map[string]bool{
 	"connector-driver": true, "watch": true, "offer": true, "brief": true,
 	"sidecar": true, "delegate": true, "pulse": true, "space": true,
 	"cancel": true, "approvals": true, "tz": true, "monitor": true,
-	"models": true, "call": true,
+	"models": true, "call": true, "completion": true,
 }
 
 var (
