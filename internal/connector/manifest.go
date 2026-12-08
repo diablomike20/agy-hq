@@ -108,6 +108,7 @@ type QuerySpec struct {
 	Sensitivity   string   `json:"sensitivity"` // "low" | "medium" | "high"
 	AllowedParams []string `json:"allowed_params,omitempty"`
 	ProjectFields []string `json:"project_fields,omitempty"`
+	Prestage      bool     `json:"prestage,omitempty"`
 }
 
 // PollCapSpec configures 0-token background polling limits.

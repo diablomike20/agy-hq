@@ -173,10 +173,10 @@ When a `quarantined_reader` (`inbox-triage`), `scoped_delegate`, `classifier`, o
 
 Connectors where `rc.EffectiveRequiresDesktopSession(vaultDir, acct) == true` ([`internal/connector/builtin_drivers.go`](../../internal/connector/builtin_drivers.go#L443-L466), including `gcalendar` and CLI Gmail without explicit standalone binary/OAuth token) expose an asymmetry between `RunPrecheck` and `DispatchPendingEvents`:
 
-- During **`Stop` hook piggyback** (`internal/hooks/stop.go:491` → `desktop_piggyback.go:143`), `hq watch precheck --desktop-only` inherits `ANTIGRAVITY_CREDENTIAL_SCOPE` strictly in memory (`0` disk persistence).
-- Later, **`hq daemon`** calls `DispatchPendingEvents` in a background process that only has desktop plugin scope if `<vault>/private/runtime/ls_session.json` points to a currently TCP-reachable Language Server (`connector.HasActiveDesktopPluginScope`, `builtin_drivers.go:342-348`).
+- During **`Stop` hook piggyback** (`internal/hooks/stop.go:491` → `desktop_piggyback.go:143`), `hq watch precheck --desktop-only` inherits `ANTIGRAVITY_CREDENTIAL_SCOPE` in memory (its `.desktop_piggyback_stamp` writes only an RFC3339 timestamp).
+- Later, **`hq daemon`** calls `DispatchPendingEvents` in a background process that only has desktop plugin scope if `<vault>/private/runtime/ls_session.json` (written separately by `kernel.RecordLiveLSSession`, `ls_client.go:270,301`) points to a currently TCP-reachable Language Server (`connector.HasActiveDesktopPluginScope`, `builtin_drivers.go:342-348`).
 
-If thread staging occurred *only* inside `DispatchPendingEvents`, a `requires_desktop_session` account polled by a piggyback child would fail to stage whenever the daemon lacked live LS credential scope (e.g., immediately after the user closed the desktop app). Staging desktop-scoped threads **during `RunPrecheck`** (while `allowDesktop == true` is live in memory) and **reusing** fresh staged files inside `DispatchPendingEvents` solves both paths cleanly without ever writing `ANTIGRAVITY_CREDENTIAL_SCOPE` to disk.
+If thread staging occurred *only* inside `DispatchPendingEvents`, a `requires_desktop_session` account polled by a piggyback child would fail to stage whenever the daemon lacked live LS credential scope (e.g., immediately after the user closed the desktop app). Staging desktop-scoped threads **during `RunPrecheck`** (while `allowDesktop == true` is live in memory) and **reusing** fresh staged files inside `DispatchPendingEvents` solves both paths cleanly without writing any credential material into staged envelopes or piggyback stamps.
 
 ---
 

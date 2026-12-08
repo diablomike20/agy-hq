@@ -604,11 +604,24 @@ func LeaseNextBatchesWithReaped(vaultDir string, now time.Time, leaseTTL time.Du
 			if reapReason, shouldReap := shouldReapLeasedEvent(ev, now); shouldReap {
 				dirty = true
 				if ev.Metadata != nil && ev.Metadata["acked"] == "1" {
+					prevLeaseID := ev.LeaseID
 					ev.Status = StatusDone
 					ev.UpdatedAt = nowStr
 					ev.LeaseExpiresAt = ""
 					ev.LeasedAt = ""
 					completedAcked = append(completedAcked, ev)
+					if cID, aID, tk := watcherTripleFromEvent(ev); cID != "" && tk != "" {
+						reaped = append(reaped, ReapedLease{
+							EventID:        ev.ID,
+							LeaseID:        prevLeaseID,
+							ScopeKey:       ev.ScopeKey,
+							Reason:         "completed_acked",
+							CompletedAcked: true,
+							Connector:      cID,
+							Account:        aID,
+							ThreadKey:      tk,
+						})
+					}
 					continue
 				}
 				prevLeaseID := ev.LeaseID
@@ -1168,10 +1181,79 @@ func TryRenewLeaseByConversation(vaultDir, convID string, now time.Time, leaseTT
 	})
 }
 
-// DeferBatchOnSpawnError returns leased events to StatusPending when SpawnTask or session delivery fails.
-// When quotaDeferred is true (e.g., CircuitOpen / daily spawn cap), AttemptCount is NOT incremented so events
-// wait safely for quota recovery without dead-lettering.
-func DeferBatchOnSpawnError(vaultDir string, eventIDs []string, reason string, quotaDeferred bool, now time.Time) ([]Event, error) {
+// SplitReleaseRule configures how an event released from a partial LeasedBatch is deferred or dropped.
+type SplitReleaseRule struct {
+	Reason       string
+	Delay        time.Duration
+	CountAttempt bool
+	MaxAge       time.Duration
+	MaxAgeReason string
+}
+
+func applyEventDeferral(ev Event, rule SplitReleaseRule, now time.Time, nowStr string) (updated Event, dropped bool) {
+	ev.UpdatedAt = nowStr
+	ev.LastError = strings.TrimSpace(rule.Reason)
+	ev.LeaseID = ""
+	ev.LeaseConvID = ""
+	ev.LeasedAt = ""
+	ev.LeaseExpiresAt = ""
+	ev.SpawnTokenHash = ""
+
+	if rule.MaxAge > 0 {
+		if createdAt, pErr := parseEventTime(strings.TrimSpace(ev.CreatedAt)); pErr == nil && now.Sub(createdAt) >= rule.MaxAge {
+			ev.Status = StatusDropped
+			if strings.TrimSpace(rule.MaxAgeReason) != "" {
+				ev.LastError = strings.TrimSpace(rule.MaxAgeReason)
+			} else if ev.LastError == "" {
+				ev.LastError = fmt.Sprintf("event exceeded maximum deferral age (%s)", rule.MaxAge)
+			} else {
+				ev.LastError = fmt.Sprintf("%s (exceeded max age %s)", ev.LastError, rule.MaxAge)
+			}
+			return ev, true
+		}
+	}
+
+	if !rule.CountAttempt {
+		d := rule.Delay
+		if d <= 0 {
+			d = 30 * time.Second
+		}
+		ev.Status = StatusPending
+		ev.AvailableAt = now.Add(d).UTC().Format(time.RFC3339)
+		return ev, false
+	}
+
+	ev.AttemptCount++
+	maxAtt := ev.MaxAttempts
+	if maxAtt <= 0 {
+		maxAtt = DefaultMaxAttempts
+	}
+	if ev.AttemptCount >= maxAtt {
+		ev.Status = StatusDropped
+		return ev, true
+	}
+	d := rule.Delay
+	if d <= 0 {
+		d = retryBackoff(ev.AttemptCount)
+	}
+	ev.Status = StatusPending
+	ev.AvailableAt = now.Add(d).UTC().Format(time.RFC3339)
+	return ev, false
+}
+
+// DeferBatchWithDelay returns leased events to StatusPending with an explicit retry delay
+// (or retryBackoff when countAttempt is true and delay <= 0). When maxAge > 0 and an event's
+// CreatedAt is at least maxAge before now, it transitions to StatusDropped and is archived.
+func DeferBatchWithDelay(vaultDir string, eventIDs []string, reason string, delay time.Duration, countAttempt bool, maxAge time.Duration, now time.Time) ([]Event, error) {
+	return deferBatchWithRule(vaultDir, eventIDs, SplitReleaseRule{
+		Reason:       reason,
+		Delay:        delay,
+		CountAttempt: countAttempt,
+		MaxAge:       maxAge,
+	}, now)
+}
+
+func deferBatchWithRule(vaultDir string, eventIDs []string, rule SplitReleaseRule, now time.Time) ([]Event, error) {
 	if len(eventIDs) == 0 {
 		return nil, nil
 	}
@@ -1197,28 +1279,12 @@ func DeferBatchOnSpawnError(vaultDir string, eventIDs []string, reason string, q
 				continue
 			}
 			changed = true
-			ev.UpdatedAt = nowStr
-			ev.LastError = strings.TrimSpace(reason)
-			ev.LeaseID = ""
-			ev.LeaseConvID = ""
-			ev.LeasedAt = ""
-			ev.LeaseExpiresAt = ""
-			ev.SpawnTokenHash = ""
-			if quotaDeferred {
-				ev.Status = StatusPending
-				ev.AvailableAt = now.Add(30 * time.Second).UTC().Format(time.RFC3339)
-				kept = append(kept, ev)
+			updated, isDropped := applyEventDeferral(ev, rule, now, nowStr)
+			if isDropped {
+				dropped = append(dropped, updated)
 				continue
 			}
-			ev.AttemptCount++
-			if ev.AttemptCount >= ev.MaxAttempts {
-				ev.Status = StatusDropped
-				dropped = append(dropped, ev)
-				continue
-			}
-			ev.Status = StatusPending
-			ev.AvailableAt = now.Add(retryBackoff(ev.AttemptCount)).UTC().Format(time.RFC3339)
-			kept = append(kept, ev)
+			kept = append(kept, updated)
 		}
 		if len(dropped) > 0 {
 			_ = appendArchiveUnlocked(vaultDir, dropped)
@@ -1229,6 +1295,73 @@ func DeferBatchOnSpawnError(vaultDir string, eventIDs []string, reason string, q
 		return nil
 	})
 	return dropped, err
+}
+
+// SplitLeasedBatch atomically releases the events named in releaseRules back to StatusPending
+// (or StatusDropped when MaxAttempts/MaxAge is reached) and returns a narrowed LeasedBatch whose
+// Events, Title, and Prompt strictly describe the remaining staged events (RFC-0036 P0-1).
+func SplitLeasedBatch(vaultDir string, batch LeasedBatch, releaseRules map[string]SplitReleaseRule, now time.Time) (LeasedBatch, []Event, error) {
+	if len(releaseRules) == 0 {
+		return batch, nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var dropped []Event
+	err := withEventsLock(vaultDir, func() error {
+		active, err := loadActiveUnlocked(vaultDir)
+		if err != nil {
+			return err
+		}
+		nowStr := now.UTC().Format(time.RFC3339)
+		var kept []Event
+		changed := false
+		for _, ev := range active {
+			rule, shouldRelease := releaseRules[ev.ID]
+			if !shouldRelease {
+				kept = append(kept, ev)
+				continue
+			}
+			changed = true
+			updated, isDropped := applyEventDeferral(ev, rule, now, nowStr)
+			if isDropped {
+				dropped = append(dropped, updated)
+				continue
+			}
+			kept = append(kept, updated)
+		}
+		if len(dropped) > 0 {
+			_ = appendArchiveUnlocked(vaultDir, dropped)
+		}
+		if changed {
+			return saveActiveUnlocked(vaultDir, kept)
+		}
+		return nil
+	})
+	if err != nil {
+		return batch, dropped, err
+	}
+	keptBatch := batch
+	keptEvents := make([]Event, 0, len(batch.Events))
+	for _, ev := range batch.Events {
+		if _, released := releaseRules[ev.ID]; !released {
+			keptEvents = append(keptEvents, ev)
+		}
+	}
+	keptBatch.Events = keptEvents
+	keptBatch.Title = formatBatchTitle(keptEvents)
+	keptBatch.Prompt = formatBatchPrompt(keptEvents)
+	return keptBatch, dropped, nil
+}
+
+// DeferBatchOnSpawnError returns leased events to StatusPending when SpawnTask or session delivery fails.
+// When quotaDeferred is true (e.g., CircuitOpen / daily spawn cap), AttemptCount is NOT incremented so events
+// wait safely for quota recovery without dead-lettering.
+func DeferBatchOnSpawnError(vaultDir string, eventIDs []string, reason string, quotaDeferred bool, now time.Time) ([]Event, error) {
+	if quotaDeferred {
+		return DeferBatchWithDelay(vaultDir, eventIDs, reason, 30*time.Second, false, 0, now)
+	}
+	return DeferBatchWithDelay(vaultDir, eventIDs, reason, 0, true, 0, now)
 }
 
 // CompleteIDs transitions specific Event IDs to StatusDone and archives them.

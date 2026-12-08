@@ -25,7 +25,8 @@
       "verb": "freebusy",
       "sensitivity": "low",
       "allowed_params": ["start", "end"],
-      "project_fields": ["start", "end", "busy"]
+      "project_fields": ["start", "end", "busy"],
+      "prestage": true
     },
     "events": {
       "verb": "events",

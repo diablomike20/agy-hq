@@ -25,8 +25,9 @@ func piggybackLockPath(vaultDir string) string {
 	return filepath.Join(vaultDir, "memory", "watcher", ".desktop_piggyback.lock")
 }
 
-// DesktopPollNeeded reports enabled pollable connector accounts requiring a desktop session
-// whose last successful poll is missing or older than minInterval relative to now.
+// DesktopPollNeeded reports enabled connector accounts requiring a desktop session that need
+// either a poll (missing/non-ok/stale > minInterval), pre-staging of pending unstaged watcher events,
+// or refresh of a stale low-sensitivity `prestage: true` query (e.g., `gcalendar.freebusy`).
 func DesktopPollNeeded(vaultDir string, minInterval time.Duration, now time.Time) ([]string, bool) {
 	if strings.TrimSpace(vaultDir) == "" {
 		return nil, false
@@ -42,31 +43,50 @@ func DesktopPollNeeded(vaultDir string, minInterval time.Duration, now time.Time
 	if minInterval <= 0 {
 		minInterval = DesktopPiggybackMinInterval
 	}
+	seen := make(map[string]bool)
 	var needed []string
+	addNeeded := func(key string) {
+		if !seen[key] {
+			seen[key] = true
+			needed = append(needed, key)
+		}
+	}
 	for _, rc := range conns {
 		if !rc.Instance.IsEnabled() {
 			continue
 		}
-		if rc.Manifest.Capabilities.Poll == nil || !rc.Manifest.Capabilities.Poll.Enabled {
-			continue
+		pollEnabled := rc.Manifest.Capabilities.Poll != nil && rc.Manifest.Capabilities.Poll.Enabled
+		if pollEnabled {
+			accts := resolveAccountsToPoll(vaultDir, rc, "")
+			for _, acct := range accts {
+				if !rc.EffectiveRequiresDesktopSession(vaultDir, acct) {
+					continue
+				}
+				aKey := accountKey(rc.ID, acct)
+				cur, ok := state.Accounts[aKey]
+				due := !ok || cur.LastStatus != "ok" || strings.TrimSpace(cur.LastPolledAt) == ""
+				if !due {
+					if ts, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(cur.LastPolledAt)); parseErr != nil {
+						due = true
+					} else if now.Sub(ts) >= minInterval {
+						due = true
+					}
+				}
+				if !due && hasPendingUnstagedDesktopThread(vaultDir, rc.ID, acct, now) {
+					due = true
+				}
+				if due {
+					addNeeded(aKey)
+				}
+			}
 		}
-		accts := resolveAccountsToPoll(vaultDir, rc, "")
-		for _, acct := range accts {
+		// Non-pollable (and pollable) desktop connectors with prestage: true low-sensitivity queries (RFC-0036 P1-4).
+		for _, acct := range resolveQueryAccounts(vaultDir, rc) {
 			if !rc.EffectiveRequiresDesktopSession(vaultDir, acct) {
 				continue
 			}
-			aKey := accountKey(rc.ID, acct)
-			cur, ok := state.Accounts[aKey]
-			due := !ok || cur.LastStatus != "ok" || strings.TrimSpace(cur.LastPolledAt) == ""
-			if !due {
-				if ts, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(cur.LastPolledAt)); parseErr != nil {
-					due = true
-				} else if now.Sub(ts) >= minInterval {
-					due = true
-				}
-			}
-			if due {
-				needed = append(needed, aKey)
+			if hasStaleDesktopPrestageQuery(vaultDir, rc, acct, minInterval, now) {
+				addNeeded(accountKey(rc.ID, acct))
 			}
 		}
 	}

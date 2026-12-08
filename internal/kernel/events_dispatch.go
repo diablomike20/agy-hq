@@ -193,6 +193,59 @@ func headMetaVal(ev events.Event, key string) string {
 // (vault.StageDreamPacket + obs reconcile + RSI mining) without import cycles (RFC-0033 §3.4.1).
 var RegisteredDreamPrestage func(vaultDir, eventID string, now time.Time) (packetDir string, err error)
 
+// RegisteredWatchPrestage stages bounded thread payloads (and lazy low-sensitivity freebusy
+// snapshots) into `<vault>/private/watch_stage/` inside the unsandboxed daemon before spawning
+// a quarantined inbox-triage worker (RFC-0036 §3.3.1). Swappable in unit/E2E tests.
+var RegisteredWatchPrestage = watcher.PrestageBatch
+
+func watcherConnAcctFromEvent(ev events.Event) (string, string) {
+	rest := strings.TrimPrefix(ev.Source, "connector:")
+	cPart, aPart, hasColon := strings.Cut(rest, ":")
+	connID := strings.TrimSpace(cPart)
+	acct := "default"
+	if hasColon && strings.TrimSpace(aPart) != "" {
+		acct = strings.TrimSpace(aPart)
+	}
+	if ev.Metadata != nil {
+		if c := strings.TrimSpace(ev.Metadata["connector"]); c != "" {
+			connID = c
+		}
+		if a := strings.TrimSpace(ev.Metadata["account"]); a != "" {
+			acct = a
+		}
+	}
+	return connID, acct
+}
+
+func resolveWatcherEffectiveModel(vaultDir string, batch events.LeasedBatch) string {
+	effTier := "quick"
+	if len(batch.Events) >= 4 {
+		effTier = "routine"
+	} else {
+		for _, bev := range batch.Events {
+			if bev.Metadata != nil && bev.Metadata["tier"] == "routine" {
+				effTier = "routine"
+				break
+			}
+		}
+	}
+	return routing.Resolve(vaultDir, routing.Request{
+		Prompt:       batch.Prompt,
+		ExplicitTier: effTier,
+	}).ModelID
+}
+
+func findTaskBySlug(vaultDir, slug string) (ActiveTask, bool) {
+	if existingTasks, lErr := ListTasks(vaultDir); lErr == nil {
+		for _, et := range existingTasks {
+			if et.TaskSlug == slug {
+				return et, true
+			}
+		}
+	}
+	return ActiveTask{}, false
+}
+
 func runInProcessDreamPrestage(vaultDir string, batch events.LeasedBatch, now time.Time, dryRun bool) (status, packetDir, errMsg string) {
 	head := batchHeadEvent(batch)
 	if head.Source != "gatekeeper" {
@@ -284,15 +337,46 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 		return nil, err
 	}
 	// RFC-0033 NI-6: fence every reaped background [Auto] conversation strictly BEFORE spawning replacements.
+	// RFC-0036: reap completed-acked watcher leases' unreferenced staged threads without fencing completed workers.
 	if !dryRun {
+		var completedAckedRefs []watcher.ThreadRef
 		for _, r := range reaped {
+			if r.CompletedAcked {
+				if r.Connector != "" && r.ThreadKey != "" {
+					completedAckedRefs = append(completedAckedRefs, watcher.ThreadRef{
+						Connector: r.Connector,
+						Account:   r.Account,
+						ThreadKey: r.ThreadKey,
+					})
+				}
+				continue
+			}
 			if strings.TrimSpace(r.ConvID) != "" {
 				_ = FenceAutoAttempt(vaultDir, r.ConvID, r.Reason, now)
 			}
 		}
+		if len(completedAckedRefs) > 0 {
+			watcher.CleanupUnreferencedStagedThreads(vaultDir, completedAckedRefs)
+		}
 	}
 	emitDroppedEventAlerts(vaultDir, dropped, now)
 
+	// RFC-0036 P2-2: dispatch non-connector batches first so timers/channel_inbound/continuations
+	// are never delayed behind synchronous connector pre-staging I/O.
+	if len(batches) > 1 {
+		nonConn := make([]events.LeasedBatch, 0, len(batches))
+		connOnly := make([]events.LeasedBatch, 0, len(batches))
+		for _, b := range batches {
+			if strings.HasPrefix(batchHeadEvent(b).Source, "connector:") {
+				connOnly = append(connOnly, b)
+			} else {
+				nonConn = append(nonConn, b)
+			}
+		}
+		batches = append(nonConn, connOnly...)
+	}
+
+	var prestageDeadline time.Time
 	var actions []string
 	for _, batch := range batches {
 		label := batchActionLabel(batch)
@@ -347,21 +431,7 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 
 		effectiveModel := batch.Model
 		if strings.HasPrefix(head.Source, "connector:") {
-			effTier := "quick"
-			if len(batch.Events) >= 4 {
-				effTier = "routine"
-			} else {
-				for _, bev := range batch.Events {
-					if bev.Metadata != nil && bev.Metadata["tier"] == "routine" {
-						effTier = "routine"
-						break
-					}
-				}
-			}
-			effectiveModel = routing.Resolve(vaultDir, routing.Request{
-				Prompt:       batch.Prompt,
-				ExplicitTier: effTier,
-			}).ModelID
+			effectiveModel = resolveWatcherEffectiveModel(vaultDir, batch)
 		}
 
 		if !dryRun {
@@ -382,29 +452,7 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 		var prevTask ActiveTask
 		hadPrev := false
 		if !dryRun && head.Source != "channel_inbound" {
-			if existingTasks, lErr := ListTasks(vaultDir); lErr == nil {
-				for _, et := range existingTasks {
-					if et.TaskSlug == autoSlug {
-						prevTask = et
-						hadPrev = true
-						break
-					}
-				}
-			}
-			if !hadPrev {
-				_ = RegisterTask(vaultDir, ActiveTask{
-					TaskSlug:      autoSlug,
-					Title:         batch.Title,
-					Kind:          "auto",
-					Scope:         batch.ScopeKey,
-					Tier:          inferTierFromModel(effectiveModel),
-					Model:         effectiveModel,
-					EventIDs:      ids,
-					CreatedAt:     nowStr,
-					LastUpdatedAt: nowStr,
-					Status:        "active",
-				})
-			}
+			prevTask, hadPrev = findTaskBySlug(vaultDir, autoSlug)
 		}
 
 		if !dryRun && head.Source == "channel_inbound" {
@@ -464,7 +512,166 @@ func DispatchPendingEvents(vaultDir string, now time.Time, dryRun bool) ([]strin
 			}
 		}
 
-		spawnPrompt := batch.Prompt
+		// RFC-0036: In-process watcher daemon pre-staging runs strictly BEFORE RegisterTask
+		// under one shared BatchPrestageTimeout (15s) budget across all connector batches per call.
+		watchStagePromptNote := ""
+		if strings.HasPrefix(head.Source, "connector:") && RegisteredWatchPrestage != nil {
+			if dryRun {
+				watchStagePromptNote = "\n\nWatch Stage: staged ([dry-run]; run canonical `hq watch read` — never request BypassSandbox)."
+			} else {
+				if prestageDeadline.IsZero() {
+					prestageDeadline = time.Now().Add(watcher.BatchPrestageTimeout)
+				}
+				if !time.Now().Before(prestageDeadline) {
+					newlyDropped, _ := events.DeferBatchWithDelay(vaultDir, ids, "watch pre-stage shared timeout budget exhausted", watcher.OutageDeferDelay, false, 0, now)
+					emitDroppedEventAlerts(vaultDir, newlyDropped, now)
+					actions = append(actions, fmt.Sprintf("%s (deferred: watch pre-stage budget exhausted)", label))
+					continue
+				}
+				stageCtx, stageCancel := context.WithDeadline(context.Background(), prestageDeadline)
+				rep := RegisteredWatchPrestage(stageCtx, vaultDir, batch, now)
+				stageCancel()
+
+				stageMeta := map[string]string{
+					"watch_stage_status":     string(rep.Status),
+					"watch_stage_at":         rep.StagedAt,
+					"watch_stage_missing":    strings.Join(rep.MissingThreads, ","),
+					"watch_stage_error":      rep.ErrorSummary,
+					"watch_stage_error_code": rep.ErrorCode,
+				}
+				_ = events.RecordEventMetadata(vaultDir, ids, stageMeta, now)
+
+				connID, acct := watcherConnAcctFromEvent(head)
+				bridgeActive := watcher.ShouldBoundTaintedLiveFallback(vaultDir)
+
+				switch rep.Status {
+				case watcher.PrestageStatusStaged:
+					watchStagePromptNote = fmt.Sprintf("\n\nWatch Stage: %d/%d thread(s) pre-staged for offline hq watch read; never request BypassSandbox.", rep.StagedThreads, rep.TotalThreads)
+
+				case watcher.PrestageStatusPartial:
+					missingSet := make(map[string]bool, len(rep.MissingThreads))
+					for _, tk := range rep.MissingThreads {
+						missingSet[tk] = true
+					}
+					releaseRules := make(map[string]events.SplitReleaseRule)
+					for _, ev := range batch.Events {
+						tk := headMetaVal(ev, "thread_key")
+						if !missingSet[tk] {
+							continue
+						}
+						code := rep.MissingErrorCodes[tk]
+						if code == "" {
+							code = rep.ErrorCode
+						}
+						switch {
+						case code == "desktop_deferred":
+							releaseRules[ev.ID] = events.SplitReleaseRule{
+								Reason:       "desktop credential scope unavailable: " + rep.ErrorSummary,
+								Delay:        watcher.DesktopDeferDelay,
+								CountAttempt: false,
+								MaxAge:       watcher.DesktopDeferredMaxAge,
+								MaxAgeReason: "desktop credential scope unavailable for >7d",
+							}
+						case watcher.IsConnectorWideStageErrorCode(code):
+							releaseRules[ev.ID] = events.SplitReleaseRule{
+								Reason:       fmt.Sprintf("watch pre-stage %s: %s", code, rep.ErrorSummary),
+								Delay:        watcher.OutageDeferDelay,
+								CountAttempt: false,
+							}
+						default:
+							releaseRules[ev.ID] = events.SplitReleaseRule{
+								Reason:       fmt.Sprintf("watch pre-stage permanent: %s", rep.ErrorSummary),
+								CountAttempt: true,
+							}
+						}
+					}
+					keptBatch, splitDropped, splitErr := events.SplitLeasedBatch(vaultDir, batch, releaseRules, now)
+					emitDroppedEventAlerts(vaultDir, splitDropped, now)
+					if splitErr != nil || len(keptBatch.Events) == 0 {
+						newlyDropped, _ := events.DeferBatchWithDelay(vaultDir, ids, fmt.Sprintf("watch pre-stage partial split failed: %v", splitErr), watcher.OutageDeferDelay, false, 0, now)
+						emitDroppedEventAlerts(vaultDir, newlyDropped, now)
+						actions = append(actions, fmt.Sprintf("%s (deferred: watch pre-stage partial split failed)", label))
+						continue
+					}
+					batch = keptBatch
+					ids = batch.EventIDs()
+					head = batchHeadEvent(batch)
+					label = batchActionLabel(batch)
+					trigger = batchTriggerName(batch)
+					newSlug := "auto-" + slugify(batch.ScopeKey+"-"+head.ID)
+					if newSlug != autoSlug {
+						autoSlug = newSlug
+						prevTask, hadPrev = findTaskBySlug(vaultDir, autoSlug)
+					}
+					effectiveModel = resolveWatcherEffectiveModel(vaultDir, batch)
+					watchStagePromptNote = fmt.Sprintf("\n\nWatch Stage: %d/%d thread(s) pre-staged for offline hq watch read (%d missing thread(s) deferred for retry); never request BypassSandbox.", rep.StagedThreads, rep.TotalThreads, len(rep.MissingThreads))
+
+				case watcher.PrestageStatusDesktopDeferred:
+					reason := "desktop credential scope unavailable"
+					if rep.ErrorSummary != "" {
+						reason = "desktop credential scope unavailable: " + rep.ErrorSummary
+					}
+					newlyDropped, _ := events.DeferBatchWithDelay(vaultDir, ids, reason, watcher.DesktopDeferDelay, false, watcher.DesktopDeferredMaxAge, now)
+					emitDroppedEventAlerts(vaultDir, newlyDropped, now)
+					if watcher.IsDesktopLSReachable(vaultDir) {
+						_, _, _ = outbox.Add(vaultDir, outbox.OutboxItem{
+							Tier:        outbox.TierBriefRollup,
+							SourceSkill: "inbox-triage",
+							Scope:       fmt.Sprintf("watch:%s:%s", connID, acct),
+							IncidentKey: fmt.Sprintf("watch:%s:%s:desktop_deferred", connID, acct),
+							Title:       fmt.Sprintf("Watcher pre-stage waiting for Desktop scope (%s:%s)", connID, acct),
+							Summary:     fmt.Sprintf("Deferred %d thread(s) on %s:%s because desktop credential scope is unavailable while Desktop LS is reachable. Items will retry automatically without poisoning (7d cap).", rep.TotalThreads, connID, acct),
+						}, now)
+					}
+					actions = append(actions, fmt.Sprintf("%s (deferred: desktop_deferred)", label))
+					continue
+
+				case watcher.PrestageStatusUnavailable:
+					code := rep.ErrorCode
+					if code == "" {
+						code = "transient"
+					}
+					if bridgeActive {
+						reason := fmt.Sprintf("watch pre-stage %s: %s", code, rep.ErrorSummary)
+						if rep.PermanentOnly {
+							newlyDropped, _ := events.DeferBatchOnSpawnError(vaultDir, ids, reason, false, now)
+							emitDroppedEventAlerts(vaultDir, newlyDropped, now)
+						} else {
+							newlyDropped, _ := events.DeferBatchWithDelay(vaultDir, ids, reason, watcher.OutageDeferDelay, false, 0, now)
+							emitDroppedEventAlerts(vaultDir, newlyDropped, now)
+							_, _, _ = outbox.Add(vaultDir, outbox.OutboxItem{
+								Tier:        outbox.TierBriefRollup,
+								SourceSkill: "inbox-triage",
+								Scope:       fmt.Sprintf("watch:%s:%s", connID, acct),
+								IncidentKey: fmt.Sprintf("watch:%s:%s:prestage_%s", connID, acct, code),
+								Title:       fmt.Sprintf("Watcher pre-stage deferred (%s:%s · %s)", connID, acct, code),
+								Summary:     fmt.Sprintf("Deferred %d thread(s) on %s:%s without spawning or poisoning (%s).", rep.TotalThreads, connID, acct, rep.ErrorSummary),
+							}, now)
+						}
+						actions = append(actions, fmt.Sprintf("%s (deferred: watch pre-stage unavailable: %s)", label, code))
+						continue
+					}
+					watchStagePromptNote = fmt.Sprintf("\n\nWatch Stage: unavailable (%s); falling back to live hq watch read; never request BypassSandbox.", code)
+				}
+			}
+		}
+
+		if !dryRun && head.Source != "channel_inbound" && !hadPrev {
+			_ = RegisterTask(vaultDir, ActiveTask{
+				TaskSlug:      autoSlug,
+				Title:         batch.Title,
+				Kind:          "auto",
+				Scope:         batch.ScopeKey,
+				Tier:          inferTierFromModel(effectiveModel),
+				Model:         effectiveModel,
+				EventIDs:      ids,
+				CreatedAt:     nowStr,
+				LastUpdatedAt: nowStr,
+				Status:        "active",
+			})
+		}
+
+		spawnPrompt := batch.Prompt + watchStagePromptNote
 		if head.Source == "gatekeeper" {
 			preStatus, preDir, preErr := runInProcessDreamPrestage(vaultDir, batch, now, dryRun)
 			switch preStatus {
@@ -620,6 +827,12 @@ func CompleteConversationEvents(vaultDir, convID string, now time.Time) (int, er
 	}
 	emitDroppedEventAlerts(vaultDir, dropped, now)
 	finalizeCompletedInboxFiles(vaultDir, completed, now)
+	if len(completed) > 0 || len(dropped) > 0 {
+		combined := make([]events.Event, 0, len(completed)+len(dropped))
+		combined = append(combined, completed...)
+		combined = append(combined, dropped...)
+		watcher.CleanupUnreferencedStagedThreads(vaultDir, watcher.ThreadRefsFromEvents(combined))
+	}
 	return len(completed), nil
 }
 

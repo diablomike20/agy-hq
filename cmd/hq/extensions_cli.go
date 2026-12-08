@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/brief"
 	"github.com/zjshen14/agy-hq/internal/connector"
 	"github.com/zjshen14/agy-hq/internal/extension"
+	"github.com/zjshen14/agy-hq/internal/kernel"
 	"github.com/zjshen14/agy-hq/internal/offer"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/watcher"
@@ -454,7 +456,8 @@ func runWatchCLI(vaultDir string, args []string) {
 			printJSON(rep)
 			return
 		}
-		fmt.Printf("Channel Watcher Status (desktopLSReachable=%v, desktopScopeReady=%v):\n", rep.DesktopLSReachable, rep.DesktopScopeReady)
+		fmt.Printf("Channel Watcher Status (desktopLSReachable=%v, desktopScopeReady=%v, stagedThreads=%d, stagedQueries=%d, stagedBytes=%d):\n",
+			rep.DesktopLSReachable, rep.DesktopScopeReady, rep.StagedThreads, rep.StagedQueries, rep.StagedBytes)
 		if len(rep.Accounts) == 0 {
 			fmt.Println("  No pollable connector accounts configured.")
 			return
@@ -487,17 +490,25 @@ func runWatchCLI(vaultDir string, args []string) {
 		asJSON := fs.Bool("json", false, "Output JSON")
 		_ = fs.Parse(rest)
 		allowDesktop := *desktopOnly || connector.HasActiveDesktopPluginScope(vaultDir)
+		now := time.Now()
 		sum, err := watcher.RunPrecheck(context.Background(), vaultDir, watcher.PrecheckOptions{
 			ConnectorFilter:   *connFlag,
 			AccountFilter:     *acctFlag,
 			DesktopOnly:       *desktopOnly,
 			AllowDesktopScope: allowDesktop,
 			DryRun:            *dryRun,
-			Now:               time.Now(),
+			Now:               now,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "hq watch precheck failed: %v\n", err)
 			os.Exit(1)
+		}
+		// RFC-0036 P1-4: refresh low-sensitivity prestage queries (e.g., non-pollable gcalendar.freebusy)
+		// even when zero pollable desktop connectors exist.
+		if *desktopOnly && allowDesktop && !*dryRun {
+			qCtx, qCancel := context.WithTimeout(context.Background(), watcher.BatchPrestageTimeout)
+			_ = watcher.RefreshStagedQueries(qCtx, vaultDir, true, true, now, "desktop_piggyback")
+			qCancel()
 		}
 		if *asJSON {
 			printJSON(sum)
@@ -537,6 +548,11 @@ func runWatchCLI(vaultDir string, args []string) {
 		}
 		fenced, threads, err := watcher.ReadItems(context.Background(), vaultDir, *connFlag, *acctFlag, keys, *spawnTok, *convFlag)
 		if err != nil {
+			var unavail *watcher.WatchStageUnavailableError
+			if errors.As(err, &unavail) {
+				fmt.Fprintln(os.Stderr, unavail.Error())
+				os.Exit(3)
+			}
 			fmt.Fprintf(os.Stderr, "hq watch read failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -652,6 +668,50 @@ func runWatchCLI(vaultDir string, args []string) {
 			fmt.Fprintf(os.Stderr, "  warning: %s\n", w)
 		}
 
+	case "stage":
+		denyIfCallerTainted(vaultDir, "watch stage")
+		if callerConv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); callerConv != "" && kernel.IsAutoAttempt(vaultDir, callerConv) {
+			fmt.Fprintf(os.Stderr, "hq watch stage blocked: autonomous [Auto] conversation %s cannot invoke `hq watch stage`\n", callerConv)
+			os.Exit(1)
+		}
+		var threadFlags repeatFlag
+		fs := flag.NewFlagSet("watch stage", flag.ExitOnError)
+		connFlag := fs.String("connector", "", "Connector ID")
+		acctFlag := fs.String("account", "", "Optional account alias")
+		fs.Var(&threadFlags, "thread", "Thread key(s) to stage (repeatable or comma-separated)")
+		pruneFlag := fs.Bool("prune", false, "Prune expired staged payloads and stale .tmp-* files")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		_ = fs.Parse(rest)
+		now := time.Now()
+		if *pruneFlag {
+			pruned := watcher.PruneStagedPayloads(vaultDir, now)
+			if *asJSON {
+				printJSON(map[string]interface{}{"pruned": pruned})
+				return
+			}
+			fmt.Printf("Pruned %d expired/stale watch_stage file(s).\n", pruned)
+			return
+		}
+		var keys []string
+		for _, raw := range threadFlags {
+			keys = append(keys, splitCSV(raw)...)
+		}
+		if strings.TrimSpace(*connFlag) == "" || len(keys) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: hq watch stage --connector=<id> [--account=<acct>] --thread=<t1>[,<t2>...] [--json] | hq watch stage --prune [--json]")
+			os.Exit(1)
+		}
+		allowDesktop := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CREDENTIAL_SCOPE")) != "" || connector.HasActiveDesktopPluginScope(vaultDir)
+		envs, err := watcher.StageThreadsManual(context.Background(), vaultDir, *connFlag, *acctFlag, keys, allowDesktop, now)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hq watch stage failed: %v\n", err)
+			os.Exit(1)
+		}
+		if *asJSON {
+			printJSON(map[string]interface{}{"staged": len(envs), "envelopes": envs})
+			return
+		}
+		fmt.Printf("Staged %d thread(s) for %s.\n", len(envs), *connFlag)
+
 	case "reset-poisoned":
 		denyIfCallerTainted(vaultDir, "watch reset-poisoned")
 		fs := flag.NewFlagSet("watch reset-poisoned", flag.ExitOnError)
@@ -674,7 +734,7 @@ func runWatchCLI(vaultDir string, args []string) {
 		fmt.Printf("Cleared %d poisoned watcher item(s) and %d dropped archive event(s).\n", clearedItems, clearedEvents)
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown watch subcommand %q (expected status, precheck, read, query, ack, prune-backlog, reset-poisoned)\n", sub)
+		fmt.Fprintf(os.Stderr, "unknown watch subcommand %q (expected status, precheck, stage, read, query, ack, prune-backlog, reset-poisoned)\n", sub)
 		os.Exit(1)
 	}
 }

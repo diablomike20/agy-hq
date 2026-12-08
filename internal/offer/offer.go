@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/zjshen14/agy-hq/internal/approvals"
 	"github.com/zjshen14/agy-hq/internal/connector"
@@ -15,6 +16,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/extension"
 	"github.com/zjshen14/agy-hq/internal/hostpaths"
 	"github.com/zjshen14/agy-hq/internal/taint"
+	"github.com/zjshen14/agy-hq/internal/watcher"
 )
 
 func init() {
@@ -209,14 +211,70 @@ func StageOffer(ctx context.Context, vaultDir string, req StageRequest) (approva
 
 	allowDesktop := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CREDENTIAL_SCOPE")) != ""
 	expectedHeadItemID := ""
+	inspectionSource := ""
 	var authParticipants []string
 	if threadKey != "" && rc.Manifest.Capabilities.InspectThread != nil && rc.Manifest.Capabilities.InspectThread.Enabled {
-		insp, iErr := connector.InspectThread(ctx, vaultDir, rc.FQID, acct, threadKey, "", allowDesktop)
-		if iErr != nil {
-			return approvals.Proposal{}, fmt.Errorf("failed to inspect thread %q on %s: %w", threadKey, rc.ID, iErr)
+		usedStaged := false
+		if isTainted {
+			stageThreadKey := threadKey
+			missingInLease := false
+			for _, ev := range leased {
+				if ev.Metadata == nil {
+					continue
+				}
+				evConn := strings.TrimSpace(ev.Metadata["connector"])
+				evAcct := strings.TrimSpace(ev.Metadata["account"])
+				if evConn != rc.ID || (evAcct != "" && acct != "" && evAcct != acct) {
+					continue
+				}
+				evTK := strings.TrimSpace(ev.Metadata["thread_key"])
+				if evTK != "" && (ev.Metadata["item_id"] == threadKey || ev.Metadata["item_key"] == threadKey || evTK == threadKey) {
+					stageThreadKey = evTK
+				}
+			}
+			for _, ev := range leased {
+				if ev.Metadata == nil {
+					continue
+				}
+				for _, mk := range strings.Split(ev.Metadata["watch_stage_missing"], ",") {
+					if strings.TrimSpace(mk) == stageThreadKey {
+						missingInLease = true
+						break
+					}
+				}
+			}
+			if !missingInLease {
+				maxEvCreated := watcher.MaxEventCreatedAtForThread(leased, rc.ID, acct, stageThreadKey)
+				if env, sqt, ok := watcher.LoadStagedThread(vaultDir, rc.ID, acct, stageThreadKey, time.Now()); ok && watcher.IsStagedThreadFreshForEvents(env, maxEvCreated) {
+					headID := strings.TrimSpace(sqt.HeadItemID)
+					lockNeedsLive := rc.EffectiveParticipantLock(vaultDir) && len(sqt.AuthenticatedParticipants) == 0 && strings.TrimSpace(accCfg.Email) == ""
+					if headID != "" && !lockNeedsLive {
+						expectedHeadItemID = headID
+						authParticipants = sqt.AuthenticatedParticipants
+						inspectionSource = "staged"
+						usedStaged = true
+					}
+				}
+			}
 		}
-		expectedHeadItemID = strings.TrimSpace(insp.HeadItemID)
-		authParticipants = insp.AuthenticatedParticipants
+		if !usedStaged {
+			liveCtx := ctx
+			cancel := func() {}
+			if isTainted {
+				liveCtx, cancel = watcher.BoundedTaintedLiveContext(ctx, vaultDir)
+			}
+			defer cancel()
+			insp, iErr := connector.InspectThread(liveCtx, vaultDir, rc.FQID, acct, threadKey, "", allowDesktop)
+			if iErr != nil {
+				if isTainted && watcher.IsSandboxNetworkError(iErr) {
+					return approvals.Proposal{}, fmt.Errorf("failed to inspect thread %q on %s (no fresh staged payload and live inspect failed inside sandbox; do not retry with BypassSandbox): %w", threadKey, rc.ID, iErr)
+				}
+				return approvals.Proposal{}, fmt.Errorf("failed to inspect thread %q on %s: %w", threadKey, rc.ID, iErr)
+			}
+			expectedHeadItemID = strings.TrimSpace(insp.HeadItemID)
+			authParticipants = insp.AuthenticatedParticipants
+			inspectionSource = "live"
+		}
 	}
 
 	// Enforce RFC 5322 AuthenticatedParticipants lock (display-name smuggling immune)
@@ -338,6 +396,9 @@ func StageOffer(ctx context.Context, vaultDir string, req StageRequest) (approva
 	}
 	if expectedHeadItemID != "" {
 		meta["expectedHeadItemId"] = expectedHeadItemID
+	}
+	if inspectionSource != "" {
+		meta["inspectionSource"] = inspectionSource
 	}
 	if len(displayRecipients) > 0 {
 		meta["recipients"] = strings.Join(displayRecipients, ", ")

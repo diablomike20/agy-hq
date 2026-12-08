@@ -31,6 +31,7 @@ import (
 	"github.com/zjshen14/agy-hq/internal/timers"
 	"github.com/zjshen14/agy-hq/internal/vault"
 	"github.com/zjshen14/agy-hq/internal/voice"
+	"github.com/zjshen14/agy-hq/internal/watcher"
 	"github.com/zjshen14/agy-hq/internal/webui"
 	"github.com/zjshen14/agy-hq/internal/worktree"
 )
@@ -262,6 +263,7 @@ func runDaemonCLI(rootDir, vaultDir, cmdName string, args []string) {
 					_, _ = kernel.RunHeartbeatWithOptions(vaultDir, now, *dryRun, kernel.HeartbeatOptions{SkipWorkspaceMaintenance: true})
 					triggerWorkspaceMaintenance(now)
 					_ = channels.CompactAuditLog(context.Background(), vaultDir)
+					_ = watcher.PruneStagedPayloads(vaultDir, now)
 					_ = metrics.PruneOldFiles(vaultDir, metrics.DefaultRetentionDays, now)
 					_ = webui.SyncMarkdownConsole(vaultDir)
 					sp.End(nil)

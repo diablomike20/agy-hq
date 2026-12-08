@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zjshen14/agy-hq/internal/store"
+	"github.com/zjshen14/agy-hq/internal/watcher"
 )
 
 const DefaultHotArchiveDays = 14
@@ -46,6 +47,7 @@ type CompactMemoryReport struct {
 	ArchivedJournals   int      `json:"archivedJournals"`
 	ArchivedBriefs     int      `json:"archivedBriefs"`
 	PrunedDreamPackets int      `json:"prunedDreamPackets,omitempty"`
+	PrunedWatchStage   int      `json:"prunedWatchStage,omitempty"`
 }
 
 // WalkJournals iterates over hot memory/journal/YYYY-MM-DD/*.json records (skipping "archive" dir)
@@ -385,5 +387,6 @@ func CompactMemory(vaultDir string, activeTaskSlugs []string, now time.Time) (*C
 		rep.ArchivedBriefs = archBriefs
 	}
 	rep.PrunedDreamPackets = PruneOldDreamPackets(vaultDir, DefaultDreamPacketRetentionDays*24*time.Hour, now)
+	rep.PrunedWatchStage = watcher.PruneStagedPayloads(vaultDir, now)
 	return rep, nil
 }

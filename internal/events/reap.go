@@ -11,13 +11,19 @@ const DefaultAutoMaxRuntime = 45 * time.Minute
 
 // ReapedLease records an expired or max_runtime-reaped worker lease so callers can
 // fence superseded conversations strictly before spawning a replacement (RFC-0033 NI-6).
+// When CompletedAcked is true, the lease belonged to an already-acknowledged watcher event
+// finalized during lease reaping (ConvID is intentionally empty so completed workers are never fenced).
 type ReapedLease struct {
-	EventID  string `json:"eventId"`
-	LeaseID  string `json:"leaseId,omitempty"`
-	ConvID   string `json:"convId,omitempty"`
-	ScopeKey string `json:"scopeKey,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-	Dropped  bool   `json:"dropped,omitempty"`
+	EventID        string `json:"eventId"`
+	LeaseID        string `json:"leaseId,omitempty"`
+	ConvID         string `json:"convId,omitempty"`
+	ScopeKey       string `json:"scopeKey,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Dropped        bool   `json:"dropped,omitempty"`
+	CompletedAcked bool   `json:"completedAcked,omitempty"`
+	Connector      string `json:"connector,omitempty"`
+	Account        string `json:"account,omitempty"`
+	ThreadKey      string `json:"threadKey,omitempty"`
 }
 
 func resolveEventMaxRuntime(ev Event) time.Duration {
@@ -249,6 +255,44 @@ func HasSilentDeliveryForConversation(vaultDir, convID string) (string, bool) {
 		return nil
 	})
 	return matchedID, matchedID != ""
+}
+
+// WithActiveEventsLock runs fn while holding RankEvents (40) with a fresh read-only snapshot
+// of active events in memory/events.json. Callers must NOT acquire any other store lock inside fn.
+func WithActiveEventsLock(vaultDir string, fn func(active []Event) error) error {
+	if fn == nil {
+		return nil
+	}
+	return withEventsLock(vaultDir, func() error {
+		active, err := loadActiveUnlocked(vaultDir)
+		if err != nil {
+			return err
+		}
+		return fn(active)
+	})
+}
+
+func watcherTripleFromEvent(ev Event) (connID, account, threadKey string) {
+	if !strings.HasPrefix(ev.Source, "connector:") {
+		return "", "", ""
+	}
+	rest := strings.TrimPrefix(ev.Source, "connector:")
+	cPart, aPart, hasColon := strings.Cut(rest, ":")
+	connID = strings.TrimSpace(cPart)
+	account = "default"
+	if hasColon && strings.TrimSpace(aPart) != "" {
+		account = strings.TrimSpace(aPart)
+	}
+	if ev.Metadata != nil {
+		if c := strings.TrimSpace(ev.Metadata["connector"]); c != "" {
+			connID = c
+		}
+		if a := strings.TrimSpace(ev.Metadata["account"]); a != "" {
+			account = a
+		}
+		threadKey = strings.TrimSpace(ev.Metadata["thread_key"])
+	}
+	return connID, account, threadKey
 }
 
 // reapReasonSummary formats the LastError recorded when an event is reaped.

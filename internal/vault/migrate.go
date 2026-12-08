@@ -17,7 +17,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic schema version for the private local/ Vault.
-const CurrentSchemaVersion = 13
+const CurrentSchemaVersion = 14
 
 // SchemaState is persisted at local/memory/schema_version.json.
 type SchemaState struct {
@@ -212,6 +212,17 @@ func Migrate(vaultDir, templateDir string) (*MigrationReport, error) {
 		_ = os.MkdirAll(DreamDir(vaultDir), 0o700)
 		mergedIgnore := mergeGitignoreAdditiveFromTemplate(templateDir, "gitignore.tmpl", filepath.Join(vaultDir, ".gitignore"))
 		recordStep("v13_nightly_consolidation_hardening", fmt.Sprintf("Merged %d gitignore rule(s) and ensured memory/dream/", mergedIgnore))
+	}
+
+	// Migration v13 -> v14: Watcher Daemon Pre-Staging (RFC-0036) — gitignore private/watch_stage/
+	// and ensure private/watch_stage/{threads,queries} (0700) with a self-contained .gitignore (*).
+	if prev.Version < 14 {
+		stageRoot := filepath.Join(vaultDir, "private", "watch_stage")
+		_ = os.MkdirAll(filepath.Join(stageRoot, "threads"), 0o700)
+		_ = os.MkdirAll(filepath.Join(stageRoot, "queries"), 0o700)
+		_ = store.WriteAtomic(filepath.Join(stageRoot, ".gitignore"), []byte("*\n"), 0o600)
+		mergedIgnore := mergeGitignoreAdditiveFromTemplate(templateDir, "gitignore.tmpl", filepath.Join(vaultDir, ".gitignore"))
+		recordStep("v14_watcher_daemon_prestaging", fmt.Sprintf("Merged %d gitignore rule(s) and ensured private/watch_stage/{threads,queries}", mergedIgnore))
 	}
 
 	// 3. Synchronize unedited installed starter templates (dpkg-style, preserving RSI rule blocks)

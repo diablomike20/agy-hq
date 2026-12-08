@@ -457,8 +457,14 @@ func TestMigrateV12ToV13PreservesEnabledAndCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate v12->v13 failed: %v", err)
 	}
-	if report.CurrentVersion != 13 {
-		t.Fatalf("expected CurrentVersion=13, got %d", report.CurrentVersion)
+	if report.CurrentVersion != CurrentSchemaVersion {
+		t.Fatalf("expected CurrentVersion=%d, got %d", CurrentSchemaVersion, report.CurrentVersion)
+	}
+	if st, err := os.Stat(filepath.Join(vaultDir, "private", "watch_stage", "threads")); err != nil || !st.IsDir() {
+		t.Fatalf("expected private/watch_stage/threads created by v14 migration: err=%v", err)
+	}
+	if gi, err := os.ReadFile(filepath.Join(vaultDir, "private", "watch_stage", ".gitignore")); err != nil || string(gi) != "*\n" {
+		t.Fatalf("expected private/watch_stage/.gitignore='*\\n', got %q err=%v", string(gi), err)
 	}
 	gotTrig, _ := os.ReadFile(filepath.Join(vaultDir, "triggers.yaml"))
 	s := string(gotTrig)

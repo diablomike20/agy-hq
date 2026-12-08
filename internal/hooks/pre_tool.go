@@ -21,7 +21,7 @@ import (
 
 var (
 	protectedPrivateSubs = []string{
-		"gmail", "gchat", "voice", "credentials", "connectors", "channels", "delegates", "runtime", "taint", "exec-cache",
+		"gmail", "gchat", "voice", "credentials", "connectors", "channels", "delegates", "runtime", "taint", "watch_stage", "exec-cache",
 		"trust.json", "approval_asks", "approval_caps", "approval_bridge_caps", "pii-denylist.txt", "daemon_token", "profile.md",
 	}
 	protectedCoreVaultRelTargets = []string{
@@ -364,13 +364,15 @@ func handlePreToolUse(r io.Reader, w io.Writer, vaultDir string, mutatedConsole 
 	switch payload.ToolCall.Name {
 	case "read_file", "write_file", "edit_file", "grep_search", "find_by_name":
 		credPaths := protectedCredentialTargets(ctx.canonVault(), ctx.extraCredTargets(), false)
+		privateRoot := filepath.Join(ctx.canonVault(), "private")
+		isDirScan := payload.ToolCall.Name == "grep_search" || payload.ToolCall.Name == "find_by_name"
 		_, isTaintedRead := ctx.tainted()
 		blockDreamDir := ctx.isUnattendedOrDescendant() || isTaintedRead
 		dreamDir := filepath.Join(ctx.canonVault(), "memory", "dream")
 		for _, key := range []string{"Path", "SearchPath", "SearchDirectory"} {
 			if rawArg, ok := payload.ToolCall.Args[key].(string); ok && strings.TrimSpace(rawArg) != "" {
 				cp := canonicalizeHookPath(vaultDir, rawArg)
-				if matchesAnyPathPrefix(cp, credPaths) {
+				if matchesAnyPathPrefix(cp, credPaths) || (isDirScan && cp == privateRoot) {
 					return writePreToolDeny(w, "Blocked by agy-hq Credential Vault policy: direct LLM access to protected Vault secrets/trust/taint/approvals or roots.json is strictly prohibited across all sessions.")
 				}
 				if blockDreamDir && pathHasPrefix(cp, dreamDir) {
@@ -645,7 +647,7 @@ func handlePreToolRunCommand(w io.Writer, vaultDir string, payload ToolCallPaylo
 	}
 	// Universal Credential & Trust Vault Guard: block direct shell reads/mutations of raw OAuth tokens, connectors, taint, trust, approvals/payloads, approval_asks/caps, daemon_token, pii-denylist.txt, or roots.json across ALL sessions
 	if matchesProtectedShellTarget(vaultDir, ctx.canonVault(), ctx.extraCredTargets(), cmdLine) {
-		return true, writePreToolDeny(w, "Blocked by agy-hq Credential Vault policy: direct shell access to local/private/{gmail,gchat,credentials,connectors,channels,taint,trust.json,approval_asks,approval_caps,approval_bridge_caps,pii-denylist.txt,daemon_token}, local/memory/{channels,workspaces.json,.workspaces.lock}, or roots.json is strictly prohibited across all sessions.")
+		return true, writePreToolDeny(w, fmt.Sprintf("Blocked by agy-hq Credential Vault policy: direct shell access to local/private/{%s}, local/memory/{channels,workspaces.json,.workspaces.lock}, or roots.json is strictly prohibited across all sessions.", strings.Join(protectedPrivateSubs, ",")))
 	}
 
 	// Canonical Human-Presence Gate on `hq approve` (N1 / S1 / S2)

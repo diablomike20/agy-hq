@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/zjshen14/agy-hq/internal/authz"
+	"github.com/zjshen14/agy-hq/internal/kernel"
 )
 
 var (
@@ -147,17 +150,39 @@ func noPromptBypassDenial(payload ToolCallPayload, ctx *preToolSessionCtx) (stri
 	if !hasTruthySandboxBypassArg(payload.ToolCall.Args) {
 		return "", false
 	}
-	allowBypass := ctx.authzPolicy().Exec.AllowSandboxBypass
+	pol := ctx.authzPolicy()
+	allowBypass := pol.Exec.AllowSandboxBypass
 	if allowBypass && ctx.isUnattendedOrDescendant() {
 		allowBypass = false
 	}
 	if allowBypass {
 		return "", false
 	}
+	return formatNoPromptBypassDenial(ctx, pol), true
+}
+
+func formatNoPromptBypassDenial(ctx *preToolSessionCtx, pol authz.SessionPolicy) string {
+	switch pol.Profile {
+	case authz.ProfileQuarantinedReader:
+		return "Blocked by agy-hq Unattended No-Prompt policy: quarantined background sessions cannot request BypassSandbox " +
+			"(it would wait for a human). Re-run single canonical `hq watch read`, `hq watch query`, or `hq offer stage` " +
+			"inside the sandbox to consume daemon-staged payloads. On `WATCH_STAGE_UNAVAILABLE`, leave unread items unacked " +
+			"for daemon retry; on `WATCH_QUERY_UNAVAILABLE`, continue triage without calendar availability."
+	case authz.ProfileScopedDelegate, authz.ProfileClassifier:
+		return "Blocked by agy-hq Unattended No-Prompt policy: delegated peer sessions cannot request BypassSandbox " +
+			"(it would wait for a human). Re-run granted `hq delegate ...` verbs (for example `hq delegate read-request <id>`) " +
+			"inside the sandbox, or escalate via `hq delegate escalate`."
+	case authz.ProfileUnattendedAuto:
+		if ctx != nil && kernel.IsSleepConsolidateAutoAttempt(ctx.vaultDir, ctx.convID) {
+			return "Blocked by agy-hq Unattended No-Prompt policy: background sessions cannot request BypassSandbox " +
+				"(it would wait for a human). Re-run inside the sandbox. If the data lives outside it, use the staged " +
+				"copy (`hq memory verify-transcript <id>`) or record the step as unavailable " +
+				"(`hq memory commit --verification=skipped`)."
+		}
+	}
 	return "Blocked by agy-hq Unattended No-Prompt policy: background sessions cannot request BypassSandbox " +
-		"(it would wait for a human). Re-run inside the sandbox. If the data lives outside it, use the staged " +
-		"copy (`hq memory verify-transcript <id>`) or record the step as unavailable " +
-		"(`hq memory commit --verification=skipped`).", true
+		"(it would wait for a human). Re-run inside the sandbox using local Vault files or canonical `hq` CLI verbs, " +
+		"and report unreachable external data via `hq outbox add --tier=brief_rollup`."
 }
 
 func failClosedDenialMessage(taintReason string) string {
