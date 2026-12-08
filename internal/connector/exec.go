@@ -288,46 +288,61 @@ func RunSubprocess(parentCtx context.Context, spec SubprocessSpec) ([]byte, stri
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, spec.Binary, spec.Args...)
-	if strings.TrimSpace(spec.WorkDir) != "" {
-		cmd.Dir = spec.WorkDir
-	}
-	cmd.Env = SanitizedSubprocessEnv(os.Environ(), spec.EnvAllow, spec.ExtraEnv, spec.AllowDesktopScope)
-	store.SetProcessGroup(cmd)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			store.KillProcessGroup(cmd.Process.Pid)
-			return cmd.Process.Kill()
+	sanitizedEnv := SanitizedSubprocessEnv(os.Environ(), spec.EnvAllow, spec.ExtraEnv, spec.AllowDesktopScope)
+	var (
+		cmd                    *exec.Cmd
+		pipeReader, pipeWriter *os.File
+		stdoutBuf, stderrBuf   *limitedBuffer
+		startErr               error
+	)
+	etxtbsyDelays := []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond}
+	for attempt := 0; attempt <= len(etxtbsyDelays); attempt++ {
+		c := exec.CommandContext(ctx, spec.Binary, spec.Args...)
+		if strings.TrimSpace(spec.WorkDir) != "" {
+			c.Dir = spec.WorkDir
 		}
-		return nil
-	}
-
-	if len(spec.StdinBytes) > 0 {
-		cmd.Stdin = bytes.NewReader(spec.StdinBytes)
-	}
-
-	var pipeReader, pipeWriter *os.File
-	if spec.PayloadBytes != nil {
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return nil, "", fmt.Errorf("open /dev/fd/3 payload pipe: %w", err)
+		c.Env = sanitizedEnv
+		store.SetProcessGroup(c)
+		c.WaitDelay = 2 * time.Second
+		c.Cancel = func() error {
+			if c.Process != nil && c.Process.Pid > 0 {
+				store.KillProcessGroup(c.Process.Pid)
+				return c.Process.Kill()
+			}
+			return nil
 		}
-		pipeReader, pipeWriter = pr, pw
-		cmd.ExtraFiles = []*os.File{pipeReader}
-	}
-
-	stdoutBuf := &limitedBuffer{maxBytes: MaxSubprocessStdoutBytes}
-	stderrBuf := &limitedBuffer{maxBytes: MaxSubprocessStderrBytes}
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		if pipeReader != nil {
-			_ = pipeReader.Close()
-			_ = pipeWriter.Close()
+		if len(spec.StdinBytes) > 0 {
+			c.Stdin = bytes.NewReader(spec.StdinBytes)
 		}
-		return nil, "", err
+		var pr, pw *os.File
+		if spec.PayloadBytes != nil {
+			var pErr error
+			pr, pw, pErr = os.Pipe()
+			if pErr != nil {
+				return nil, "", fmt.Errorf("open /dev/fd/3 payload pipe: %w", pErr)
+			}
+			c.ExtraFiles = []*os.File{pr}
+		}
+		outB := &limitedBuffer{maxBytes: MaxSubprocessStdoutBytes}
+		errB := &limitedBuffer{maxBytes: MaxSubprocessStderrBytes}
+		c.Stdout = outB
+		c.Stderr = errB
+
+		startErr = c.Start()
+		if startErr == nil {
+			cmd, pipeReader, pipeWriter, stdoutBuf, stderrBuf = c, pr, pw, outB, errB
+			break
+		}
+		if pr != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+		}
+		// Retry transient Linux ETXTBSY across concurrent fork/exec of freshly materialized exec-cache files.
+		if attempt < len(etxtbsyDelays) && strings.Contains(strings.ToLower(startErr.Error()), "text file busy") && ctx.Err() == nil {
+			time.Sleep(etxtbsyDelays[attempt])
+			continue
+		}
+		return nil, "", startErr
 	}
 
 	if pipeReader != nil {

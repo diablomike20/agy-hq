@@ -24,6 +24,8 @@ import (
 
 const TrustSchemaVersion = 1
 
+var execCacheMu sync.Mutex
+
 // PinnedBinary records a trusted external CLI binary hash (or hq self-identity).
 type PinnedBinary struct {
 	RawRef       string `json:"raw_ref"`
@@ -351,20 +353,33 @@ func stageVerifiedExecCache(vaultDir, resolvedPath, expectedSHA string) (string,
 		return "", mkErr
 	}
 	cachedPath := filepath.Join(cacheDir, baseName)
-	if cf, oErr := store.OpenReadNoFollow(cachedPath); oErr == nil {
+	verifyCached := func() bool {
+		cf, oErr := store.OpenReadNoFollow(cachedPath)
+		if oErr != nil {
+			return false
+		}
 		h := sha256.New()
 		_, cpErr := io.Copy(h, cf)
 		_ = cf.Close()
-		if cpErr == nil {
-			cachedSHA := hex.EncodeToString(h.Sum(nil))
-			if subtle.ConstantTimeCompare([]byte(cachedSHA), []byte(expectedSHA)) == 1 {
-				return cachedPath, nil
-			}
+		if cpErr != nil {
+			return false
 		}
-		_ = os.Chmod(cachedPath, 0o600)
-		_ = os.Remove(cachedPath)
+		cachedSHA := hex.EncodeToString(h.Sum(nil))
+		return subtle.ConstantTimeCompare([]byte(cachedSHA), []byte(expectedSHA)) == 1
+	}
+	if verifyCached() {
+		return cachedPath, nil
 	}
 
+	// Serialize cold exec-cache materialization so parallel workers (e.g., RunPool) do not race
+	// writing/renaming the same immutable executable inode and trigger Linux ETXTBSY (Go #22315).
+	execCacheMu.Lock()
+	defer execCacheMu.Unlock()
+	if verifyCached() {
+		return cachedPath, nil
+	}
+	_ = os.Chmod(cachedPath, 0o600)
+	_ = os.Remove(cachedPath)
 	if wErr := store.WriteAtomic(cachedPath, rawBytes, 0o500); wErr != nil {
 		return "", wErr
 	}
