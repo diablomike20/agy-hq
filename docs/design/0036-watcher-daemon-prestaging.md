@@ -1,6 +1,6 @@
 # RFC-0036: Daemon Pre-Staging for Quarantined Watcher Reads, Offer Inspection & Low-Sensitivity Queries
 
-- **Status:** Draft (Phase 1 — Awaiting Review; zero Phase 2 code written)
+- **Status:** Draft (Phase 1 Resolved via `/grill-me` — Awaiting Phase 2 Go-Ahead; zero Phase 2 code written)
 - **Created:** 2026-12-08
 - **Authors:** `agy-hq` Architecture
 - **Companion Research:** [Research 31 — Quarantined Watcher Sandbox Network Isolation, Dead-Lettered Channel Triage & Sibling Live-Connector Calls](../research/31_quarantined_watcher_sandbox_network_isolation_audit.md)
@@ -23,7 +23,7 @@ Since `2026-12-05T00:17:18Z`, unattended `[Auto] Channel Triage` (`inbox-triage`
 | **1. Protected staging store** | No disk staging for watcher threads or queries; `events.json` holds opaque IDs only. | Add `<vault>/private/watch_stage/{threads,queries}/` (`0700`/`0600`, git-ignored, Vault schema `v13 → v14`), covered by `protectedPrivateSubs` (`NI-4`), with atomic writes, `Lstat` + `EvalSymlinks` containment, envelope identity checks, and strict byte caps (`256 KiB`/thread, `64 KiB`/query, `16 MiB` total). | `0` |
 | **2. Daemon & piggyback pre-staging** | Unsandboxed `hq daemon` and `desktop_piggyback.go` poll IDs without fetching thread payloads. | Mirror `RegisteredDreamPrestage` with `kernel.RegisteredWatchPrestage` (defaulting to `watcher.PrestageBatch`, zero import cycle) immediately before spawn in `DispatchPendingEvents`. For `requires_desktop_session` accounts, pre-stage threads (and `freebusy` query) inside `RunPrecheck` while `allowDesktop == true` is live in memory (`0` disk persistence of `ANTIGRAVITY_CREDENTIAL_SCOPE`), and reuse in `DispatchPendingEvents`. Defer `0/N` staged batches under `host_preset_bridge` without spawning doomed LLM workers. | `0` |
 | **3. Offline sandbox reads, offers & queries** | `watch read`, `offer stage`, and `watch query` (`freebusy`) all call live network connectors inside the sandbox. | `watcher.ReadItems` persists fsynced `taint.Mark` **first**, reads staged `QuarantinedThread`, and still runs `SanitizeBoundedSubject`, `SanitizeUntrustedBody`, and fresh-nonce `renderQuarantinedThreadFence` at read time. `offer.StageOffer` reuses staged `HeadItemID` + `AuthenticatedParticipants` under taint (keeping **live** `InspectThread` at `hq approve` time). `watcher.Query` serves rolling pre-projected low-sensitivity `freebusy` windows in-process with loud `WATCH_QUERY_UNAVAILABLE` exit `3` fallback. | `0` |
-| **4. Retention & lifecycle cleanup** | N/A | Bounded `5m` post-ack TTL shrink on `hq watch ack` (safe for same-turn out-of-order `offer stage`), immediate unlink of unreferenced thread files on `CompleteConversationEvents`, `ReconcileAutoTasks`, `RecordPoisonedDrops`, `PruneBacklog`, and `ResetPoisoned`, plus periodic `72h` thread / `20m` query TTL reaping. | `0` |
+| **4. Retention & lifecycle cleanup** | N/A | Zero rewrite on `hq watch ack` (safe for same-turn out-of-order `offer stage`); immediate unlink of unreferenced thread files on `CompleteConversationEvents` (`Stop`), `completedAcked` lease reap (`<= 15m`), `ReconcileAutoTasks`, `RecordPoisonedDrops`, `PruneBacklog`, and `ResetPoisoned`, plus periodic `72h` thread / `20m` query TTL reaping. | `0` |
 | **5. Profile-aware `NI-5` remediation** | `noprompt.go` tells every profile to run `hq memory verify-transcript` and `hq memory commit --verification=skipped`. | Dispatch denial remediation by `authz.ProfileKind` (+ `IsSleepConsolidateAutoAttempt`), keeping `sleep-consolidate` text verbatim for `CUJ-56` compatibility. | `0` |
 
 **What does not change:** `ProfileQuarantinedReader` stays on `HostPresetRequestReview`. `NI-5` stays strict (`AllowSandboxBypass: false`). `events.json` stays 100% opaque (zero sender/subject/body). `go.mod` stays 100% pure Go stdlib (`0` external dependencies, Gate `H4-A`). Zero new lock ranks are added.
@@ -85,7 +85,7 @@ flowchart TD
         WR["hq watch read\n1. Scope check  2. taint.Mark\n3. LoadStagedThread\n4. Sanitize + Fresh Nonce Fence"]
         OS["hq offer stage\nStaged HeadItemID +\nAuthenticatedParticipants (RFC 5322 lock)"]
         WQ["hq watch query freebusy\nPre-projected low-sensitivity\nbusy[] window filter"]
-        ACK["hq watch ack\nMarks acked=1, caps staged TTL <= 5m"]
+        ACK["hq watch ack\nMarks acked=1 (0 stage rewrite)"]
     end
 
     subgraph Interactive["Owner Interactive Session / Console (Outside Sandbox)"]
@@ -102,7 +102,6 @@ flowchart TD
     WS -.->|"read under taint"| OS
     WS -.->|"read low-sens projection"| WQ
     ACK --> EV
-    ACK -.->|"shrink expires_at"| WS
     OS -->|"approvals/payloads/<id>.json"| APP
 ```
 
@@ -136,13 +135,14 @@ const (
 	MaxStagedThreadBytes     = 256 * 1024       // 256 KiB per staged thread JSON
 	MaxStagedQueryBytes      = 64 * 1024        // 64 KiB per staged query JSON
 	MaxStagedTotalBytes      = 16 * 1024 * 1024 // 16 MiB soft cap across private/watch_stage/
-	DefaultStagedThreadTTL   = 72 * time.Hour   // 3 days (covers weekends + circuit holds)
-	StagedThreadReuseWindow  = 30 * time.Minute // skip re-fetch across retries/piggyback if fresher
-	AckedStagedThreadGrace   = 5 * time.Minute  // cap expires_at on ack until Stop finalizes
-	DefaultStagedQueryTTL    = 20 * time.Minute // freebusy snapshot validity
-	DefaultFreebusyLookahead = 7 * 24 * time.Hour
-	MaxPollPrestageThreads   = 16               // cap per desktop account per RunPrecheck tick
-	BatchPrestageTimeout     = 15 * time.Second // bounds worst-case daemon fast_tick stall
+	DefaultStagedThreadTTL     = 72 * time.Hour     // 3 days (covers weekends + circuit holds)
+	StagedThreadReuseWindow    = 30 * time.Minute   // skip re-fetch across retries/piggyback if fresher
+	DesktopDeferredMaxAge      = 7 * 24 * time.Hour // drop/poison desktop_deferred events older than 7d
+	TaintedLiveFallbackTimeout = 5 * time.Second    // cap live fallback on staged miss under taint
+	DefaultStagedQueryTTL      = 20 * time.Minute   // freebusy snapshot validity
+	DefaultFreebusyLookahead   = 7 * 24 * time.Hour
+	MaxPollPrestageThreads     = 16                 // cap per desktop account per RunPrecheck tick
+	BatchPrestageTimeout       = 15 * time.Second   // bounds worst-case synchronous daemon fast_tick stall
 )
 
 // StagedThreadEnvelope persists a daemon- or piggyback-fetched QuarantinedThread strictly inside
@@ -203,11 +203,12 @@ type StagedQueryEnvelope struct {
 Mirroring `RegisteredDreamPrestage` ([`internal/kernel/events_dispatch.go`](../../internal/kernel/events_dispatch.go#L192-L244)):
 
 ```go
-// RegisteredWatchPrestage stages bounded thread payloads (and optional low-sensitivity
-// freebusy context when a batch has schedule_or_invite signals) into <vault>/private/watch_stage/
+// RegisteredWatchPrestage stages bounded thread payloads (and optional lazy low-sensitivity
+// freebusy context when the cached snapshot is missing or older than 20m) into <vault>/private/watch_stage/
 // inside the unsandboxed daemon immediately before spawning a quarantined inbox-triage worker.
-// Defaults to watcher.PrestageBatch (kernel already imports watcher with no import cycle);
-// swappable in unit/E2E tests.
+// Runs synchronously inside DispatchPendingEvents under BatchPrestageTimeout (15s), mirroring
+// RegisteredDreamPrestage. Defaults to watcher.PrestageBatch (kernel already imports watcher with
+// no import cycle); swappable in unit/E2E tests.
 var RegisteredWatchPrestage = watcher.PrestageBatch
 ```
 
@@ -245,7 +246,7 @@ func PrestageBatch(ctx context.Context, vaultDir string, batch events.LeasedBatc
    - Check `LoadStagedThread(vaultDir, connID, acct, tk, now)`. If present AND `now.Sub(stagedAt) < StagedThreadReuseWindow` (`30m`) AND (`env.HeadItemID` already covers the latest `item_id` in the batch, or `batch.Events` item_id matches an existing message inside `env.Thread.Messages`!): count as **reused** (`<1ms`, zero subprocesses!).
      > **Subtle freshness edge case:** If a *new* reply (`item_id = M2`) arrived on thread `T` 3 minutes after `M1` was staged, checking whether every `item_id` in the batch is already present in `env.Thread.Messages` guarantees we **refresh** `T` instead of serving stale `M1`-only content!
    - Otherwise, fetch via `connector.ReadQuarantined(pCtx, vaultDir, rc.FQID, acct, tk, allowDesktop)` inside `connector.RunPool(pCtx, connector.DefaultMaxWorkers, jobs)` (outside all locks) and persist atomically to `private/watch_stage/threads/<hash>.json` (`staged_by: "daemon_dispatch"`).
-5. If any event in `batch.Events` contains `schedule_or_invite=true` in its prompt/metadata (and an enabled `gcalendar` connector declares a `freebusy` query with `sensitivity == "low"`), best-effort refresh `queries/<hash>.json` if absent or expired (never fails the thread batch if calendar query fails!).
+5. In parallel inside the same `BatchPrestageTimeout` (`15s`) window, if an enabled `gcalendar` connector declares a `freebusy` query with `sensitivity == "low"` and `queries/<hash>.json` is missing or older than `DefaultStagedQueryTTL` (`20m`), best-effort refresh it lazily on **any** watcher batch — not only `schedule_or_invite=true`, because `classifyGmailAutomationAndUrgency` (`builtin_drivers.go:1140-1149`) only matches literal invite/reschedule phrases and misses plain-text scheduling emails. Yields at most 1 tiny call per 20m while mail is arriving (`0` calls when idle) and never fails the thread batch if calendar query fails.
 6. Persist **opaque status metadata only** via `events.RecordEventMetadata`:
    - `watch_stage_status`: `"staged" | "partial" | "unavailable" | "desktop_deferred"`
    - `watch_stage_at`: RFC3339 timestamp
@@ -260,7 +261,7 @@ Unlike `sleep-consolidate` (which can still consolidate meaningfully from journa
 |---|---|---|---|
 | **`staged` (`N/N`)** | Append prompt line: `Watch Stage: N/N thread(s) pre-staged for offline hq watch read; never request BypassSandbox.` Spawn worker. | Same (worker still benefits from `0ms` staged reads). | N/A |
 | **`partial` (`0 < k < N`)** | Append prompt line listing opaque `missing` thread key(s); instruct worker to triage and `hq watch ack --item=...` staged items only, leaving missing items unacked for retry. Spawn worker. | Same (worker may also succeed live on missing keys if host has network). | N/A |
-| **`desktop_deferred` (`0/N`, desktop scope absent)** | **Do NOT spawn.** Defer batch for `2m` (`countAttempt = false` via `DeferBatchWithDelay`) so items are **never poisoned** while desktop is closed. Emit single-episode `brief_rollup` stall notice only if desktop LS is reachable across consecutive deferrals. | Same (live worker also lacks desktop scope). | Call `RemoveUnboundTaskBySlug` if `!hadPrev`. |
+| **`desktop_deferred` (`0/N`, desktop scope absent)** | **Do NOT spawn.** Defer batch for `2m` (`countAttempt = false` via `DeferBatchWithDelay`) so items are **never poisoned** while desktop is closed. Once an event's `CreatedAt` exceeds `DesktopDeferredMaxAge` (`7d`), transition it to `StatusDropped` / `PoisonedItems` (`lastError = "desktop credential scope unavailable for >7d"`) so an abandoned or misconfigured desktop account cannot wedge its `ScopeKey` forever. Emit single-episode `brief_rollup` stall notice only if desktop LS is reachable across consecutive deferrals. | Same (live worker also lacks desktop scope). | Call `RemoveUnboundTaskBySlug` if `!hadPrev`. |
 | **`unavailable` (`0/N`, transient/auth/perm error)** | **Do NOT spawn** (`0` LLM tokens wasted!). Defer batch via `events.DeferBatchOnSpawnError` (`countAttempt = true`, standard backoff `5s/30s/2m/10m`; poisons only after 5 real pre-stage failures). | Spawn worker with `Watch Stage: unavailable (<err>); falling back to live hq watch read; never request BypassSandbox.` | Call `RemoveUnboundTaskBySlug` if `!hadPrev` (when deferred). |
 
 > **Note on `DeferBatchWithDelay`:** `events.DeferBatchOnSpawnError` ([`internal/events/events.go`](../../internal/events/events.go#L1174-L1232)) hardcodes `30s` when `quotaDeferred == true`. Adding a small helper `DeferBatchWithDelay(vaultDir, eventIDs, reason, delay, countAttempt, now)` (reused by `DeferBatchOnSpawnError`) lets `desktop_deferred` batches sleep `2m` without rewriting `events.json` every `30s` overnight.
@@ -289,7 +290,7 @@ sequenceDiagram
     W->>S: hq watch read -> HIT -> Sanitize + Fresh Nonce Fence
     W->>S: hq watch query freebusy -> HIT -> filtered busy[] JSON
     W->>S: hq offer stage -> HIT -> HeadItemID + AuthenticatedParticipants
-    W->>E: hq watch ack --all (caps staged TTL <= 5m)
+    W->>E: hq watch ack --all (0 stage rewrite)
     H->>S: CompleteConversationEvents unlinks unreferenced staged files
 ```
 
@@ -327,8 +328,8 @@ Resolution order for each `tk` in `resolvedThreads` — strictly **after** `item
    - Validates `Lstat` non-symlink, `EvalSymlinks` containment, `schema_version == 1`, `now < expires_at`, and exact `(connID, account, tk)` identity.
    - If the caller is **tainted / has a watcher lease**, **prefer the staged hit directly** (`0ms`, zero DNS/network delay).
    - If the caller is **untainted interactive** (e.g., manual operator `hq watch read` with no active watcher lease), try live `connector.ReadQuarantined` first so manual reads always reflect real-time state, falling back to staged only if live fails (or allow explicit `--prefer-staged` if desired).
-2. **Staged miss / expired / corrupt → live fallback:**
-   - Call `connector.ReadQuarantined(ctx, vaultDir, rc.FQID, account, tk, allowDesktop)` (preserves 100% compatibility with existing mock-dir unit tests `HQ_GMAIL_MOCK_DIR` and standalone unsandboxed hosts).
+2. **Staged miss / expired / corrupt → bounded live fallback:**
+   - Call `connector.ReadQuarantined(liveCtx, vaultDir, rc.FQID, account, tk, allowDesktop)` — bounded by `TaintedLiveFallbackTimeout` (`5s`) when the caller is tainted so a hanging sandbox proxy never stalls a turn, while `127.0.0.1:53` RSTs fail in `<5ms` (preserves 100% compatibility with existing mock-dir unit tests `HQ_GMAIL_MOCK_DIR` and standalone or non-sandboxing hosts).
    - If live read fails for a quarantined/tainted caller with a recognizable sandbox/network/desktop error (`isSandboxNetworkError(rErr)`: `127.0.0.1:53`, `connection refused`, `no such host`, `502`, `network is unreachable`, `operation not permitted`, `no active desktop conversation`, `i/o timeout`), wrap as typed `*WatchStageUnavailableError` causing `cmd/hq/extensions_cli.go` to exit **`3`** with one canonical line:
      ```text
      WATCH_STAGE_UNAVAILABLE: thread <tk> on <conn>:<acct> has no staged payload and live read failed inside sandbox (<reason>); do not retry with BypassSandbox; leave this item unacked for daemon retry.
@@ -348,7 +349,7 @@ When `threadKey != "" && rc.Manifest.Capabilities.InspectThread != nil && rc.Man
 
 1. **If `isTainted`:** Check `watcher.LoadStagedThread(vaultDir, rc.ID, acct, threadKey, time.Now())` first.
    - **Hit:** Populate `expectedHeadItemID` (`env.HeadItemID`, fallback `env.Thread.HeadItemID`) and `authParticipants` (`env.AuthenticatedParticipants`, fallback `env.Thread.AuthenticatedParticipants`), setting `meta["inspectionSource"] = "staged"`. Note: if `rc.EffectiveParticipantLock(vaultDir)` is `true` and `len(authParticipants) == 0` AND `accCfg.Email == ""` (e.g., an external connector whose `read_quarantined` omitted participants while `inspect_thread` populates them), fall through to live `InspectThread` so we **never** silently weaken or falsely trip `participant_lock`!
-   - **Miss:** Fall through to live `connector.InspectThread(...)` (setting `meta["inspectionSource"] = "live"`). If that fails with a sandbox/network error, return a clear error advising not to retry with `BypassSandbox`.
+   - **Miss:** Fall through to live `connector.InspectThread(...)` bounded by `TaintedLiveFallbackTimeout` (`5s`) (setting `meta["inspectionSource"] = "live"`). If that fails with a sandbox/network error, return a clear error advising not to retry with `BypassSandbox`.
 2. **If `!isTainted` (interactive/owner session):** Keep existing live `connector.InspectThread(...)` unchanged.
 3. **At `hq approve` time (`offer.RegisterPreconditions`, `internal/offer/offer.go:25-61`):** **Unchanged — ALWAYS executes live `connector.InspectThread`.** Any reply arriving between daemon pre-stage and human approval still triggers the stale-offer rejection before sending (`WS-6`).
 
@@ -361,7 +362,7 @@ For `hq watch query --connector=<id> [--account=<acct>] --query=<name>`:
    - For `freebusy`: queries rolling window `[start, end]` = `[now.UTC().Truncate(15*time.Minute), now.UTC().Truncate(15*time.Minute).Add(DefaultFreebusyLookahead)]` (`7d`).
    - Runs `connector.QueryContext(..., callerTainted: true, allowDesktop: allowDesktop)` so `qSpec.ProjectFields` projection (e.g., `["start", "end", "busy"]` with each `busy[]` element stripped strictly to `{"start", "end"}` — zero event titles, descriptions, or attendees!) is applied **before** writing to disk!
    - Triggered in two places:
-     - Inside `PrestageBatch` when any event in the batch carries `schedule_or_invite=true` and cached `freebusy` is absent/expired.
+     - Inside `PrestageBatch` (in parallel with thread fetches under `BatchPrestageTimeout`) whenever **any** watcher batch runs and cached `freebusy` is missing or older than `DefaultStagedQueryTTL` (`20m`), covering plain-text scheduling emails missed by `HasSchedule` heuristics (`builtin_drivers.go:1140-1149`) with `0` calls during idle periods.
      - Inside `RunPrecheck` (`DesktopOnly && allowDesktop`) for `requires_desktop_session` calendar connectors (since `templates/connectors/gcalendar/connector.json:7` sets `requires_desktop_session: true` and `capabilities.poll.enabled: false`).
    - Size cap: `MaxStagedQueryBytes = 64 KiB`; TTL: `DefaultStagedQueryTTL = 20m`.
 2. **Reading inside `watcher.Query`:**
@@ -369,7 +370,7 @@ For `hq watch query --connector=<id> [--account=<acct>] --query=<name>`:
      - Load `LoadStagedQuery(vaultDir, connID, account, "freebusy", now)`.
      - Parse requested `params["start"]` and `params["end"]` (RFC3339; default to `[now, now+24h]` when omitted).
      - If `[reqStart, reqEnd]` is contained inside `[env.WindowStart, env.WindowEnd]`, filter `busy[]` intervals overlapping `[reqStart, reqEnd]` (`slotEnd > reqStart && slotStart < reqEnd`) in pure Go (`0ms`, `0` network calls), returning `{"start": reqStart, "end": reqEnd, "busy": filtered, "source": "staged", "staged_at": env.StagedAt}`.
-   - **Out-of-window / non-`freebusy` query / staged miss:** Attempt live `connector.QueryContext` (preserves interactive sessions, mock tests, and unsandboxed hosts). If live fails for a tainted caller with a sandbox/network/desktop error, exit **`3`** with:
+   - **Out-of-window / non-`freebusy` query / staged miss:** Attempt live `connector.QueryContext` bounded by `TaintedLiveFallbackTimeout` (`5s`) when tainted (preserves interactive sessions, mock tests, and unsandboxed hosts). If live fails for a tainted caller with a sandbox/network/desktop error, exit **`3`** with:
      ```text
      WATCH_QUERY_UNAVAILABLE: query <conn>.<query> has no fresh staged snapshot covering the requested window and live query failed inside sandbox (<reason>); do not retry with BypassSandbox; continue triage without calendar/context query and note availability was not verified.
      ```
@@ -384,8 +385,9 @@ Every staged thread file under `<vault>/private/watch_stage/threads/` follows a 
 | Event / Lifecycle Point | Code Location | Action on `private/watch_stage/` | Rationale |
 |---|---|---|---|
 | **Pre-stage write** | `PrestageBatch` / `RunPrecheck` | Write `threads/<hash>.json` (`0600`) with `expires_at = now + 72h` | Covers retries, weekends, and quota circuit holds |
-| **`hq watch ack`** | `watcher.Ack` (`watcher.go:1266`) | Clamp `expires_at = min(expires_at, now + 5m)` for acked threads **unless** another active unacked event references `(conn, acct, tk)` | Keeps same-turn out-of-order `offer stage` working; bounds exposure to `<= 5m` even if `Stop` crashes |
+| **`hq watch ack`** | `watcher.Ack` (`watcher.go:1266`) | **No stage-file rewrite** (marks `acked="1"` only) | Avoids rewriting up to `256 KiB` JSON right before `Stop` deletes it; keeps same-turn out-of-order `offer stage` working |
 | **Worker `Stop` (`completed` / `dropped`)** | `kernel.CompleteConversationEvents` (`events_dispatch.go:609`) | Call `watcher.CleanupUnreferencedStagedThreads(vaultDir, finalizedTriples)` | Immediate `<1s` unlink at normal turn end; protects sibling active events sharing the same `thread_key` |
+| **Acked lease reap (`completedAcked`)** | `events.LeaseNextBatchesWithReaped` (`events.go:606-613`) → `DispatchPendingEvents` | Return/unlink `completedAcked` watcher triples via `CleanupUnreferencedStagedThreads` | Caps missed-`Stop` residue at `<= 15m` (`fastTicker` checks every `15s`) with zero `ack`-path write amplification |
 | **Worker `Stop` (`requeued`) / Lease reap** | `FinalizeByConversation` / `LeaseNextBatchesWithReaped` | **Retain** staged file | Retry attempt `2..N` reuses fresh snapshot in `<1ms` |
 | **Daemon auto-reconcile (`ackedToComplete`)** | `kernel.ReconcileAutoTasks` (`auto_reconcile.go:113`) | Call `CleanupUnreferencedStagedThreads` after `events.CompleteIDs` | Reclaims files when `Stop` hook was missed |
 | **Dead-letter drop (`AttemptCount == MaxAttempts`)** | `watcher.RecordPoisonedDrops` (`watcher.go:1338`) | Call `CleanupUnreferencedStagedThreads` for dropped `(conn, acct, tk)` | Poisoned items will not dispatch again until reset + re-polled |
@@ -477,16 +479,21 @@ go build -o ./bin/hq ./cmd/hq
 # (also check daily spawn quota before draining backlog: ~8 coalesced batches at MaxBatchEvents=8)
 ./bin/hq status
 
-# 3. Clear the 65 dead-lettered items and matching dropped archive records (unblocks DedupIncludesDropped)
+# 3. Canary check: wait for (or send) 1 fresh inbound email to gmail:work and confirm end-to-end
+#    staged read -> ack -> Stop cleanup (0 DNS/502/BypassSandbox errors, staged_threads returns to 0)
+./bin/hq watch status --connector=gmail --account=work
+
+# 4. Once canary passes, clear the 65 dead-lettered items and matching dropped archive records
+#    (unblocks DedupIncludesDropped)
 ./bin/hq watch reset-poisoned --connector=gmail --account=work
 
-# 4. Trigger immediate poll (re-enqueues ONLY items still unread in INBOX; already-read items are skipped)
+# 5. Trigger immediate poll (re-enqueues ONLY items still unread in INBOX; already-read items are skipped)
 ./bin/hq watch precheck --connector=gmail --account=work
 
-# 5. Optional: preview automated-mail pruning before daemon drains a large backlog
+# 6. Preview automated-mail pruning before daemon drains the backlog
 ./bin/hq watch prune-backlog --connector=gmail --account=work --dry-run
 
-# 6. Verify recovery: poisoned=0, staged_threads drains back to 0 after Stop, 0 DNS/502/BypassSandbox errors
+# 7. Verify recovery: poisoned=0, staged_threads drains back to 0 after Stop, 0 DNS/502/BypassSandbox errors
 ./bin/hq watch status --connector=gmail --account=work
 ```
 
@@ -501,7 +508,7 @@ All edits keep `go.mod` dependency-free (`Gate H4-A`) and leave all 5 `Gate H5-F
 | Increment | Priority | Scope | Key Files |
 |---|---|---|---|
 | **2A — Staging Store, `NI-4` Guard & Profile-Aware `NI-5`** | `P0` | `internal/watcher/stage.go` (envelopes, atomic write, `Lstat`+`EvalSymlinks`, truncation to `256 KiB`, `16 MiB` total cap, `CleanupUnreferencedStagedThreads`, `PruneStagedPayloads`, `isSandboxNetworkError`); `"watch_stage"` in `protectedPrivateSubs` + dynamic denial string; profile-aware `noPromptBypassDenial`; `templates/gitignore.tmpl` + Vault schema `v13 → v14` | `internal/watcher/stage.go` *(new)*, `internal/hooks/pre_tool.go`, `internal/hooks/noprompt.go`, `templates/gitignore.tmpl`, `internal/vault/migrate.go` |
-| **2B — Daemon Pre-Stage, `ReadItems`, `StageOffer` & Cleanup** | `P0` | `events.DeferBatchWithDelay`; `kernel.RegisteredWatchPrestage` in `DispatchPendingEvents` (hybrid defer on `0/N`, `RemoveUnboundTaskBySlug` on deferral, opaque metadata, prompt hints); `ReadItems` staged lookup after `taint.Mark` + fresh-nonce sanitization + exit `3` `WATCH_STAGE_UNAVAILABLE`; `offer.StageOffer` staged inspection under taint (live `InspectThread` kept in `RegisterPreconditions`); cleanup wired into `Ack`, `CompleteConversationEvents`, `ReconcileAutoTasks`, `RecordPoisonedDrops`, `PruneBacklog`, `ResetPoisoned`, daemon `hbTicker`, and `memory compact`; `hq watch stage` CLI + `watch status` counters | `internal/events/events.go`, `internal/kernel/events_dispatch.go`, `internal/kernel/auto_reconcile.go`, `internal/watcher/watcher.go`, `internal/offer/offer.go`, `internal/vault/journal.go`, `cmd/hq/extensions_cli.go`, `cmd/hq/ops_cli.go` |
+| **2B — Daemon Pre-Stage, `ReadItems`, `StageOffer` & Cleanup** | `P0` | `events.DeferBatchWithDelay` + `completedAcked` return from `LeaseNextBatchesWithReaped`; synchronous `kernel.RegisteredWatchPrestage` in `DispatchPendingEvents` (`15s` cap, hybrid defer on `0/N`, `7d` `desktop_deferred` age cap, `RemoveUnboundTaskBySlug` on deferral, opaque metadata, prompt hints); `ReadItems` staged lookup after `taint.Mark` + fresh-nonce sanitization + `<= 5s` bounded tainted live fallback + exit `3` `WATCH_STAGE_UNAVAILABLE`; `offer.StageOffer` staged inspection under taint (live `InspectThread` kept in `RegisterPreconditions`); cleanup wired into `CompleteConversationEvents`, `completedAcked` reap, `ReconcileAutoTasks`, `RecordPoisonedDrops`, `PruneBacklog`, `ResetPoisoned`, daemon `hbTicker`, and `memory compact` (zero rewrite on `ack`); `hq watch stage` CLI + `watch status` counters | `internal/events/events.go`, `internal/kernel/events_dispatch.go`, `internal/kernel/auto_reconcile.go`, `internal/watcher/watcher.go`, `internal/offer/offer.go`, `internal/vault/journal.go`, `cmd/hq/extensions_cli.go`, `cmd/hq/ops_cli.go` |
 | **2C — Desktop Piggyback, `freebusy` Query Staging, Skill & E2E** | `P1` | Poll-time pre-staging for `requires_desktop_session` accounts in `RunPrecheck` (`MaxPollPrestageThreads = 16`, pending unstaged check in `DesktopPollNeeded`); rolling `7d` pre-projected low-sensitivity `freebusy` staging + local interval filtering in `watcher.Query` + exit `3` `WATCH_QUERY_UNAVAILABLE`; `inbox-triage/SKILL.md` notes; `PRD-0003` + `CUJ-62` / `CUJ-63` E2E tests | `internal/watcher/watcher.go`, `internal/watcher/desktop_piggyback.go`, `.agents/plugins/agy-hq/skills/inbox-triage/SKILL.md`, `docs/product/0003-critical-user-journeys.md`, `internal/e2e/cuj62_watcher_prestaging_test.go` *(new)* |
 
 ---
@@ -512,15 +519,19 @@ Unit tests accompany every increment (`internal/watcher/stage_test.go`, `interna
 
 | CUJ | Scenario | Pass Condition |
 |---|---|---|
-| **CUJ-62 Offline Watcher Read, Offer Staging & Lifecycle Cleanup** | Enqueue `gmail` batch (2 threads, one with >`256 KiB` body, one with active HTML `<script>` + `<<<` lookalike + 2 replies). Run `DispatchPendingEvents` with `RegisteredWatchPrestage`, then disable the connector binary (simulating `127.0.0.1:53: connection refused`). Run `hq watch read`, `hq offer stage`, `hq watch ack`, `CompleteConversationEvents`, plus direct `read_file`/shell attempts on `private/watch_stage/`. | `private/watch_stage/` blocked across all profiles (`WS-1`); `taint.Mark` persisted before read (`WS-2`); oversized body trimmed preserving newest headers & `AuthenticatedParticipants`; `<script>`/`<<<` stripped and two consecutive reads emit distinct 16-byte hex nonces (`WS-3`); symlink/identity mismatch rejected (`WS-4`); `offer stage` enforces `participant_lock` offline via staged data while `hq approve` still runs live `InspectThread` (`WS-6`); `ack` clamps TTL to `<= 5m`; `CompleteConversationEvents` unlinks unreferenced files while keeping files referenced by a sibling pending event; `0/N` failure under `host_preset_bridge` defers with `0` spawns and no orphaned `ActiveTask`. |
-| **CUJ-63 Desktop Piggyback, `freebusy` Query Staging, Profile-Aware `NI-5` & Poison Recovery** | (a) Poll a `requires_desktop_session: true` connector with `allowDesktop = true`, then clear desktop scope and dispatch via daemon; (b) dispatch an unstaged desktop batch with no desktop scope; (c) stage a `gcalendar` `freebusy` snapshot (`7d`), query a sub-window offline and an out-of-window range offline; (d) trigger `BypassSandbox: true` across `quarantined_reader`, `scoped_delegate`, `sleep-consolidate`, and generic `unattended_auto`; (e) run `hq watch reset-poisoned`. | (a) Piggyback-staged thread dispatches and reads offline with zero `ANTIGRAVITY_CREDENTIAL_SCOPE` written to disk (`WS-5`); (b) unstaged desktop batch defers with `countAttempt == false` (`desktop_deferred`, zero poison increment); (c) in-window `freebusy` returns projected `{start, end}` slots only (`source: "staged"`), out-of-window returns exit `3` `WATCH_QUERY_UNAVAILABLE`; (d) each profile receives its profile-specific `NI-5` remediation (`sleep-consolidate` unchanged); (e) `reset-poisoned` clears `PoisonedItems`, dropped archive rows, and matching staged files. |
+| **CUJ-62 Offline Watcher Read, Offer Staging & Lifecycle Cleanup** | Enqueue `gmail` batch (2 threads, one with >`256 KiB` body, one with active HTML `<script>` + `<<<` lookalike + 2 replies). Run `DispatchPendingEvents` with `RegisteredWatchPrestage`, then disable the connector binary (simulating `127.0.0.1:53: connection refused`). Run `hq watch read`, `hq offer stage`, `hq watch ack`, `CompleteConversationEvents`, plus direct `read_file`/shell attempts on `private/watch_stage/`. | `private/watch_stage/` blocked across all profiles (`WS-1`); `taint.Mark` persisted before read (`WS-2`); oversized body trimmed preserving newest headers & `AuthenticatedParticipants`; `<script>`/`<<<` stripped and two consecutive reads emit distinct 16-byte hex nonces (`WS-3`); symlink/identity mismatch rejected (`WS-4`); `offer stage` enforces `participant_lock` offline via staged data while `hq approve` still runs live `InspectThread` (`WS-6`); `ack` leaves staged file untouched (zero rewrite, preserving same-turn out-of-order `offer stage`); `CompleteConversationEvents` and `completedAcked` lease reap unlink unreferenced files while keeping files referenced by a sibling pending event; `0/N` failure under `host_preset_bridge` defers with `0` spawns and no orphaned `ActiveTask`. |
+| **CUJ-63 Desktop Piggyback, `freebusy` Query Staging, Profile-Aware `NI-5` & Poison Recovery** | (a) Poll a `requires_desktop_session: true` connector with `allowDesktop = true`, then clear desktop scope and dispatch via daemon; (b) dispatch an unstaged desktop batch with no desktop scope; (c) stage a `gcalendar` `freebusy` snapshot (`7d`), query a sub-window offline and an out-of-window range offline; (d) trigger `BypassSandbox: true` across `quarantined_reader`, `scoped_delegate`, `sleep-consolidate`, and generic `unattended_auto`; (e) run `hq watch reset-poisoned`. | (a) Piggyback-staged thread dispatches and reads offline with zero `ANTIGRAVITY_CREDENTIAL_SCOPE` written to disk (`WS-5`); (b) unstaged desktop batch defers with `countAttempt == false` (`desktop_deferred`, zero poison increment) until `CreatedAt` exceeds `7d`, when it drops cleanly; (c) lazy `freebusy` refresh runs on any watcher batch when stale, in-window `freebusy` returns projected `{start, end}` slots only (`source: "staged"`), out-of-window / miss applies bounded `<= 5s` live fallback and returns exit `3` `WATCH_QUERY_UNAVAILABLE`; (d) each profile receives its profile-specific `NI-5` remediation (`sleep-consolidate` unchanged); (e) `reset-poisoned` clears `PoisonedItems`, dropped archive rows, and matching staged files. |
 
 ---
 
-## 9. Open Decisions for Phase 1 Review
+## 9. Resolved Decisions (`/grill-me` — `2026-12-08`)
 
-1. **Pre-stage total failure policy (`0/N` under `host_preset_bridge`):** Proposed default is **defer without spawning** (`0` LLM tokens wasted, counting toward `MaxAttempts` for transient errors, **not** counting for `desktop_deferred`). *Alternative:* spawn degraded like RFC-0033's `DreamPacket` (wastes a worker turn since no email text exists).
-2. **`hq watch ack` unlink timing:** Proposed default is **shrink `expires_at` to `<= 5m` on `ack`**, then unlink immediately on `CompleteConversationEvents` / `ReconcileAutoTasks` (so same-turn out-of-order `ack` → `offer stage` still succeeds while capping crash residue to `5m`). *Alternative:* unlink immediately inside `watcher.Ack`.
-3. **Byte & TTL constants:** Proposed `MaxStagedThreadBytes = 256 KiB`, `MaxStagedTotalBytes = 16 MiB`, `DefaultStagedThreadTTL = 72h`, `StagedThreadReuseWindow = 30m`, `DefaultStagedQueryTTL = 20m`, `DefaultFreebusyLookahead = 7d`, `BatchPrestageTimeout = 15s`. Confirm if tighter/looser limits are preferred.
-4. **`offer.StageOffer` inclusion in Phase 2B:** Strongly recommended (Research 31 §3.4 shows `hq offer stage` otherwise fails immediately on live `connector.InspectThread` inside the same sandbox). Confirm keeping it in RFC-0036 vs. splitting into a separate follow-up RFC.
-5. **Re-poll timing for `gmail:work` recovery:** After Phase 2 rollout, confirm whether to run `hq watch reset-poisoned --connector=gmail --account=work` immediately (re-triaging only still-unread items, `<= 8` coalesced batches) or leave old pre-rollout items dropped and only apply staging to newly arriving mail.
+1. **Offline verb scope:** Bundle all three sandbox-blocked quarantined verbs in Phase 2 — thread pre-staging (`hq watch read` + `hq offer stage` under taint, keeping live `InspectThread` at `hq approve`) **and** rolling `7d` pre-projected `freebusy` query snapshots (`hq watch query`) with exit-`3` degradation. Legacy `hq gchat read-quarantined` stays out of scope.
+2. **`0/N` pre-stage failure & `desktop_deferred` cap:** Under `host_preset_bridge` / `native_force_ask`, defer `0/N` without spawning (`0` LLM tokens). Transient failures count toward `MaxAttempts`; `desktop_deferred` defers for `2m` with `countAttempt = false` plus a **`7d` `CreatedAt` age cap** (dropping/poisoning past `7d` so an abandoned or misconfigured account cannot wedge its `ScopeKey`).
+3. **Store keying & sanitization timing:** Content-addressed per `(connector, account, thread_key)` (`threads/<hex32>.json`) with `item_id` presence freshness checks, exact envelope identity verification, raw normalized `QuarantinedThread` at rest (`0600`, `NI-4`), and canonical sanitization + fresh 16-byte nonce fencing strictly at `ReadItems` read time.
+4. **`hq watch ack` cleanup timing:** **Zero rewrite on `ack`** (avoiding up to `256 KiB` write amplification right before `Stop` deletes the file, while keeping same-turn out-of-order `ack` → `offer stage` working). Unlink unreferenced staged files immediately on `Stop` finalization (`CompleteConversationEvents`), `completedAcked` lease reap (`<= 15m` from `LeaseNextBatchesWithReaped`), `ReconcileAutoTasks`, `RecordPoisonedDrops`, `PruneBacklog`, `ResetPoisoned`, and the `72h` TTL sweep.
+5. **`freebusy` refresh trigger:** Refresh lazily inside `PrestageBatch` (in parallel with thread fetches under `BatchPrestageTimeout`) whenever **any** watcher batch runs and the cached snapshot is missing or older than `20m` (1 call per 20m active, `0` when idle), covering plain-text scheduling emails missed by `HasSchedule` heuristics, plus `desktop_piggyback` (`15m`).
+6. **Staged-miss fallback under taint:** Attempt a bounded (`<= 5s`) live connector fallback on staged miss so local mock tests and non-sandboxing hosts keep working seamlessly, mapping sandbox/network/desktop errors to exit `3` (`WATCH_STAGE_UNAVAILABLE` / `WATCH_QUERY_UNAVAILABLE`).
+7. **Daemon `fast_tick` execution:** Keep `PrestageBatch` synchronous inside `DispatchPendingEvents` with a `15s` cap (matching `RegisteredDreamPrestage`, zero extra daemon concurrency).
+8. **Byte & TTL constants:** Accepted as proposed — `MaxStagedThreadBytes = 256 KiB`, `MaxStagedQueryBytes = 64 KiB`, `MaxStagedTotalBytes = 16 MiB`, `DefaultStagedThreadTTL = 72h`, `StagedThreadReuseWindow = 30m`, `DefaultStagedQueryTTL = 20m`, `DefaultFreebusyLookahead = 7d`, `MaxPollPrestageThreads = 16`.
+9. **Post-rollout recovery (`65` poisoned `gmail:work` items):** **Canary first** on the first fresh inbound email after Phase 2 deploy, verify staged read → `ack` → `Stop` cleanup with zero DNS/`502`/`BypassSandbox` errors, then run `hq watch reset-poisoned --connector=gmail --account=work` with a `prune-backlog --dry-run` check.
